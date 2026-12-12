@@ -1,0 +1,7 @@
+/target/
+/.superpowers/
+.DS_Store
+/docs/reviews/
+/example*.tsv
+/example*.csv
+/example*.xlsx

@@ -1,0 +1,16 @@
+##fileformat=VCFv4.3
+##source=ViTabSyntheticExample
+##contig=<ID=demo1,length=10000>
+##contig=<ID=demo2,length=10000>
+##FILTER=<ID=LowQual,Description="Low quality in this synthetic example">
+##INFO=<ID=DP,Number=1,Type=Integer,Description="Synthetic read depth">
+##INFO=<ID=AF,Number=A,Type=Float,Description="Synthetic alternate allele frequency">
+##INFO=<ID=DB,Number=0,Type=Flag,Description="Synthetic database membership flag">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	DEMO_A	DEMO_B
+demo1	105	demo001	A	G	80	PASS	DP=42;AF=0.24;DB	GT	0/1	0/0
+demo1	180	demo002	C	T	25	LowQual	DP=12;AF=0.08	GT	0/1	./.
+demo1	260	demo003	T	C	60	PASS	DP=28;AF=0.11	GT	0/0	0/1
+demo2	115	demo004	G	A	74	PASS	DP=35;AF=0.31;DB	GT	1/1	0/1
+demo2	320	demo005	A	AT	94	PASS	DP=55;AF=0.03;DB	GT	0/1	0/0
+demo2	450	demo006	C	T	.	.	DP=.;AF=.	GT	./.	./.

@@ -1,0 +1,99 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #162822;
+  background: #f2f5f0;
+  --accent: #105f49;
+  --line: #c7d5cd;
+}
+
+body {
+  max-width: 66rem;
+  margin: 0 auto;
+  padding: 0 clamp(1rem, 4vw, 3rem) 3rem;
+}
+
+.site-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1.15rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand { font-size: 1.2rem; font-weight: 750; letter-spacing: -.03em; }
+.languages { display: flex; align-items: center; gap: 1rem; }
+a { color: var(--accent); text-underline-offset: .2em; }
+a[aria-current="page"] { color: inherit; font-weight: 700; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+
+h1 {
+  font-size: clamp(2.2rem, 5vw, 4rem);
+  line-height: 1.1;
+  letter-spacing: -.045em;
+  margin: .9em 0 .22em;
+}
+
+.intro { max-width: 42rem; color: #40564c; font-size: 1.08rem; line-height: 1.65; }
+
+.player-status {
+  padding: .85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  background: #e9efe8;
+}
+
+.player-status button {
+  margin-inline-start: .6rem;
+  padding: .28rem .55rem;
+  border: 1px solid var(--accent);
+  border-radius: .25rem;
+  background: #fff;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.chapters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .6rem 1.3rem;
+  margin: 1.3rem 0 2rem;
+  padding: .8rem 0;
+  border-block: 1px solid var(--line);
+}
+
+.demo { margin: 2.8rem 0; scroll-margin: 1rem; }
+.demo h2 { font-size: clamp(1.35rem, 3vw, 1.9rem); margin: 0; letter-spacing: -.022em; }
+.demo p { color: #40564c; margin: .55rem 0 1rem; line-height: 1.65; }
+
+.demo .demo-cue {
+  min-block-size: 2lh;
+  margin-bottom: .65rem;
+  padding: .55rem .8rem;
+  border-inline-start: .2rem solid var(--accent);
+  background: #e6efe7;
+  color: #23372d;
+  font-size: .95rem;
+  overflow-wrap: anywhere;
+}
+
+.terminal {
+  background: #101914;
+  border: 1px solid #21342b;
+  border-radius: .55rem;
+  overflow: hidden;
+}
+
+.terminal:empty { display: none; }
+.demo .steps { max-width: 66ch; margin: .8rem 0 .5rem; }
+.download { font-size: .92rem; }
+
+kbd, code {
+  padding: .12em .24em;
+  color: #124936;
+  background: #e1ebe3;
+  font: .94em ui-monospace, monospace;
+  overflow-wrap: anywhere;
+  border-radius: .2rem;
+}

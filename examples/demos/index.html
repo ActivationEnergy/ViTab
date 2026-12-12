@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ViTab terminal demos</title>
+  <link rel="stylesheet" href="vendor/asciinema-player.css">
+  <link rel="stylesheet" href="demos.css">
+  <script src="vendor/asciinema-player.min.js" defer></script>
+  <script src="demos.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <span class="brand">ViTab</span>
+    <nav class="languages" aria-label="Language / 语言">
+      <a href="?lang=en" lang="en" aria-current="page">English</a>
+      <a href="?lang=zh-CN" lang="zh-CN">简体中文</a>
+    </nav>
+  </header>
+
+  <main>
+    <h1><span data-en>Terminal demos</span><span data-zh hidden>终端操作演示</span></h1>
+    <p class="intro">
+      <span data-en>Explore the GRCh38.p14 reference annotations in ViTab. Follow the keys shown above each terminal, or pause and use the timeline markers to revisit a step.</span>
+      <span data-zh hidden>用 ViTab 浏览 GRCh38.p14 参考注释。播放时可跟着终端上方的按键说明操作，也可以暂停并点击进度条标记，重看某一步。</span>
+    </p>
+    <p data-offline-link><a href="ViTab-demos.html" download><span data-en>Download offline demos</span><span data-zh hidden>下载离线演示</span></a></p>
+    <nav class="chapters" aria-label="Demos / 演示">
+      <a href="#select-filter"><span data-en>Pick and filter</span><span data-zh hidden>选列与筛选</span></a>
+      <a href="#detail-compare"><span data-en>Compare rows</span><span data-zh hidden>对比记录</span></a>
+      <a href="#summary-drill"><span data-en>Summarize</span><span data-zh hidden>统计与下钻</span></a>
+      <a href="#unpack-match"><span data-en>Match a list</span><span data-zh hidden>匹配名单</span></a>
+    </nav>
+
+    <section id="select-filter" class="demo">
+      <h2><span data-en>Pick columns and filter to genes</span><span data-zh hidden>选列并筛出基因记录</span></h2>
+      <p data-en>Reorder five columns and narrow 5,328 annotations to 42 gene rows.</p>
+      <p data-zh hidden>选取五列并调整顺序，从 5,328 条注释中筛出 42 条基因记录。</p>
+      <p class="demo-cue" data-cue role="status" hidden></p>
+      <div class="terminal" data-cast="select-filter.cast"></div>
+      <p class="steps" data-en><kbd>C</kbd> opens the picker. Clear the selection with <kbd>Ctrl+u</kbd>, then add <code>type</code>, <code>seqid</code>, <code>start</code>, <code>end</code> and <code>strand</code> with <kbd>Tab</kbd>. Apply with <kbd>Enter</kbd>, then press <kbd>=</kbd> on <code>gene</code>.</p>
+      <p class="steps" data-zh hidden>按 <kbd>C</kbd> 打开选列器，按 <kbd>Ctrl+u</kbd> 清空，依次用 <kbd>Tab</kbd> 加入 <code>type</code>、<code>seqid</code>、<code>start</code>、<code>end</code> 和 <code>strand</code>。按 <kbd>Enter</kbd> 应用，在 <code>gene</code> 格上按 <kbd>=</kbd> 筛选。</p>
+      <a class="download" href="select-filter.cast" download><span data-en>Download .cast</span><span data-zh hidden>下载 .cast</span></a>
+    </section>
+
+    <section id="detail-compare" class="demo">
+      <h2><span data-en>Compare two gene records</span><span data-zh hidden>对比两条基因记录</span></h2>
+      <p data-en>Read DMAP1's structured attributes and compare the coordinates, strand and other attributes with NRAS.</p>
+      <p data-zh hidden>查看 DMAP1 的结构化属性，再对比它与 NRAS 的坐标、链方向和其他属性。</p>
+      <p class="demo-cue" data-cue role="status" hidden></p>
+      <div class="terminal" data-cast="detail-compare.cast"></div>
+      <p class="steps" data-en><kbd>Enter</kbd> opens details. After returning to the grid, select both rows with <kbd>V</kbd> then <kbd>j</kbd>. Press <kbd>Enter</kbd> to compare and <kbd>d</kbd> to show differences.</p>
+      <p class="steps" data-zh hidden>按 <kbd>Enter</kbd> 查看详情，回到主表后依次按 <kbd>V</kbd>、<kbd>j</kbd> 选中两行。按 <kbd>Enter</kbd> 对比，按 <kbd>d</kbd> 只看差异。</p>
+      <a class="download" href="detail-compare.cast" download><span data-en>Download .cast</span><span data-zh hidden>下载 .cast</span></a>
+    </section>
+
+    <section id="summary-drill" class="demo">
+      <h2><span data-en>Count feature types and drill down</span><span data-zh hidden>统计特征类型并下钻</span></h2>
+      <p data-en>Count the six feature types, then open the 2,811 exon rows from the frequency table.</p>
+      <p data-zh hidden>统计六种特征类型，再从频数表直接打开 2,811 条外显子记录。</p>
+      <p class="demo-cue" data-cue role="status" hidden></p>
+      <div class="terminal" data-cast="summary-drill.cast"></div>
+      <p class="steps" data-en>On the <code>type</code> column, press <kbd>K</kbd>, type <code>/exon</code> and press <kbd>Enter</kbd> to select it. Press <kbd>Enter</kbd> again to drill down.</p>
+      <p class="steps" data-zh hidden>在 <code>type</code> 列按 <kbd>K</kbd>，用 <code>/exon</code> 搜索，定位后再按 <kbd>Enter</kbd> 下钻。</p>
+      <a class="download" href="summary-drill.cast" download><span data-en>Download .cast</span><span data-zh hidden>下载 .cast</span></a>
+    </section>
+
+    <section id="unpack-match" class="demo">
+      <h2><span data-en>Extract attributes and match a gene list</span><span data-zh hidden>提取属性并匹配基因名单</span></h2>
+      <p data-en>Find the <code>gene</code> key with live suggestions, reuse the extracted column, then match the bundled list to find RET.</p>
+      <p data-zh hidden>用实时提示找到 <code>gene</code> 键，复用已提取的列，再用随附的名单匹配到 RET。</p>
+      <p class="demo-cue" data-cue role="status" hidden></p>
+      <div class="terminal" data-cast="unpack-match.cast"></div>
+      <p class="steps" data-en>Run <code>:unpack +attributes:gene</code> to keep the source. Use <code>:filter $gene in @examples/genelist.txt:$1</code> to match the list.</p>
+      <p class="steps" data-zh hidden>用 <code>:unpack +attributes:gene</code> 提取并保留原列，再用 <code>:filter $gene in @examples/genelist.txt:$1</code> 匹配名单。</p>
+      <a class="download" href="unpack-match.cast" download><span data-en>Download .cast</span><span data-zh hidden>下载 .cast</span></a>
+    </section>
+  </main>
+</body>
+</html>
