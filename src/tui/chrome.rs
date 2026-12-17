@@ -24,6 +24,7 @@ fn format_prefix_op_for_trail(op: &crate::ops::PipelineOp) -> Option<String> {
 
     match op {
         PipelineOp::Filter(expr) => Some(expr.clone()),
+        PipelineOp::Analysis(kind, args) => Some(format!("{}({args})", kind.name())),
         PipelineOp::Unpack { col, keys, keep, sep } => {
             let spec = crate::ops::format_unpack_arg(col.as_ref(), keys.as_deref(), *keep);
             Some(match sep {
@@ -91,10 +92,11 @@ pub(crate) fn draw_query_bar(frame: &mut Frame, area: Rect, app: &App, theme: Th
             SearchScope::AllVisibleCols => "all".to_string(),
             SearchScope::WholeRow => "row".to_string(),
             SearchScope::CurrentCol => {
-                if let Some(hidden) = app.hidden_search_col_name(ls) {
+                if app.search_target_unavailable(ls) {
+                    "unavailable".to_string()
+                } else if let Some(hidden) = app.hidden_search_col_name(ls) {
                     format!("${} hidden", truncate_to_width(&sanitize_single_line(&hidden), 10))
-                } else if !app.view().transposed
-                    && let Some(phys) = ls.phys_col
+                } else if let Some(phys) = ls.phys_col
                     && let Some(name) = app.table.col_name(phys).filter(|s| !s.is_empty())
                 {
                     format!("${}", truncate_to_width(&sanitize_single_line(name), 12))
@@ -290,8 +292,19 @@ pub(crate) fn draw_query_bar(frame: &mut Frame, area: Rect, app: &App, theme: Th
 }
 
 pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if matches!(app.mode, Mode::Search(_)) && let Some(message) = app.status_msg.as_deref() {
+        frame.render_widget(
+            Paragraph::new(sanitize_single_line(message)).style(Style::default().fg(theme.accent_yellow)),
+            area,
+        );
+        return;
+    }
     let (mode_label, mode_color) = match &app.mode {
-        Mode::Normal => ("NORMAL", theme.accent_green),
+        Mode::Normal => match app.table_focus {
+            TableFocus::Data => ("NORMAL", theme.accent_green),
+            TableFocus::Header => ("COL HEADER", theme.accent_cyan),
+            TableFocus::MetaBanner => ("FILE META", theme.accent_cyan),
+        },
         Mode::VisualBlock { .. } => (
             "V-BLOCK",
             if theme.light {
@@ -320,6 +333,9 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         Mode::Command(cmd) if cmd.history_search => ("HISTORY", theme.accent_yellow),
         Mode::Command(_) => ("COMMAND", theme.accent_blue),
         Mode::Substitute(_) => ("REPLACE", theme.accent_yellow),
+        Mode::CellEdit(draft) if draft.inserting() => ("NEW ROW", theme.accent_yellow),
+        Mode::CellEdit(_) => ("CELL EDIT", theme.accent_yellow),
+        Mode::HeaderEdit(_) => ("HEADER EDIT", theme.accent_yellow),
         Mode::RowDetail(_) => ("DETAIL", theme.accent_cyan),
         Mode::RowCompare(_) => ("COMPARE", theme.accent_cyan),
         Mode::MetaDetail(_) => ("HEADER", theme.accent_cyan),
@@ -335,7 +351,9 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         ),
         Mode::SummaryModal(_) => ("SUMMARY", theme.accent_magenta),
         Mode::GroupModal(_) => ("GROUP", theme.accent_magenta),
+        Mode::Analysis(_) => ("ANALYSIS", theme.accent_magenta),
         Mode::ColJump(_) => ("COL JUMP", theme.accent_cyan),
+        Mode::Files(_) => ("FILES", theme.accent_cyan),
         Mode::SheetPicker(_) => ("SHEET", theme.accent_cyan),
         Mode::Help(_) => ("HELP", theme.accent_cyan),
     };
@@ -348,6 +366,8 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         .or(app.source_label.as_deref())
         .unwrap_or("stdin");
 
+    let member_label = app.member.as_ref().map(|member| format!("{root_label}!/{}", member.name));
+    let root_label = member_label.as_deref().unwrap_or(root_label);
     let view = app.view();
     let (vis_rows, vis_cols) = app.visible_dims();
     let (orig_rows, orig_cols) = if view.transposed {
@@ -369,7 +389,7 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
                 meta.sheets.len()
             ));
         }
-        flags.push("[RO]".to_string());
+        flags.push("[Original protected]".to_string());
     }
     if let Some(keys) = view.sort_spec.as_deref()
         && let Some(first) = keys.first()
@@ -389,7 +409,7 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         flags.push(format!("SORT:{col_name}{arrow}"));
     }
     if view.transposed {
-        flags.push("T".to_string());
+        flags.push(if app.table.headers().is_some() { "T · field names fixed" } else { "T" }.into());
     }
     if view.wrap {
         flags.push("WRAP".to_string());
@@ -397,11 +417,20 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
     if app.show_bars {
         flags.push("BAR".to_string());
     }
-    if view.pinned_cols > 0 {
-        flags.push(format!("PIN:{}", view.pinned_cols));
+    let pins = view.visible_pins(app.table.headers().is_some());
+    if pins > 0 {
+        flags.push(format!("PIN:{pins}"));
     }
-    if !view.bookmarked_rows.is_empty() {
-        flags.push(format!("★{}", view.bookmarked_rows.len()));
+    if view.marked_parent.is_some() {
+        let marked = app.cached_visible_bookmark_count();
+        flags.push(format!("MARKED ★{marked} ☆{}", view.row_indices.len() - marked));
+    } else if !view.bookmarked_rows.is_empty() {
+        let counts = app.bookmark_counts();
+        flags.push(if counts.visible == counts.total {
+            format!("★{}", counts.total)
+        } else {
+            format!("★{}/{}", counts.visible, counts.total)
+        });
     }
     let flags_seg = if flags.is_empty() {
         String::new()
@@ -420,7 +449,13 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         app.cursor.1 + 1
     };
 
-    let row_seg = if vis_rows == orig_rows {
+    let row_seg = if let Mode::CellEdit(draft) = &app.mode
+        && let Some((slot, _)) = draft.insertion_slot(app)
+    {
+        format!("Row {}/{}", slot + 1, vis_rows + 1)
+    } else if matches!(app.mode, Mode::Normal) && app.table_focus != TableFocus::Data {
+        if vis_rows == 0 { "No visible rows".into() } else { "Esc:row 1".into() }
+    } else if vis_rows == orig_rows {
         format!("Row {row_pos}/{vis_rows}")
     } else {
         format!("Row {row_pos}/{vis_rows}/{orig_rows}")
@@ -446,7 +481,11 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
 
     let src_budget = avail.saturating_sub(tail.width() + 3); // 3 for " │ "
     let info = if src_budget >= 4 {
-        let src_shown = truncate_to_width(&clean_source, src_budget);
+        let src_shown = if app.member.is_some() {
+            super::browser::tail(&clean_source, src_budget)
+        } else {
+            truncate_to_width(&clean_source, src_budget)
+        };
         format!(" │ {src_shown}{tail}")
     } else {
         tail
@@ -477,17 +516,53 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
 pub(crate) fn draw_prompt_line(
     frame: &mut Frame,
     area: Rect,
+    pane_top: u16,
     app: &App,
     cursor_col_w: Option<usize>,
     theme: Theme,
-) {
+    diagnostic: Option<&ex::diagnostic::Diagnostic>,
+) -> Option<ex::GhostSource> {
+    let mut visible_ghost = None;
     if area.width == 0 || area.height == 0 {
-        return;
+        return None;
     }
+    let row_hint = if matches!(app.mode, Mode::Normal) && app.can_insert_row() {
+        " o:add"
+    } else {
+        ""
+    };
     let line = match &app.mode {
+        Mode::CellEdit(draft) => {
+            if let Some(error) = app.status_msg.as_deref() {
+                Line::from(Span::styled(
+                    format!(" {} · {}", sanitize_single_line(error), draft.hint(app)),
+                    Style::default().fg(theme.accent_yellow),
+                ))
+            } else {
+                Line::raw(format!(" {}", draft.hint(app)))
+            }
+        }
+        Mode::HeaderEdit(edit) => {
+            let mut cur = edit.cursor.min(edit.text.len());
+            while cur > 0 && !edit.text.is_char_boundary(cur) {
+                cur -= 1;
+            }
+            let preview = format!("{}▎{}", &edit.text[..cur], &edit.text[cur..]);
+            if let Some(error) = app.status_msg.as_deref() {
+                Line::from(Span::styled(
+                    format!(" {} · Rename: {preview} · Enter/Esc:apply  Tab:next col  Ctrl+c:cancel", sanitize_single_line(error)),
+                    Style::default().fg(theme.accent_yellow),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    format!(" [HEADER EDIT] {preview}  │  Enter/Esc:apply  Tab/S-Tab:next/prev col  Ctrl+c:cancel"),
+                    Style::default().fg(theme.accent_yellow),
+                ))
+            }
+        }
         Mode::Search(state) => {
             super::search_prompt::draw_input(frame, area, app, state, theme);
-            return;
+            return None;
         }
         Mode::Command(cmd) => {
             if cmd.history_search {
@@ -554,15 +629,14 @@ pub(crate) fn draw_prompt_line(
                 if has_left {
                     spans.push(Span::styled("‹", Style::default().fg(theme.accent_blue)));
                 }
-                let visible_input =
-                    sanitize_single_line(&cmd.input[win_start..win_end]).into_owned();
+                let visible_input = sanitize_single_line(&cmd.input[win_start..win_end]);
                 let used_w = 1
                     + usize::from(has_left)
-                    + UnicodeWidthStr::width(visible_input.as_str());
-                spans.push(Span::styled(
-                    visible_input,
-                    Style::default().fg(theme.fg_primary),
-                ));
+                    + visible_input.width();
+                super::widgets::push_input(
+                    &mut spans, &cmd.input, win_start..win_end,
+                    diagnostic.map(|d| &d.range), Style::default().fg(theme.fg_primary), theme,
+                );
                 if has_right {
                     spans.push(Span::styled("›", Style::default().fg(theme.accent_blue)));
                 } else {
@@ -575,6 +649,9 @@ pub(crate) fn draw_prompt_line(
                             if !shown_ghost.is_empty()
                                 && (shown_ghost != "…" || clean_suffix.as_ref() == "…")
                             {
+                                if !shown_ghost.trim().is_empty() {
+                                    visible_ghost = Some(ghost.source);
+                                }
                                 spans.push(Span::styled(
                                     shown_ghost,
                                     Style::default()
@@ -588,10 +665,7 @@ pub(crate) fn draw_prompt_line(
                 Line::from(spans)
             }
         }
-        Mode::Substitute(_) => Line::styled(
-            super::substitute::KEY_HINT,
-            Style::default().fg(theme.accent_yellow),
-        ),
+        Mode::Substitute(session) => super::substitute::prompt(app, session, area.width as usize, theme),
         Mode::FilterModal(fm) => {
             if fm.pending_insert_ctrl_r {
                 Line::from(Span::styled(
@@ -717,12 +791,13 @@ pub(crate) fn draw_prompt_line(
                 };
                 Line::from(Span::styled(
                     format!(
-                        " [SUMMARY] Enter/= keep  !:excl  Space:select{sort_part}{hist_part}  /:find  y:TSV  M:MD  Esc/q:close"
+                        " [SUMMARY] Enter:inspect  =:keep  !:excl  Space:select{sort_part}{hist_part}  /:find  y:TSV  M:MD  Esc/q:close"
                     ),
                     Style::default().fg(theme.fg_muted),
                 ))
             }
         }
+        Mode::Analysis(panel) => Line::styled(panel.hint(), Style::default().fg(theme.fg_muted)),
         Mode::GroupModal(grp) => {
             if grp.pending_g() {
                 Line::from(Span::styled(
@@ -735,24 +810,53 @@ pub(crate) fn draw_prompt_line(
                 let hint = if grp.search_active {
                     " [GROUP FIND] Tab/→:complete  ↑/↓:match  Enter:jump  ^u/^w:clear  Esc:cancel"
                 } else {
-                    " [GROUP] Enter/= keep  !:excl  Space:select  s/S:sort  /:find  y:TSV  M:MD  Esc/q:close"
+                    " [GROUP] Enter:inspect  =:keep  !:excl  Space:select  s/S:sort  /:find  y:TSV  M:MD  Esc/q:close"
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.fg_muted)))
             }
         }
         Mode::MetaDetail(meta) => {
-            if meta.pending_g {
+            if meta.edit.is_some() {
+                let text = if let Some(ref msg) = meta.status_msg {
+                    format!(
+                        " {} · Enter/Esc:apply  Ctrl+c:cancel",
+                        sanitize_single_line(msg)
+                    )
+                } else {
+                    " [META EDIT] Enter/Esc:apply  Ctrl+c:cancel  ^u/^w:clear".to_string()
+                };
+                Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(theme.accent_yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if meta.pending_g {
                 Line::from(Span::styled(
                     " [META g] gg:jump to first line  Esc:cancel",
                     Style::default()
                         .fg(theme.accent_cyan)
                         .add_modifier(Modifier::BOLD),
                 ))
+            } else if meta.pending_d() {
+                Line::from(Span::styled(
+                    " [META d] dd:delete metadata line  Esc:cancel",
+                    Style::default()
+                        .fg(theme.accent_cyan)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if meta.pending_c() {
+                Line::from(Span::styled(
+                    " [META c] cw:replace metadata line  Esc:cancel",
+                    Style::default()
+                        .fg(theme.accent_cyan)
+                        .add_modifier(Modifier::BOLD),
+                ))
             } else {
                 let hint = if meta.search_active {
-                    " [META FIND] Type:filter  Enter:jump  ^u/^w:clear  Esc:cancel"
+                    " [META FIND] Tab/→:complete  Enter:jump  ^u/^w:clear  Esc:cancel"
                 } else {
-                    " [META] Esc/q:close  j/k:line  J/K:scroll value  R:raw/KV  /:find  n/N:match  y/Y:copy"
+                    " [META] Esc/q:close  j/k:line  i/a/cw:edit  o/O:add  dd/x:del  u:undo  R:raw/KV  /:find  y/Y:copy"
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.fg_muted)))
             }
@@ -769,7 +873,7 @@ pub(crate) fn draw_prompt_line(
                 let hint = if detail.search_active {
                     " [DETAIL FIND] Tab/→:complete  ↑/↓:match  Enter:jump  ^u/^w:clear  Esc:cancel"
                 } else {
-                    " [DETAIL] Enter:jump to col  Esc/q:close  J/K:scroll value  Space/H:non-NA  /:find  y/Y:copy"
+                    " [DETAIL] i/cw/o:edit  Enter:jump to col  Esc/q:close  J/K:scroll value  Space/H:non-NA  /:find  y/Y:copy"
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.fg_muted)))
             }
@@ -793,6 +897,10 @@ pub(crate) fn draw_prompt_line(
         }
         Mode::ColJump(_) => Line::from(Span::styled(
             " [COL JUMP] Enter:jump  ↑/↓/Tab:select  →:complete  ^u/^w:clear  Esc:cancel",
+            Style::default().fg(theme.fg_muted),
+        )),
+        Mode::Files(_) => Line::from(Span::styled(
+            " [FILES] Enter:open  ↑/↓/Tab:select  →:complete  ^u/^w:clear  Esc:close",
             Style::default().fg(theme.fg_muted),
         )),
         Mode::SheetPicker(_) => Line::from(Span::styled(
@@ -821,10 +929,7 @@ pub(crate) fn draw_prompt_line(
         _ => {
             use crate::command::{StatusLevel, StatusMessage};
 
-            let is_visual = matches!(
-                app.mode,
-                Mode::VisualLine { .. } | Mode::VisualCol { .. } | Mode::VisualBlock { .. }
-            );
+            let is_visual = app.mode.is_visual();
             let status = app.status_msg.as_deref().map(StatusMessage::from_inferred);
             if matches!(
                 app.mode,
@@ -835,6 +940,20 @@ pub(crate) fn draw_prompt_line(
             ) && let Some(p) = app.pending_key()
                 && let Some(hint) = pending_key_hint(p, is_visual)
             {
+                let hint = match (p, app.count_buf()) {
+                    ('d', _) if app.table_focus == TableFocus::MetaBanner =>
+                        " [d] dd:delete all metadata (no count)  Esc:cancel".into(),
+                    ('d', _) if app.table_focus == TableFocus::Header =>
+                        " [d] dd:remove header (no count)  Esc:cancel".into(),
+                    ('c', _) if app.table_focus == TableFocus::MetaBanner =>
+                        " [c] Esc then Enter to edit metadata lines".into(),
+                    ('c', n) if !n.is_empty() => " [c] No count for cw · v then c to change cells".into(),
+                    ('c', _) if app.table_focus == TableFocus::Header =>
+                        " [c] cw:rename column  Esc:cancel".into(),
+                    ('y', n) if !n.is_empty() => format!(" {n}y_  w:copy {n} cells  y:copy {n} rows  Esc:cancel"),
+                    ('Y', n) if !n.is_empty() => format!(" {n}Y_  Y:copy {n} columns  Esc:cancel"),
+                    _ => hint.to_owned(),
+                };
                 Line::from(Span::styled(
                     hint,
                     Style::default()
@@ -859,6 +978,7 @@ pub(crate) fn draw_prompt_line(
                         .add_modifier(Modifier::BOLD),
                 ))
             } else if is_visual
+                && !(app.visual_feedback && status.is_some())
                 && !status.as_ref().is_some_and(|msg| matches!(msg.level, StatusLevel::Warn | StatusLevel::Error))
             {
                 let vim_hint = if super::editor::supports_buffer(app) && !app.view().transposed {
@@ -866,32 +986,86 @@ pub(crate) fn draw_prompt_line(
                 } else {
                     ""
                 };
+                let sel = app.current_visual_selection();
+                let mut band_tags = String::new();
+                if sel.is_some_and(|s| s.include_meta) {
+                    band_tags.push_str(" +META");
+                }
+                if sel.is_some_and(|s| s.include_header) {
+                    band_tags.push_str(" +HDR");
+                }
                 let hint = match &app.mode {
+                    mode if app.view().transposed => {
+                        let kind = match mode {
+                            Mode::VisualLine { .. } => "LINE",
+                            Mode::VisualCol { .. } => "COL",
+                            _ => "BLK",
+                        };
+                        format!(" [V-{kind}] hjkl:extend  y:copy  :w:export  Esc:cancel")
+                    }
                     Mode::VisualLine { .. } => {
-                        let rows = app.visual_row_range().map_or(0, |(r1, r2)| r2 - r1 + 1);
-                        format!(
-                            " [V-LINE {rows}R] j/k:extend{vim_hint}  d/x:remove rows  Enter:cmp  y/Y:copy  Space:mark  :w:export  Esc:cancel"
-                        )
+                        let rows = sel.and_then(|s| s.data_rows).map_or(0, |(r1, r2)| r2 - r1 + 1);
+                        let count_tag = if rows > 0 || band_tags.is_empty() {
+                            format!(" {rows}R")
+                        } else {
+                            String::new()
+                        };
+                        if !band_tags.is_empty() {
+                            let remove = if app.check_front_matter_editable().is_ok() { "  d/x:remove selection" } else { "" };
+                            format!(" [V-LINE{band_tags}{count_tag}] j/k:extend{remove}  y:copy  :w:export  Esc:cancel")
+                        } else {
+                            let inspect = match rows {
+                                1 => "Enter:view",
+                                2..=super::MAX_COMPARE_ROWS => "Enter:cmp",
+                                _ => "cmp:select 2–6",
+                            };
+                            format!(" [V-LINE{count_tag}] j/k:extend{vim_hint}  d/x:remove  p:replace  m:mutate  {inspect}  y:copy  Y:+hdr  Space:mark  :w:export  Esc:cancel")
+                        }
                     }
                     Mode::VisualCol { .. } => {
                         let cols = app.visual_col_range().map_or(0, |(c1, c2)| c2 - c1 + 1);
-                        format!(
-                            " [V-COL {cols}C] h/l:extend{vim_hint}  d/x/-:remove cols  o:keep-only  y/Y:copy  :w:export  Esc:cancel"
-                        )
+                        let actions = if sel.is_some_and(|s| s.include_meta) {
+                            "  j:deselect metadata".to_owned()
+                        } else if sel.is_some_and(|s| s.include_header) {
+                            "  d/x/-:hide cols  o:keep-only".to_owned()
+                        } else {
+                            format!("{vim_hint}  d/x/-:hide cols  o:keep-only  c:fill  m:mutate")
+                        };
+                        format!(" [V-COL{band_tags} {cols}C] h/l:extend  k:hdr/meta{actions}  y:copy  Y:+hdr  :w:export  Esc:cancel")
                     }
                     Mode::VisualBlock { .. } => {
-                        let (rows, cols) = app
-                            .visual_block_bounds()
-                            .map_or((0, 0), |(r1, r2, c1, c2)| (r2 - r1 + 1, c2 - c1 + 1));
-                        format!(
-                            " [V-BLK {rows}R×{cols}C] hjkl:extend{vim_hint}  y/Y:copy  :w:export  V:rows  Ctrl+v:cols  Esc:cancel"
-                        )
+                        let rows = sel.and_then(|s| s.data_rows).map_or(0, |(r1, r2)| r2 - r1 + 1);
+                        let cols = app.visual_col_range().map_or(0, |(c1, c2)| c2 - c1 + 1);
+                        let dim_tag = if rows > 0 || band_tags.is_empty() {
+                            format!(" {rows}R×{cols}C")
+                        } else {
+                            format!(" {cols}C")
+                        };
+                        if band_tags.is_empty() {
+                            format!(" [V-BLK{dim_tag}] hjkl:extend{vim_hint}  y:copy  Y:+hdr  d/x:clear  i:edit  c:fill  ^Y/^E:adj  m:mutate  :w:export  V:rows  Ctrl+v:cols  Esc:cancel")
+                        } else {
+                            format!(" [V-BLK{band_tags}{dim_tag}] hjkl:extend  y:copy  :w:export  V:rows  Ctrl+v:cols  Esc:cancel")
+                        }
                     }
                     _ => unreachable!(),
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.fg_muted)))
             } else if let Some(sm) = status {
                 let (icon, style) = theme.status_style(sm.level);
+                if sm.level == StatusLevel::Error && sm.text.contains('\n') {
+                    // Preserve multi-line diagnostics such as a Vim recovery path.
+                    // Grow upward inside this pane only, without changing the viewport.
+                    let width = usize::from(area.width);
+                    let lines: Vec<_> = format!("{icon}{}", sm.text).lines()
+                        .flat_map(|line| super::widgets::wrap_to_width(line, width))
+                        .take(usize::from(area.bottom().saturating_sub(pane_top)))
+                        .map(Line::raw).collect();
+                    let height = lines.len() as u16;
+                    let bounds = Rect::new(area.x, area.bottom() - height, area.width, height);
+                    frame.render_widget(Clear, bounds);
+                    frame.render_widget(Paragraph::new(lines).style(style), bounds);
+                    return None;
+                }
                 Line::from(Span::styled(
                     format!(" {icon}{}", sanitize_single_line(&sm.text)),
                     style,
@@ -900,49 +1074,65 @@ pub(crate) fn draw_prompt_line(
                 let raw_col = app.visible_col_header_name(app.cursor.1);
                 let col = sanitize_single_line(&raw_col);
                 let col_short = truncate_to_width(&col, 20);
+                let paste_hint = if app.can_paste_first_rows() { " p:paste rows" } else { "" };
                 let hint = if app.has_visible_meta_banner() {
                     format!(
-                        " [HEADER: {col_short}]  Enter:summary  y:name  s/S:sort  x:hide  =:filter  ↑:file header  ↓/Esc:row 1"
+                        " [HEADER: {col_short}]{row_hint}{paste_hint}  Enter:summary  i:rename  y:name  Y:row  dd:strip  V/v:select  s/S:sort  -:hide  =:filter  ↑:meta  ↓/Esc:row 1"
                     )
                 } else {
                     format!(
-                        " [HEADER: {col_short}]  Enter:summary  y:name  s/S:sort  x:hide  =:filter  ↓/Esc:row 1"
+                        " [HEADER: {col_short}]{row_hint}{paste_hint}  Enter:summary  i:rename  y:name  Y:row  dd:strip  V/v:select  s/S:sort  -:hide  =:filter  ↓/Esc:row 1"
                     )
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.accent_cyan)))
             } else if matches!(app.mode, Mode::Normal) && app.table_focus == TableFocus::MetaBanner {
                 Line::from(Span::styled(
-                    " [FILE METADATA]  Enter:inspect Key/Value  y:copy all  ↓:column header  Esc:row 1",
+                    " [FILE METADATA]  Enter:inspect/edit lines  y:copy all  dd:delete all  V/v:select  ↓:column header  Esc:row 1",
                     Style::default().fg(theme.accent_cyan),
                 ))
             } else if let Some(ref ls) = app.last_search
                 && ls.highlight_active
             {
                 let can_pop_filter = app.view().filter_rules.iter().any(|r| r.enabled);
-                let hint = if can_pop_filter {
+                let hint = if app.search_target_unavailable(ls) {
+                    " Original search column unavailable · / new search"
+                } else if ls.scope == SearchScope::CurrentCol && ls.phys_col.is_none() {
+                    " n/N:jump  :transpose then search a field to filter  Esc:clear search"
+                } else if can_pop_filter {
                     " n/N:jump  g=:keep  g!:exclude  gF:filter  Esc:clear search  q:pop filter  u:undo"
                 } else {
                     " n/N:jump  g=:keep  g!:exclude  gF:filter  Esc:clear search  F1:help"
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.accent_cyan)))
-            } else if !app.view().transposed && app.view().bookmarked_rows.len() >= 2 {
-                let total_bm = app.view().bookmarked_rows.len();
-                let vis_bm = app.cached_visible_bookmark_count();
-                let banner = if vis_bm == 0 {
-                    format!(" ★0/{total_bm} marked rows visible")
-                } else if vis_bm == total_bm {
-                    format!(
-                        " ★{total_bm} marked — :cmp compare │ :mw <file> export │ ]m/[m jump │ Space unmark"
-                    )
-                } else if vis_bm >= 2 {
-                    format!(
-                        " ★{vis_bm}/{total_bm} visible marked — :cmp compare │ :mw <file> ({vis_bm} rows) │ ]m/[m jump │ Space unmark"
-                    )
+            } else if !app.view().transposed
+                && (!app.view().bookmarked_rows.is_empty() || app.view().marked_parent.is_some())
+            {
+                let counts = app.bookmark_counts();
+                let (visible, total) = (counts.visible, counts.total);
+                let marks = if visible == total {
+                    format!("★{total} marked")
                 } else {
-                    format!(
-                        " ★{vis_bm}/{total_bm} visible marked — :mw <file> ({vis_bm} rows) │ ]m/[m jump"
-                    )
+                    format!("★{visible}/{total} visible marked")
                 };
+                let compare = match visible {
+                    2..=super::MAX_COMPARE_ROWS => ":cmp compare │ ",
+                    0 | 1 => "",
+                    _ => ":cmp limit 6 │ ",
+                };
+                let open = if app.view().marked_parent.is_some() {
+                    let unmarked = app.view().row_indices.len() - visible;
+                    if unmarked == 0 {
+                        "gr refresh".to_owned()
+                    } else {
+                        format!("{unmarked} unmarked · gr refresh")
+                    }
+                } else if counts.available == 0 {
+                    "Space to mark".to_owned()
+                } else {
+                    format!("gm ({} rows)", counts.available)
+                };
+                let jump = if visible > 0 { " │ ]m/[m jump │ Space toggle" } else { "" };
+                let banner = format!(" {marks}{} — {compare}:mw <file> ({visible} rows) │ {open}{jump}", counts.exclusions());
                 Line::from(Span::styled(banner, Style::default().fg(theme.accent_cyan)))
             } else if let Some(cell_preview) =
                 truncated_cell_preview_line(app, cursor_col_w, area.width as usize, theme)
@@ -963,7 +1153,11 @@ pub(crate) fn draw_prompt_line(
                 }
             {
                 Line::from(Span::styled(
-                    " KV cell · Enter:inspect · :unpack:extract columns · F1:help",
+                    if app.can_edit_current_cell() {
+                        " KV cell · i:edit · p:paste · Enter:inspect · :unpack:extract columns · F1:help"
+                    } else {
+                        " KV cell · Enter:inspect · :unpack:extract columns · F1:help"
+                    },
                     Style::default().fg(theme.fg_muted),
                 ))
             } else {
@@ -972,19 +1166,27 @@ pub(crate) fn draw_prompt_line(
                 } else {
                     ""
                 };
+                let cell_hint = if matches!(app.mode, Mode::Normal) && app.can_edit_current_cell() {
+                    " i:edit p:paste"
+                } else if matches!(app.mode, Mode::Normal) && app.can_paste_first_rows() {
+                    " p:paste rows"
+                } else {
+                    ""
+                };
                 let expanded = format!(
-                    " /:search  F:filter  C:cols  s/S:sort  K:stat  y/Y:copy  Enter:detail{editor_hint}  _:restore  u:undo  :w/:q  F1:help"
+                    " /:search  F:filter  C:cols  s/S:sort  K:stat  yw/yy/YY:copy{cell_hint}{row_hint} Enter:view{editor_hint} u:undo F1:help"
                 );
                 let hint = if usize::from(area.width) >= expanded.len() {
                     expanded
                 } else {
-                    format!(" /:find F:filter C:cols s:sort y:copy Enter:view{editor_hint} _:restore u:undo :w/:q F1:help")
+                    format!(" /:find F:filter C:cols yw:copy{cell_hint} Enter:view{row_hint}{editor_hint} _:restore u:undo :w/:q F1:help")
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.fg_muted)))
             }
         }
     };
     frame.render_widget(Paragraph::new(line).style(theme.base_style()), area);
+    visible_ghost
 }
 
 fn truncated_cell_preview_line(
@@ -1045,10 +1247,14 @@ fn truncated_cell_preview_line(
 fn pending_key_hint(pending: char, is_visual: bool) -> Option<&'static str> {
     match pending {
         'g' if is_visual => Some(" [g]  gg: extend selection to first row"),
-        'g' => Some(" [g]  gg: first row │ gc: col │ gs: sheet │ g/: row │ g=: keep │ g!: excl │ gF: filter"),
+        'g' => Some(" [g]  gg: first row │ gc: col │ g Space: pin/unpin │ gs: sheet │ gf: file │ gd: definition │ gm: marks │ gr: refresh │ g/: row │ g=: keep │ g!: excl │ gF: filter"),
         'z' => Some(" [z]  zz: center row  │  zt: top of screen  │  zb: bottom of screen"),
-        'd' => Some(" [d]  dd: remove rows from the table"),
-        'Z' => Some(" [Z]  ZQ: quit without saving  │  ZZ: save & quit (same as :wq)"),
+        'd' => Some(" [d]  dd: remove rows from the table  dw: clear cell  do/dp: transfer diff"),
+        'c' => Some(" [c]  cw: change cell  Esc: cancel"),
+        'y' => Some(" [y]  w: cells  y: rows  0/$: to edge  gg/G: to top/bottom"),
+        'Y' => Some(" [Y]  Y: copy columns"),
+        'G' => Some(" [yg]  g: copy to first row"),
+        'Z' => Some(" [Z]  ZQ: quit without saving  │  ZZ: save changes to :saveas target and close"),
         ']' => Some(" []]  ]m: next bookmark (★)"),
         '[' => Some(" [[]  [m: prev bookmark (★)"),
         _ => None,
@@ -1059,12 +1265,78 @@ fn pending_key_hint(pending: char, is_visual: bool) -> Option<&'static str> {
 // Search Live Hint Popup & `:` Fuzzy Command Palette Overlay
 // ---------------------------------------------------------------------------
 
+/// Drop whole, lower-priority hints when the pane is narrow. A clipped
+/// shortcut without its action would be ambiguous.
+fn shortcut_line(width: usize, theme: Theme, hints: &[(&'static str, &'static str)]) -> Line<'static> {
+    let key_style = Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD);
+    let action_style = Style::default().fg(theme.fg_primary);
+    let mut line = Line::default();
+    let mut used = 0;
+    for &(key, action) in hints {
+        let gap = if used == 0 { 0 } else { 2 };
+        let needed = gap + key.width() + 1 + action.width();
+        if used + needed > width {
+            continue;
+        }
+        if gap > 0 {
+            line.push_span("  ");
+        }
+        line.push_span(Span::styled(key, key_style));
+        line.push_span(" ");
+        line.push_span(Span::styled(action, action_style));
+        used += needed;
+    }
+    line
+}
+
+fn command_footer(
+    width: usize,
+    theme: Theme,
+    cmd: &super::CommandState,
+    tab_action: Option<&'static str>,
+    ghost: Option<ex::GhostSource>,
+) -> Line<'static> {
+    if cmd.palette_navigated {
+        return shortcut_line(width, theme, &[
+            ("Tab/Enter", "insert"), ("↑↓", "select"), ("Esc", "deselect"),
+        ]);
+    }
+    let mut hints = Vec::with_capacity(7);
+    let compact = width < 35;
+    if ghost == Some(ex::GhostSource::History) {
+        // An actual history suggestion already has priority over Tab completion.
+        hints.push(("Tab/^E", if compact { "accept" } else { "accept suggestion" }));
+    } else {
+        if let Some(action) = tab_action {
+            let action = match action {
+                "candidate" if compact => "pick",
+                "complete" if compact => "fill",
+                other => other,
+            };
+            hints.push(("Tab", action));
+        }
+        if ghost.is_some() {
+            hints.push(("^E", if compact { "accept" } else { "accept suggestion" }));
+        }
+    }
+    if tab_action.is_some() {
+        hints.push(("↑↓", "select"));
+    }
+    if !cmd.input.is_empty() {
+        hints.push(("Enter", "run"));
+    }
+    hints.extend([("^R", "history"), ("Esc", "cancel"), ("^P/^N", "prev/next"), ("F1", "help")]);
+    shortcut_line(width, theme, &hints)
+}
+
 pub(crate) fn draw_command_palette(
     frame: &mut Frame,
     table_area: Rect,
     app: &App,
     cmd: &super::CommandState,
     theme: Theme,
+    diagnostic: Option<&ex::diagnostic::Diagnostic>,
+    visible_ghost: Option<ex::GhostSource>,
 ) {
     if table_area.width < 24 || table_area.height < 4 {
         return;
@@ -1137,13 +1409,11 @@ pub(crate) fn draw_command_palette(
             }
         }
 
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Tab/Enter: fill  ↑/↓/^R: select  Esc: back",
-                inner_w,
-            ),
-            Style::default().fg(theme.fg_muted),
-        )));
+        lines.push(shortcut_line(inner_w, theme, if shown > 0 {
+            &[("Tab/Enter", "fill"), ("↑↓/^R", "select"), ("Esc", "back")]
+        } else {
+            &[("Esc", "back")]
+        }));
 
         let title = format!(
             " Command History ({}/{}) ",
@@ -1160,8 +1430,66 @@ pub(crate) fn draw_command_palette(
         Some(prefix) => (prefix, cmd.arg_complete_cursor.unwrap_or(prefix.len())),
         None => (cmd.input.as_str(), cmd.cursor),
     };
-    if let Some(arg_pal) = ex::build_ex_arg_palette(app, arg_seed, arg_seed_cursor) {
-        let err_rows = usize::from(cmd.last_error.is_some());
+    if let Some(arg_pal) = ex::live_palette(app, arg_seed, arg_seed_cursor) {
+        // The candidate list stays anchored to the original prefix while Tab cycles.
+        // Do not display a creation/overwrite message for that old draft.
+        let cycling = cmd.arg_complete_prefix.is_some() && arg_pal.is_fs_path;
+        let hint = if cycling {
+            arg_pal
+                .candidates
+                .get(cmd.arg_complete_idx)
+                .map_or("Tab: cycle", |item| match item.badge.as_str() {
+                    "dir" => "→: browse directory · Tab: cycle",
+                    "exists" => "Existing file · check overwrite policy with → before running",
+                    "ext" => "New filename · →: review format and target",
+                    _ => "Tab: cycle · →: accept",
+                })
+        } else {
+            &arg_pal.syntax_hint
+        };
+        let tab_action = if arg_pal.candidates.is_empty() {
+            None
+        } else if cmd.arg_complete_prefix.is_some() {
+            Some("cycle")
+        } else if arg_pal.is_fs_path {
+            Some("complete")
+        } else {
+            Some("candidate")
+        };
+        if table_area.height < 6 {
+            let idx = if cmd.arg_complete_prefix.is_some() {
+                cmd.arg_complete_idx
+            } else {
+                cmd.selected
+            };
+            let row = arg_pal.candidates.get(idx).map(|c| {
+                format!(
+                    "Tab {}/{} {}",
+                    idx + 1,
+                    arg_pal.candidates.len(),
+                    sanitize_single_line(&c.label)
+                )
+            });
+            let mut lines = vec![if let Some(issue) = diagnostic {
+                Line::styled(format!("✗ {}", sanitize_single_line(&issue.message)),
+                    Style::default().fg(theme.accent_red).add_modifier(Modifier::BOLD))
+            } else {
+                Line::raw(sanitize_single_line(hint).into_owned())
+            }];
+            if let Some(row) = row {
+                lines.push(Line::from(row));
+            }
+            lines.push(command_footer(table_area.width as usize, theme, cmd, tab_action, visible_ghost));
+            let area = Rect {
+                y: table_area.bottom() - lines.len() as u16,
+                height: lines.len() as u16,
+                ..table_area
+            };
+            frame.render_widget(Clear, area);
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+        let err_rows = usize::from(diagnostic.is_some());
         let syntax_rows = 1usize;
         let max_items = table_area
             .height
@@ -1182,8 +1510,8 @@ pub(crate) fn draw_command_palette(
         frame.render_widget(Clear, popup);
 
         let mut lines = Vec::new();
-        if let Some(ref err) = cmd.last_error {
-            let clean_err = sanitize_single_line(err);
+        if let Some(issue) = diagnostic {
+            let clean_err = sanitize_single_line(&issue.message);
             lines.push(Line::from(Span::styled(
                 truncate_to_width(&format!("✗ {clean_err}"), inner_w),
                 Style::default()
@@ -1194,7 +1522,7 @@ pub(crate) fn draw_command_palette(
 
         // Always-visible syntax & contextual tip strip at the top of the drawer.
         lines.push(Line::from(Span::styled(
-            truncate_to_width(&sanitize_single_line(&arg_pal.syntax_hint), inner_w),
+            truncate_to_width(&sanitize_single_line(hint), inner_w),
             Style::default().fg(theme.accent_cyan),
         )));
 
@@ -1223,7 +1551,20 @@ pub(crate) fn draw_command_palette(
                     "  "
                 };
                 let clean_lbl = sanitize_single_line(&cand.label);
-                let lbl_col = pad_to_width(&clean_lbl, 22);
+                let label_width = inner_w.saturating_sub(2).min(22);
+                let short_label = if UnicodeWidthStr::width(clean_lbl.as_ref()) > label_width {
+                    let mut start = clean_lbl.len();
+                    for (offset, _) in clean_lbl.char_indices().rev() {
+                        if UnicodeWidthStr::width(&clean_lbl[offset..]) >= label_width {
+                            break;
+                        }
+                        start = offset;
+                    }
+                    format!("…{}", &clean_lbl[start..])
+                } else {
+                    clean_lbl.into_owned()
+                };
+                let lbl_col = pad_to_width(&short_label, label_width);
                 let mut spans = vec![
                     Span::styled(
                         marker,
@@ -1246,7 +1587,7 @@ pub(crate) fn draw_command_palette(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
-                let mut used_w = 24usize;
+                let mut used_w = label_width + 2;
                 if !cand.badge.is_empty() && used_w + 4 < inner_w {
                     let badge_txt = format!(" [{}]", sanitize_single_line(&cand.badge));
                     let badge_shown = truncate_to_width(&badge_txt, inner_w.saturating_sub(used_w));
@@ -1268,19 +1609,16 @@ pub(crate) fn draw_command_palette(
             }
         }
 
-        let footer_hint = if arg_pal.candidates.is_empty() {
-            "Enter: run  ^R: history  ^F: modal  Esc: cancel"
-        } else if cmd.palette_navigated {
-            "Enter/Tab: insert selected  ↑/↓: pick  Esc: cancel"
-        } else {
-            "Tab/→: complete  ↑/↓: pick from list  Enter: run  ^R: history  Esc: cancel"
-        };
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(footer_hint, inner_w),
-            Style::default().fg(theme.fg_muted),
-        )));
+        lines.push(command_footer(inner_w, theme, cmd, tab_action, visible_ghost));
 
-        let block = theme.modal_block(arg_pal.title, theme.accent_cyan);
+        let block = theme.modal_block(
+            if cycling {
+                " Path completion ".into()
+            } else {
+                sanitize_single_line(&arg_pal.title).into_owned()
+            },
+            theme.accent_cyan,
+        );
         frame.render_widget(Paragraph::new(lines).block(block), popup);
         return;
     }
@@ -1292,7 +1630,7 @@ pub(crate) fn draw_command_palette(
     };
     let hits = ex::match_commands_for_input(&cmd.input);
     let total_items = recent.len() + hits.len();
-    let err_rows = usize::from(cmd.last_error.is_some());
+    let err_rows = usize::from(diagnostic.is_some());
     let max_items = table_area
         .height
         .saturating_sub(3 + err_rows as u16)
@@ -1312,8 +1650,8 @@ pub(crate) fn draw_command_palette(
     frame.render_widget(Clear, popup);
 
     let mut lines = Vec::new();
-    if let Some(ref err) = cmd.last_error {
-        let clean_err = sanitize_single_line(err);
+    if let Some(issue) = diagnostic {
+        let clean_err = sanitize_single_line(&issue.message);
         lines.push(Line::from(Span::styled(
             truncate_to_width(&format!("✗ {clean_err}"), inner_w),
             Style::default()
@@ -1324,7 +1662,7 @@ pub(crate) fn draw_command_palette(
     if total_items == 0 {
         lines.push(Line::from(Span::styled(
             truncate_to_width(
-                "Tab/→: accept ghost/complete | ^R: history | ^F: modal | Enter: run",
+                "No matching commands",
                 inner_w,
             ),
             Style::default().fg(theme.accent_cyan),
@@ -1379,13 +1717,8 @@ pub(crate) fn draw_command_palette(
         }
     }
 
-    lines.push(Line::from(Span::styled(
-        truncate_to_width(
-            "Tab/→: accept  ↑/↓: select  ^R: history  ^P/^N: prev/next  Enter: run",
-            inner_w,
-        ),
-        Style::default().fg(theme.fg_muted),
-    )));
+    let tab_action = (total_items > 0).then_some("candidate");
+    lines.push(command_footer(inner_w, theme, cmd, tab_action, visible_ghost));
 
     let block = theme.modal_block(" Ex Command Palette ", theme.accent_blue);
     frame.render_widget(Paragraph::new(lines).block(block), popup);

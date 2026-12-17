@@ -14,10 +14,10 @@ use vitab::cli::{
 use vitab::excel::{ExcelWorkbookMeta, is_excel_path, list_sheets, load_excel_sheet};
 #[cfg(test)]
 use vitab::ops::run_pipeline;
-use vitab::ops::{OpsError, TableView, run_pipeline_with_reports};
+use vitab::ops::{OpsError, run_pipeline_with_reports};
 use vitab::sanitize_tty_text;
 use vitab::table::{DataTable, LoadOptions, delimiter_label, detect_delimiter, detect_file_delimiter};
-use vitab::tui::{App, run_tui};
+use vitab::tui::{App, build_tui_app, run_tui};
 use vitab::writer::{ExportScope, write_delimited, write_pretty};
 
 fn write_stdout_or_clean(text: &str) -> Result<(), RunExit> {
@@ -125,7 +125,7 @@ enum RunExit {
 
 fn version_text(program: &str) -> String {
     format!(
-        "{program} {}\nbuild {}  git {}  profile {}\n",
+        "{program} {} (build {}, git {}, {})\n",
         env!("CARGO_PKG_VERSION"),
         env!("VITAB_BUILD_TIME"),
         env!("VITAB_BUILD_GIT"),
@@ -196,6 +196,19 @@ fn run() -> Result<(), RunExit> {
         || args.pretty.is_some()
         || args.no_tui
         || (!io::stdout().is_terminal() && !args.force_tui);
+
+    if !is_stdin && args.file.as_deref().is_some_and(|path| {
+        path.is_dir() || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    }) {
+        if headless || args.list_sheets {
+            return Err(RunExit::UsageError(
+                "Directory and ZIP browsing requires the interactive terminal. Select a table in ViTab or pass a regular file for batch operations.".into(),
+            ));
+        }
+        let mut app = App::browse(&args).map_err(RunExit::Error)?;
+        set_startup_theme(&mut app, args.theme);
+        return run_tui(app).map_err(|e| RunExit::Error(e.to_string()));
+    }
 
     let head_prefix_limit = if headless {
         match args.ops.first() {
@@ -425,31 +438,6 @@ fn set_startup_theme(app: &mut App, mode: ThemeMode) {
     app.mono_theme |= mode == ThemeMode::Mono
         || (mode == ThemeMode::Auto
             && std::env::var("VITAB_THEME").is_ok_and(|v| v.trim().eq_ignore_ascii_case("mono")));
-}
-
-fn build_tui_app(
-    table: DataTable,
-    source_path: Option<std::path::PathBuf>,
-    source_bio_format: vitab::table::BioFormat,
-    view: TableView,
-    load_opts: LoadOptions,
-    table_replaced: bool,
-) -> App {
-    let mut initial_view = TableView::initial(&table);
-    initial_view.col_order = (0..table.base_num_cols()).collect();
-    if table_replaced
-        && let Some(t_pos) = view.cli_prefix_ops.iter().rposition(|op| matches!(op, vitab::ops::PipelineOp::Transpose))
-    {
-        initial_view.cli_prefix_ops = view.cli_prefix_ops[..=t_pos].to_vec();
-        initial_view.prefix_col_order = Some(initial_view.col_order.clone());
-    }
-    let mut app = App::new(table, source_path, Some(initial_view.clone()));
-    app.source_bio_format = source_bio_format;
-    app.load_opts = load_opts;
-    if view != initial_view {
-        app.push_startup_view(view);
-    }
-    app
 }
 
 #[cfg(test)]

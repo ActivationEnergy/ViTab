@@ -695,7 +695,8 @@ pub fn write_xlsx_with_policy(
         write_xlsx_transposed(worksheet, table, view, effective_scope, &header_fmt)?
     } else {
         let cols = match effective_scope {
-            ExportScope::RectBlock { c1, c2, .. } => {
+            ExportScope::RectBlock { c1, c2, .. }
+            | ExportScope::FrontMatterOnly { c1, c2, .. } => {
                 &view.col_order[resolve_inclusive_range(c1, c2, view.col_order.len())]
             }
             ExportScope::AllVisible | ExportScope::RowRange(_, _) | ExportScope::Bookmarked => {
@@ -725,10 +726,12 @@ pub fn write_xlsx_with_policy(
                     .copied()
                     .filter(|r| view.bookmarked_rows.contains(r))
                     .collect(),
+                ExportScope::FrontMatterOnly { .. } => Vec::new(),
             };
+            let include_header = effective_scope.includes_source_header(table, view);
             let total_excel_rows = row_indices
                 .len()
-                .saturating_add(usize::from(table.headers().is_some()));
+                .saturating_add(usize::from(include_header));
             if total_excel_rows > MAX_EXCEL_ROWS {
                 return Err(ExcelError::XlsxWrite(format!(
                     "table has {total_excel_rows} rows (including header), exceeding Excel's .xlsx limit of {MAX_EXCEL_ROWS} rows (use --filter or --head)"
@@ -738,7 +741,7 @@ pub fn write_xlsx_with_policy(
             let mut col_widths = vec![8usize; cols.len()];
             let mut excel_row: u32 = 0;
 
-            if table.headers().is_some() {
+            if include_header {
                 for (c_idx, &phys_col) in cols.iter().enumerate() {
                     let name = table.col_name(phys_col).unwrap_or("");
                     col_widths[c_idx] = col_widths[c_idx].max(name.width() + 2);
@@ -855,7 +858,7 @@ fn write_xlsx_transposed(
         ExportScope::RowRange(r1, r2) | ExportScope::RectBlock { r1, r2, .. } => {
             &view.col_order[resolve_inclusive_range(r1, r2, view.col_order.len())]
         }
-        ExportScope::AllVisible | ExportScope::Bookmarked => &view.col_order[..],
+        ExportScope::AllVisible | ExportScope::Bookmarked | ExportScope::FrontMatterOnly { .. } => &view.col_order[..],
     };
     if trows.is_empty() {
         return Ok(0);
@@ -866,9 +869,10 @@ fn write_xlsx_transposed(
         ExportScope::RectBlock { c1, c2, .. } => {
             &all_tcols[resolve_inclusive_range(c1, c2, all_tcols.len())]
         }
-        ExportScope::AllVisible | ExportScope::RowRange(_, _) | ExportScope::Bookmarked => {
-            &all_tcols[..]
-        }
+        ExportScope::AllVisible
+        | ExportScope::RowRange(_, _)
+        | ExportScope::Bookmarked
+        | ExportScope::FrontMatterOnly { .. } => &all_tcols[..],
     };
     if tcols.is_empty() {
         return Ok(0);

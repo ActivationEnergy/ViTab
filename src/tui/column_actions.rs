@@ -26,7 +26,7 @@ pub struct RestoreColumns {
     selected: BTreeSet<usize>,
     cursor: usize,
     query: String,
-    searching: bool,
+    pub(super) searching: bool,
     error: Option<String>,
 }
 
@@ -59,15 +59,26 @@ impl App {
         let mut shared = false;
         let previous = next.filter_rules.len();
         let mut rules = std::mem::take(&mut next.filter_rules);
+        let mut kept = 0;
         rules.retain(|rule| {
-            match filter_scope_for_column(&rule.expr, &self.table, &view.col_order, col) {
+            if next.suspended_filters.get(kept).is_some() {
+                kept += 1;
+                return true;
+            }
+            let keep = match filter_scope_for_column(&rule.expr, &self.table, &view.col_order, col) {
                 ColumnFilterScope::ColumnOnly => false,
                 ColumnFilterScope::Shared => {
                     shared |= rule.enabled;
                     true
                 }
                 ColumnFilterScope::Other => true,
+            };
+            if keep {
+                kept += 1;
+            } else {
+                next.suspended_filters.remove_rule(kept);
             }
+            keep
         });
         let removed = previous - rules.len();
         let title = self
@@ -172,6 +183,21 @@ impl App {
                     picker.cursor = (picker.cursor + 1).min(picker.matches.len().saturating_sub(1));
                 }
             }
+            KeyCode::Tab | KeyCode::Right if plain && picker.searching => {
+                if let Some(&col) = picker.matches.get(picker.cursor) {
+                    picker.query = self
+                        .table
+                        .col_name(col)
+                        .filter(|s| {
+                            !picker.query.starts_with('$')
+                                && !s.is_empty()
+                                && !s.chars().any(char::is_control)
+                        })
+                        .map_or_else(|| format!("{}{}", '$', col + 1), str::to_owned);
+                    picker.update_query(self);
+                    picker.cursor = picker.matches.iter().position(|&i| i == col).unwrap_or(0);
+                }
+            }
             KeyCode::Backspace if picker.searching => {
                 picker.query.pop();
                 picker.update_query(self);
@@ -272,8 +298,10 @@ pub(super) fn draw_restore_columns(
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), panels[1]);
-    let footer = picker.error.as_deref().unwrap_or(if picker.searching {
-        "Enter: Done searching · Esc: List"
+    let footer = picker.error.as_deref().unwrap_or(if picker.searching && picker.matches.is_empty() {
+        "No matches · Edit query · Esc List · F1 Help"
+    } else if picker.searching {
+        "Tab/→ Complete · ↑↓ Pick · Enter/Esc List"
     } else {
         "↑/↓ Move · Space Select · Enter Restore · / Find · q/Esc Cancel"
     });

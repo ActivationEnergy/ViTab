@@ -125,6 +125,24 @@ fn prop_cli_replay_equivalence() {
 }
 
 #[test]
+fn unpack_wildcard_replay_keeps_the_source_and_custom_separator_after_filtering() {
+    let source = b"id\tmy:attr\tgroup\nA\tID:A,Name:Bob\tkeep\nB\tID:B,Age:20\tkeep\nC\tID:C,Rare:1\tdrop\n";
+    let load = || DataTable::from_reader(source.as_slice(), false, LoadOptions::default()).unwrap();
+    let mut app = App::new(load(), None, None);
+    ex::execute_ex_command(&mut app, "filter $group == keep").unwrap();
+    ex::execute_ex_command(&mut app, "unpack -s ,: +${my:attr}:*").unwrap();
+    let command = format_cli_command(Some("input.tsv"), &app.table, app.view());
+    let replay = parse_args(shell_split(&command).unwrap()).unwrap();
+    let (table, view, _) = run_pipeline(load(), &replay.ops).unwrap();
+    assert_eq!(view.col_order, app.view().col_order);
+    assert_eq!(view.row_indices.as_ref(), &[0, 1]);
+    assert_eq!(view.col_order, [0, 1, 3, 4, 5, 2]);
+    assert_eq!(table.cell(0, 4), "Bob");
+    assert_eq!(table.cell(1, 5), "20");
+    assert_eq!(table.cell(1, 4), "");
+}
+
+#[test]
 fn replay_retains_filter_bindings_before_hiding_a_duplicate_and_unpacking() {
     let source = b"status\tstatus\tmy attr\nkeep\tz\tID=A;score=3\ndrop\ta\tID=B;score=1\nkeep\tb\tID=C;score=5\n";
     let load = || DataTable::from_reader(source.as_slice(), false, LoadOptions::default()).unwrap();
@@ -198,6 +216,10 @@ fn prop_dynamic_complete_panic_free_and_injection_safe() {
 /// P5.3: Arbitrary malformed Ex commands and FilterModal autocomplete strings NEVER panic and leave view untouched on error.
 #[test]
 fn prop_ex_and_filter_autocomplete_total_safety_and_atomicity() {
+    // Another generated fragment can close the quote and turn a malformed
+    // write into a valid command. Keep any resulting files in this fixture.
+    let outputs = tempfile::tempdir().unwrap();
+    let write_prefix = format!("w \"{}", outputs.path().join("unterminated").display());
     run_prop(
         "ex_and_filter_ac_safety",
         0x5003,
@@ -259,7 +281,8 @@ fn prop_ex_and_filter_autocomplete_total_safety_and_atomicity() {
             let rows_before = app.view().row_indices.to_vec();
             let cols_before = app.view().col_order.clone();
             let n_cols_before = app.table.num_cols();
-            if ex::execute_ex_command(&mut app, input).is_err()
+            let command = input.replace("w \"unterminated", &write_prefix);
+            if ex::execute_ex_command(&mut app, &command).is_err()
                 && (app.view().row_indices.as_ref() != rows_before.as_slice()
                     || app.view().col_order != cols_before
                     || app.table.num_cols() != n_cols_before)
@@ -286,4 +309,20 @@ fn prop_ex_and_filter_autocomplete_total_safety_and_atomicity() {
             Ok(())
         },
     );
+}
+
+#[test]
+fn addcol_with_spaces_and_dedup_replay_faithfully_via_cli() {
+    let source = b"id\tgroup\tscore\n1\tA\t10\n2\tA\t20\n3\tB\t30\n";
+    let load = || DataTable::from_reader(source.as_slice(), false, LoadOptions::default()).unwrap();
+    let mut app = App::new(load(), None, None);
+    ex::execute_ex_command(&mut app, "addcol total score = $score * 2").unwrap();
+    ex::execute_ex_command(&mut app, "dedup group").unwrap();
+    let command = format_cli_command(Some("input.tsv"), &app.table, app.view());
+    let replay = parse_args(shell_split(&command).unwrap()).unwrap();
+    let (rt, rv, _) = run_pipeline(load(), &replay.ops).unwrap();
+    assert_eq!(rv.row_indices, app.view().row_indices);
+    assert_eq!(rv.col_order, app.view().col_order);
+    assert_eq!(rt.cell(0, 3), "20");
+    assert_eq!(rt.cell(2, 3), "60");
 }

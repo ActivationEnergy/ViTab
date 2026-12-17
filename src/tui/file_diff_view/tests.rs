@@ -1,5 +1,6 @@
 use super::*;
 use crate::table::LoadOptions;
+use ratatui::style::Color;
 
 fn table(text: &str) -> DataTable {
     DataTable::from_reader(text.as_bytes(), false, LoadOptions::default()).unwrap()
@@ -29,6 +30,27 @@ fn command(app: &mut App, text: &str) -> AppAction {
 fn switch(app: &mut App) {
     app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
     key(app, 'w');
+}
+
+#[test]
+fn switching_panes_cancels_counts_before_following_the_peer() {
+    let text = "id\tvalue\n1\ta\n2\tb\n3\tc\n4\td\n";
+    for prefix in ["2", "k2"] {
+        let mut app = App::new(table(text), None, None);
+        app.open_file_diff(table(text), "peer".into(), &DiffOptions::default(), false, false).unwrap();
+        for ch in prefix.chars() {
+            key(&mut app, ch);
+        }
+        switch(&mut app);
+        key(&mut app, 'j');
+        switch(&mut app);
+        assert!(app.count_buf().is_empty());
+        assert_eq!(app.table_focus, TableFocus::Data);
+        key(&mut app, 'd');
+        key(&mut app, 'd');
+        assert_eq!(app.view().row_indices.len(), 3);
+        assert_eq!(app.file_diff.as_ref().unwrap().right.view().row_indices.len(), 4);
+    }
 }
 
 #[test]
@@ -89,6 +111,14 @@ fn standalone_diff_folds_equal_runs_but_keeps_vim_context_and_full_exports() {
     assert!(screen.contains("row-045"));
     assert!(!screen.contains("row-032") && !screen.contains("row-046"));
     assert!(screen.contains("CHANGED"));
+
+    // A range spanning a fold must not leave a previous single-row dd armed.
+    for ch in "ddu20dd".chars() {
+        key(&mut app, ch);
+    }
+    assert!(app.status_msg.as_deref().unwrap().contains("crosses a fold"));
+    key(&mut app, '.');
+    assert_eq!(app.view().row_indices.len(), 80);
 
     for right in [false, true] {
         if right {
@@ -304,6 +334,41 @@ fn comparison_opens_with_wrong_header_and_recomputes_after_role_change() {
 }
 
 #[test]
+fn diff_help_returns_to_the_same_expanded_value_and_pane() {
+    let mut app = App::new(table("id\tname\n1\tleft\n2\ta\n"), None, None);
+    app.open_file_diff(
+        table("id\tname\n1\tright\n2\tb\n"),
+        "peer.tsv".into(),
+        &DiffOptions::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    switch(&mut app);
+    command(&mut app, "diffdetail");
+    enter(&mut app);
+    let snapshot = |app: &App| {
+        let diff = app.file_diff.as_ref().unwrap();
+        let panel = diff.inspection.as_ref().unwrap();
+        (
+            diff.active_right,
+            panel.panel,
+            panel.cursor,
+            panel.value_scroll,
+        )
+    };
+    let before = snapshot(&app);
+    assert_eq!(before.3, Some(0));
+    let f1 = KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE);
+    app.handle_key(f1);
+    assert!(matches!(app.active_table_mut().mode, Mode::Help(_)));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(snapshot(&app), before);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(snapshot(&app).3, None);
+}
+
+#[test]
 fn both_panes_keep_normal_keys_and_undo_without_realigning_hidden_records() {
     let mut app = App::new(table("id\tvalue\nA\t1\nX\t9\nK\t2\nB\t3\n"), None, None);
     app.open_file_diff(
@@ -415,6 +480,133 @@ fn substitution_refreshes_comparison_marks_and_undo_clears_them() {
 }
 
 #[test]
+fn rejected_transfers_disarm_only_the_requesting_pane() {
+    let source = "id\tvalue\tflag\nA\ta\t0\nB\tb\t1\nC\tc\t0\n";
+    for (peer, setup, keys, reason) in [
+        ("id\tvalue\tflag\nA\ta\t0\nC\tc\t0\n", "", "ldddo", "unpaired"),
+        (source, "", "ldddp", "already match"),
+        (source, "cut id,flag", "ldddp", "Reveal both"),
+        (source, "addcol metric = 0", "dddp", "original or unpacked"),
+    ] {
+        // Give the peer its own repeatable assignment on an editable field.
+        let mut other = App::new(table(peer), None, None);
+        let mut app = App::new(table(source), None, None);
+        if setup.starts_with("addcol") {
+            // Derived fields only pair with other derived fields.
+            command(&mut app, "addcol metric = 1");
+            command(&mut other, setup);
+        }
+        for c in "0lcwseed".chars() { key(&mut other, c); }
+        other.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        if setup.starts_with("cut") {
+            command(&mut other, setup);
+        }
+        let before = other.history.step_position();
+        let removed = app.history.step_position().0 + 1;
+        let options = DiffOptions { keys: vec!["id".into()], ..Default::default() };
+        app.open_comparison(other, &options, false, false).unwrap();
+        for c in keys.chars() { key(&mut app, c); }
+        assert!(app.status_msg.as_deref().unwrap().contains(reason), "{:?}", app.status_msg);
+        key(&mut app, '.');
+        assert_eq!(app.view().row_indices.as_ref(), &[1, 2], "{reason}");
+        assert_eq!(app.history.step_position(), (removed, removed));
+        switch(&mut app);
+        assert_eq!(app.active_table_mut().history.step_position(), before);
+        if setup.starts_with("cut") {
+            command(&mut app, "cut id,value,flag");
+        }
+        for c in "G0l.".chars() { key(&mut app, c); }
+        let peer = app.active_table_mut();
+        assert_eq!(peer.table.cell(peer.table.num_rows() - 1, 1), "seed", "{reason}");
+    }
+}
+
+#[test]
+fn transfers_reset_repeat_on_the_initiator_and_the_changed_target() {
+    for (right, inspect, push) in [(false, false, true), (true, true, true), (true, false, false), (false, true, false)] {
+        let mut app = App::new(table("id\tv\nA\t0\nB\tleft\nC\t3\n"), None, None);
+        let options = DiffOptions { keys: vec!["id".into()], ..Default::default() };
+        app.open_file_diff(table("id\tv\nA\t0\nB\tright\nC\t3\n"), "peer".into(), &options, false, false).unwrap();
+        if !right { switch(&mut app); }
+        for c in "lcwseed".chars() { key(&mut app, c); }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        switch(&mut app);
+        assert_eq!(app.active_right(), right);
+        for c in "0ldd".chars() { key(&mut app, c); }
+        if inspect {
+            enter(&mut app);
+            assert!(matches!(app.file_diff.as_ref().unwrap().inspection,
+                Some(Inspection { panel: DiffPanel::Fields, .. })));
+        }
+        key(&mut app, 'd');
+        key(&mut app, if push { 'p' } else { 'o' });
+        key(&mut app, '.');
+        let expected = if right == push { "right" } else { "left" };
+        let requesting = app.active_table_mut();
+        assert_eq!(requesting.view().row_indices.as_ref(), &[1, 2]);
+        assert_eq!(requesting.table.cell(1, 1), expected);
+        assert_eq!(requesting.history.step_position().0, if push { 1 } else { 2 });
+        switch(&mut app);
+        assert_eq!(app.active_table_mut().table.cell(1, 1), expected);
+        if push {
+            key(&mut app, '.');
+            assert_eq!(app.active_table_mut().history.step_position(), (2, 2));
+        } else {
+            switch(&mut app);
+        }
+        key(&mut app, 'u');
+        assert_eq!(app.active_table_mut().table.cell(1, 1), if expected == "left" { "right" } else { "left" });
+    }
+}
+
+#[test]
+fn folded_records_do_not_intercept_header_metadata_or_review_keys() {
+    let text = "## note\nid\tvalue\nA\t1\nB\t2\nC\t3\n";
+    let folded = || {
+        let mut app = App::new(table(text), None, None);
+        app.open_file_diff(table(text), "peer".into(), &DiffOptions::default(), false, true).unwrap();
+        for c in "zodduzcgg".chars() { key(&mut app, c); }
+        assert!(app.last_table_edit.is_some());
+        assert!(app.file_diff.as_ref().unwrap().displayed_folds(&app).unwrap().at(0).is_some());
+        app
+    };
+    for (keys, focus) in [("k", TableFocus::Header), ("kk", TableFocus::MetaBanner)] {
+        for action in [".", "dw", "do", "dp"] {
+            let mut app = folded();
+            for c in keys.chars().chain(action.chars()) {
+                key(&mut app, c);
+            }
+            assert_eq!(app.table_focus, focus, "{keys}{action}");
+            let hint = app.status_msg.as_deref().unwrap();
+            assert!(!hint.contains("fold"), "{keys}{action}: {hint}");
+            assert_eq!(app.view().row_indices.as_ref(), &[0, 1, 2]);
+            if action != "." {
+                assert!(app.last_table_edit.is_none(), "{keys}{action}");
+            }
+        }
+    }
+    let mut app = folded();
+    command(&mut app, "diffself");
+    assert!(app.review.is_some());
+    for c in ".qzo.".chars() { key(&mut app, c); }
+    assert_eq!(app.view().row_indices.as_ref(), &[1, 2]);
+}
+
+#[test]
+fn matching_transfer_cannot_replay_the_previous_deletion() {
+    let source = "id\tvalue\nA\t1\nB\t2\nC\t3\n";
+    let mut app = App::new(table(source), None, None);
+    let options = DiffOptions { keys: vec!["id".into()], ..Default::default() };
+    app.open_file_diff(table(source), "peer".into(), &options, false, false).unwrap();
+    for c in "dddo".chars() {
+        key(&mut app, c);
+    }
+    assert_eq!(app.status_msg.as_deref(), Some("Fields already match"));
+    key(&mut app, '.');
+    assert_eq!(&*app.view().row_indices, &[1, 2]);
+}
+
+#[test]
 fn dot_repeat_keeps_each_panes_edit_and_ignores_alignment_placeholders() {
     let mut app = App::new(
         table("id\tcommon\ttail\nA\t1\ta\nK\t2\tk\nB\t3\tb\nC\t4\tc\n"),
@@ -445,14 +637,14 @@ fn dot_repeat_keeps_each_panes_edit_and_ignores_alignment_placeholders() {
     assert_eq!(&*right.view().row_indices, &[0, 1, 2, 3, 4]);
     assert!(right.status_msg.as_deref().unwrap().starts_with("No edit to repeat"));
 
-    // Removing a right-only column still affects only the active pane.
-    for c in "lx.".chars() {
+    // Hiding on the right affects that pane only and disables dot repeat there.
+    for c in "l-.".chars() {
         key(&mut app, c);
     }
-    assert_eq!(app.file_diff.as_ref().unwrap().right.view().col_order, [0, 3]);
+    assert_eq!(app.file_diff.as_ref().unwrap().right.view().col_order, [0, 2, 3]);
     assert_eq!(app.view().col_order, [0, 1, 2]);
     key(&mut app, 'u');
-    assert_eq!(app.file_diff.as_ref().unwrap().right.view().col_order, [0, 2, 3]);
+    assert_eq!(app.file_diff.as_ref().unwrap().right.view().col_order, [0, 1, 2, 3]);
 
     switch(&mut app);
     key(&mut app, '.');
@@ -750,6 +942,8 @@ fn saving_and_closing_one_pane_keeps_the_unsaved_pane_open() {
         key(&mut app, '-');
         switch(&mut app);
         command(&mut app, &format!("saveas \"{}\"", target.display()));
+        key(&mut app, 'z');
+        key(&mut app, 'o');
         key(&mut app, 'd');
         key(&mut app, 'd');
         assert!(app.active_table_mut().history.has_unsaved_export());
@@ -789,6 +983,8 @@ fn force_quit_discards_only_the_active_pane_and_keeps_the_other_history() {
             key(&mut app, 'l');
             key(&mut app, '-');
             switch(&mut app);
+            key(&mut app, 'z');
+            key(&mut app, 'o');
             key(&mut app, 'd');
             key(&mut app, 'd');
             if !close_right {
@@ -843,6 +1039,8 @@ fn quit_and_window_shortcuts_close_a_clean_pane_with_an_unsaved_peer() {
         )
         .unwrap();
         switch(&mut app);
+        key(&mut app, 'z');
+        key(&mut app, 'o');
         key(&mut app, 'd');
         key(&mut app, 'd');
         switch(&mut app);
@@ -1016,7 +1214,7 @@ fn split_screen_at_height(app: &App, height: u16) -> Vec<String> {
 }
 
 #[test]
-fn comparison_keeps_difference_styles_when_the_cursor_crosses_them() {
+fn comparison_cursor_bands_keep_changes_readable_in_both_themes() {
     for light in [false, true] {
         let mut app = App::new(table("id\tvalue\tnote\nalpha\told\tkept\nbeta\tsame\tplain\n"), None, None);
         app.light_theme = light;
@@ -1045,36 +1243,201 @@ fn comparison_keeps_difference_styles_when_the_cursor_crosses_them() {
                 .clone()
         };
 
+        use super::super::theme::{DiffFocus, theme_for_mode};
+        let theme = theme_for_mode(if light { ThemeMode::Light } else { ThemeMode::Dark });
+        let style = |focus, different, side| theme.diff_focus_style(Style::default(), focus, different, side);
+        let diff_row = style(DiffFocus::Row, true, None).bg.unwrap();
+        let clean_col = style(DiffFocus::Column, false, None).bg.unwrap();
+        let diff_cell = style(DiffFocus::Cell, true, None).bg.unwrap();
+
         render(&mut terminal, &app);
+        assert_eq!(cell(&terminal, "alpha").bg, diff_cell);
+        assert_eq!(cell(&terminal, "kept").bg, diff_row);
+        assert_eq!(cell(&terminal, "beta").bg, clean_col);
+        assert_eq!(cell(&terminal, "plain").bg, Color::Reset);
         let changed = cell(&terminal, "old");
-        let row_background = cell(&terminal, "kept").bg;
-        assert_eq!(cell(&terminal, "value").bg, row_background);
-        assert_ne!(cell(&terminal, "note").bg, row_background);
-        assert_eq!(cell(&terminal, "alpha").bg, row_background);
-        assert_ne!(changed.bg, row_background);
-        let cursor_band = super::super::theme::theme_for(light).bg_cursorline;
-        assert_eq!(cell(&terminal, "beta").bg, cursor_band);
-        assert_eq!(cell(&terminal, "plain").bg, ratatui::style::Color::Reset);
-        assert_ne!(cursor_band, row_background);
-        assert_ne!(changed.bg, cell(&terminal, "new").bg);
+        assert_eq!(changed.bg, diff_row);
+        assert!(changed.modifier.contains(Modifier::UNDERLINED));
+        assert_ne!(changed.fg, cell(&terminal, "kept").fg);
+        let peer_style = cell(&terminal, "new");
 
         key(&mut app, 'l');
         render(&mut terminal, &app);
         let focused = cell(&terminal, "old");
-        assert_eq!((focused.fg, focused.bg), (changed.fg, changed.bg));
+        assert_eq!(focused.bg, diff_cell);
+        assert_eq!(focused.fg, style(DiffFocus::Cell, true, Some(false)).fg.unwrap());
         assert!(focused.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
-        assert_eq!(focused.modifier, changed.modifier);
-        assert_eq!(cell(&terminal, "kept").bg, row_background);
-        assert_eq!(cell(&terminal, "value").bg, row_background);
-        assert_eq!(cell(&terminal, "same").bg, cursor_band);
-        assert_eq!(cell(&terminal, "beta").bg, ratatui::style::Color::Reset);
+        assert_eq!(cell(&terminal, "same").bg, clean_col);
+        assert_eq!(cell(&terminal, "beta").bg, Color::Reset);
+        assert_eq!(cell(&terminal, "new"), peer_style);
 
         key(&mut app, 'v');
         render(&mut terminal, &app);
         let selected = cell(&terminal, "old");
-        assert_eq!(selected.fg, changed.fg);
-        assert_eq!(selected.bg, super::super::theme::theme_for(light).bg_visual);
+        assert_eq!(selected.bg, theme.bg_visual);
+        assert!(selected.modifier.contains(Modifier::UNDERLINED | Modifier::REVERSED));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        key(&mut app, 'j');
+        render(&mut terminal, &app);
+        assert_eq!(cell(&terminal, "same").bg, style(DiffFocus::Cell, false, None).bg.unwrap());
+        assert_eq!(cell(&terminal, "old").bg, style(DiffFocus::Column, true, None).bg.unwrap());
+        assert_eq!(cell(&terminal, "kept").bg, theme.bg_diff_row);
     }
+}
+
+#[test]
+fn duplicate_key_after_paste_can_be_undone_or_repaired_in_the_active_pane() {
+    let input = "id\tvalue\nA\tfirst\nB\tlast\n";
+    let mut app = App::new(table(input), None, None);
+    app.open_file_diff(
+        table(input), "peer.tsv".into(),
+        &DiffOptions { keys: vec!["id".into()], ..Default::default() }, false, false,
+    ).unwrap();
+    switch(&mut app);
+    app.paste_input("B\tupdated");
+    assert!(app.file_diff.as_ref().unwrap().error.as_ref().unwrap().contains("duplicate key"));
+    let backend = ratatui::backend::TestBackend::new(96, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| crate::tui::render::draw(frame, &app)).unwrap();
+    assert!(terminal.backend().to_string().contains("duplicate key"));
+    key(&mut app, 'u');
+    let diff = app.file_diff.as_ref().unwrap();
+    assert!(diff.error.is_none() && diff.result.changed_rows.is_empty());
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(app.file_diff.as_ref().unwrap().error.is_some());
+    app.paste_input("A");
+    let diff = app.file_diff.as_ref().unwrap();
+    assert!(diff.error.is_none());
+    assert_eq!(diff.result.changed_rows.len(), 1);
+    assert_eq!(diff.right.table.cell(0, 1), "updated");
+    assert_eq!(app.table.cell(0, 1), "first");
+}
+
+#[test]
+fn comparison_shares_table_copy_and_pastes_only_into_the_active_pane() {
+    let mut app = App::new(table("id\tvalue\nA\tleft\n"), None, None);
+    app.open_file_diff(
+        table("id\tvalue\nA\tright\n"), "peer".into(),
+        &DiffOptions { keys: vec!["id".into()], ..Default::default() }, false, false,
+    ).unwrap();
+    key(&mut app, 'l');
+    key(&mut app, 'y');
+    key(&mut app, 'w');
+    switch(&mut app);
+    app.active_table_mut().cursor.1 = 1;
+    key(&mut app, 'p');
+    assert_eq!(app.active_table_mut().table.cell(0, 1), "left");
+    let diff = app.file_diff.as_ref().unwrap();
+    assert!(diff.result.changed_rows.is_empty());
+    assert!(diff.right.history.has_unsaved_export());
+    assert!(!app.history.has_unsaved_export());
+    key(&mut app, 'u');
+    assert_eq!(app.active_table_mut().table.cell(0, 1), "right");
+    assert_eq!(app.table.cell(0, 1), "left");
+}
+
+#[test]
+fn row_paste_fills_a_header_only_peer_even_if_all_column_names_differ() {
+    let mut app = App::new(table("id\tname\textra\n1\tvalue\tignored\n"), None, None);
+    app.open_file_diff(
+        table("record\tlabel\n"), "empty.tsv".into(), &DiffOptions::default(), true, false,
+    ).unwrap();
+    key(&mut app, 'y');
+    key(&mut app, 'y');
+    switch(&mut app);
+    key(&mut app, 'p');
+    let pane = app.active_table_mut();
+    assert_eq!(pane.table.num_rows(), 1);
+    assert_eq!(pane.table.col_name(0), Some("record"));
+    assert_eq!(pane.table.cell(0, 0), "1");
+    assert_eq!(pane.table.cell(0, 1), "value");
+    assert_eq!(pane.table.col_name(2), Some("extra"));
+    assert_eq!(pane.table.cell(0, 2), "ignored");
+    assert!(pane.status_msg.as_deref().unwrap().contains("used column order"));
+    assert_eq!(app.table.cell(0, 2), "ignored");
+    key(&mut app, 'u');
+    assert_eq!(app.active_table_mut().table.num_rows(), 0);
+}
+
+#[test]
+fn o_adds_a_row_in_the_active_empty_comparison_pane_then_accepts_paste() {
+    let mut app = App::new(table("id\tname\n1\tleft\n"), None, None);
+    app.open_file_diff(table("id\tname\n"), "empty.tsv".into(), &DiffOptions::default(), true, false).unwrap();
+    key(&mut app, 'y');
+    key(&mut app, 'y');
+    switch(&mut app);
+    assert_eq!(app.active_table_mut().table.num_rows(), 0);
+    assert_eq!(key(&mut app, 'o'), AppAction::Continue);
+    assert!(matches!(app.active_table_mut().mode, Mode::CellEdit(_)));
+    enter(&mut app);
+    assert_eq!(app.active_table_mut().table.num_rows(), 1);
+    key(&mut app, 'V');
+    key(&mut app, 'p');
+    assert_eq!(app.active_table_mut().table.cell(0, 1), "left");
+    assert_eq!(app.table.cell(0, 1), "left");
+    assert!(app.file_diff.as_ref().unwrap().result.changed_rows.is_empty());
+    key(&mut app, 'u');
+    assert_eq!(app.active_table_mut().table.cell(0, 1), "");
+    key(&mut app, 'u');
+    assert_eq!(app.active_table_mut().table.num_rows(), 0);
+}
+
+#[test]
+fn stacked_comparison_tracks_removed_rows_and_never_focuses_filler() {
+    let mut app = App::new(table("id\tvalue\nA\tone\nB\ttwo\nC\tthree\nD\tfour\n"), None, None);
+    app.light_theme = true;
+    app.open_file_diff(
+        table("id\tvalue\nB\ttwo\n"),
+        "peer".into(),
+        &DiffOptions { keys: vec!["id".into()], ..Default::default() },
+        true,
+        false,
+    ).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+    let render = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &App| {
+        terminal.draw(|frame| super::super::render::draw(frame, app)).unwrap();
+    };
+    use super::super::theme::DiffFocus;
+    let theme = theme_for_mode(ThemeMode::Light);
+    let band = |focus, different| theme.diff_focus_style(Style::default(), focus, different, None).bg.unwrap();
+
+    render(&mut terminal, &app);
+    let bg = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, y| terminal.backend().buffer()[(0, y)].bg;
+    let purple = band(DiffFocus::Row, true);
+    let teal = band(DiffFocus::Row, false);
+    assert_eq!(bg(&terminal, 2), purple);
+    assert_eq!(bg(&terminal, 4), theme.bg_diff_row);
+    key(&mut app, 'j');
+    render(&mut terminal, &app);
+    assert_eq!(bg(&terminal, 2), theme.bg_diff_row);
+    assert_eq!(bg(&terminal, 3), teal);
+    key(&mut app, 'j');
+    render(&mut terminal, &app);
+    assert_eq!(bg(&terminal, 4), purple);
+
+    switch(&mut app);
+    render(&mut terminal, &app);
+    assert_eq!(bg(&terminal, 4), theme.bg_diff_row);
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer.content.iter().filter(|cell| cell.symbol() == "−" && cell.bg == theme.bg_modal_selected).count(), 3);
+    assert!(buffer.content.iter().any(|cell| cell.symbol() == "B" && cell.bg == band(DiffFocus::Cell, false)));
+}
+
+#[test]
+fn monochrome_comparison_keeps_the_cell_cursor_on_a_changed_row() {
+    let mut app = App::new(table("id\tvalue\nA\tleft\n"), None, None);
+    app.mono_theme = true;
+    app.open_file_diff(table("id\tvalue\nA\tright\n"), "peer".into(), &DiffOptions::default(), false, false).unwrap();
+    key(&mut app, 'l');
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 15)).unwrap();
+    terminal.draw(|frame| super::super::render::draw(frame, &app)).unwrap();
+    let row = &terminal.backend().buffer().content[200..300];
+    let left = row[..50].iter().find(|cell| cell.symbol() == "l").unwrap();
+    let right = row[50..].iter().find(|cell| cell.symbol() == "r").unwrap();
+    assert!(left.modifier.contains(Modifier::REVERSED | Modifier::UNDERLINED));
+    assert!(right.modifier.contains(Modifier::UNDERLINED));
+    assert!(!right.modifier.contains(Modifier::REVERSED));
+    assert!(row.iter().all(|cell| cell.bg == Color::Reset && cell.fg == Color::Reset));
 }
 
 #[test]
@@ -1098,14 +1461,18 @@ fn narrow_comparison_keeps_the_row_mark_as_its_changed_field_scrolls_into_view()
     let row = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, y| {
         (0..60).map(|x| terminal.backend().buffer()[(x, y)].symbol()).collect::<String>()
     };
-    let row_color = super::super::theme::theme_for(true).bg_diff_row;
+    use super::super::theme::{DiffFocus, theme_for_mode};
+    let theme = theme_for_mode(ThemeMode::Light);
+    let row_color = theme.bg_diff_row;
+    let focus_row = theme.diff_focus_style(Style::default(), DiffFocus::Row, true, None).bg.unwrap();
+    let focus_col = theme.diff_focus_style(Style::default(), DiffFocus::Column, true, None).bg.unwrap();
     render(&mut terminal, &app);
     assert!(!row(&terminal, 1).contains("changed_column"));
     assert!(!row(&terminal, 2).contains("before"));
     for pane_start in [0, 30] {
         let gutter = &terminal.backend().buffer()[(pane_start, 2)];
         assert_eq!(gutter.symbol(), "~");
-        assert_eq!(gutter.bg, row_color);
+        assert_eq!(gutter.bg, if pane_start == 0 { focus_row } else { row_color });
     }
     key(&mut app, '2');
     key(&mut app, 'l');
@@ -1114,7 +1481,7 @@ fn narrow_comparison_keeps_the_row_mark_as_its_changed_field_scrolls_into_view()
     let headings: Vec<_> = headings.match_indices("changed_column").collect();
     assert_eq!(headings.len(), 2);
     for (x, _) in headings {
-        assert_eq!(terminal.backend().buffer()[(x as u16, 1)].bg, row_color);
+        assert_eq!(terminal.backend().buffer()[(x as u16, 1)].bg, if x < 30 { focus_col } else { row_color });
     }
     assert!(row(&terminal, 2).contains("before") && row(&terminal, 2).contains("after"));
 }
@@ -1297,16 +1664,16 @@ fn search_highlighting_is_visible_in_a_focused_changed_cell() {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 16)).unwrap();
     terminal.draw(|frame| super::super::render::draw(frame, &app)).unwrap();
     let buffer = terminal.backend().buffer();
-    let search_background = super::super::theme::theme_for(false).bg_search;
     let row = buffer.content.chunks(120)
         .find(|line| line.iter().any(|cell| cell.symbol() == "h"))
         .unwrap();
-    for offset in [0, 60] {
-        let highlighted: String = row[offset..offset + 60].iter()
-            .filter(|cell| cell.bg == search_background)
-            .map(|cell| cell.symbol()).collect();
-        assert_eq!(highlighted, if offset == 0 { "hithit" } else { "" });
-    }
+    let left = &row[..60];
+    let changed = left.iter().find(|cell| cell.symbol() == "A" && cell.modifier.contains(Modifier::UNDERLINED)).unwrap();
+    let highlighted: String = left.iter()
+        .filter(|cell| cell.bg == changed.bg && cell.modifier.contains(Modifier::REVERSED))
+        .map(|cell| cell.symbol()).collect();
+    assert_eq!(highlighted, "hithit");
+    assert!(!row[60..].iter().any(|cell| cell.modifier.contains(Modifier::REVERSED)));
 }
 
 fn assert_blank_filler(row: &str, reference: &str, pane: usize) {
@@ -1327,6 +1694,67 @@ fn assert_blank_filler(row: &str, reference: &str, pane: usize) {
     let expected = dividers(pane_cells(reference));
     assert!(expected.len() >= 2, "{reference}");
     assert_eq!(dividers(cells), expected, "{row}");
+}
+
+fn insertion_pair(data: &str) -> App {
+    let mut app = App::new(table(data), None, None);
+    app.open_file_diff(
+        table("id\tv\nALPHA\t1\nINSERTED\t2\nOMEGA\t3\n"),
+        "peer".into(),
+        &DiffOptions {
+            keys: vec!["id".into()],
+            ..Default::default()
+        },
+        false,
+        false,
+    )
+    .unwrap();
+    app
+}
+
+#[test]
+fn interaction_boundary_inline_draft_stays_next_to_anchor_across_fillers() {
+    for (data, keys, expected) in [
+        ("id\tv\nALPHA\t1\nOMEGA\t3\n", "o", "A+−Z"),
+        ("id\tv\nALPHA\t1\nOMEGA\t3\n", "jO", "A−+Z"),
+        ("id\tv\nALPHA\t1\n", "o", "A+−−"),
+        ("id\tv\nOMEGA\t3\n", "O", "−−+Z"),
+        ("id\tv\nOMEGA\t3\n", "kO", "+−−Z"),
+        ("id\tv\n", "O", "+−−−"),
+        ("id\tv\n", "o", "+−−−"),
+    ] {
+        let mut app = insertion_pair(data);
+        for c in keys.chars() {
+            key(&mut app, c);
+        }
+        let screen = split_screen(&app);
+        let rows: String = screen.iter().filter_map(|line| {
+            let left: String = line.chars().take(60).collect();
+            match left.chars().next()? {
+                marker @ ('+' | '−') => Some(marker),
+                _ if left.contains("ALPHA") => Some('A'),
+                _ if left.contains("OMEGA") => Some('Z'),
+                _ => None,
+            }
+        }).collect();
+        assert_eq!(rows, expected, "{keys}: {screen:?}");
+    }
+}
+
+#[test]
+fn interaction_boundary_form_uses_active_pane_height_before_alignment() {
+    let mut app = insertion_pair("id\tv\nALPHA\t1\nOMEGA\t3\n");
+    key(&mut app, 'o');
+    app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+    for (active, peer, expected) in [(6, 5, 2), (5, 6, 1)] {
+        let windows = aligned_windows(
+            app.file_diff.as_ref().unwrap(),
+            &app,
+            Rect::new(0, 0, 120, active),
+            Rect::new(0, active, 120, peer),
+        ).unwrap();
+        assert_eq!(windows[0].end - windows[0].start, expected);
+    }
 }
 
 #[test]
@@ -1464,6 +1892,78 @@ fn matching_column_orders_share_the_horizontal_view_in_both_directions() {
 }
 
 #[test]
+fn exiting_cell_or_header_edit_follows_the_final_column_in_either_pane() {
+    let data = "id\tlabel\tvalue\nA\tone\t1\nB\ttwo\t2\n";
+    for right in [false, true] {
+        for header in [false, true] {
+            for changed in [false, true] {
+                let mut app = App::new(table(data), None, None);
+                app.open_file_diff(table(data), "peer".into(), &DiffOptions::default(), right, false).unwrap();
+                if right {
+                    switch(&mut app);
+                }
+                if header {
+                    key(&mut app, 'k');
+                }
+                key(&mut app, 'i');
+                app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+                if changed {
+                    key(&mut app, 'X');
+                }
+                let peer = if right { &app } else { &app.file_diff.as_ref().unwrap().right };
+                assert_eq!(peer.cursor.1, 0, "do not follow a draft");
+                app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                assert_eq!(app.active_right(), right);
+                let (left, other) = (&app, app.file_diff.as_ref().unwrap().right.as_ref());
+                let (active, peer) = if right { (other, left) } else { (left, other) };
+                assert_eq!(active.mode, Mode::Normal);
+                assert_eq!(active.cursor.1, 1);
+                assert_eq!(peer.cursor.1, 1, "right={right} header={header} changed={changed}");
+                assert_eq!(active.history.has_unsaved_export(), changed);
+                assert!(!peer.history.has_unsaved_export());
+                assert_eq!(peer.table.col_name(1), Some("label"));
+                assert_eq!(peer.table.cell(0, 1), "one");
+            }
+        }
+    }
+}
+
+#[test]
+fn edit_exit_respects_reordered_and_unpaired_fields() {
+    let left = "id\tfirst\tsecond\tleft_only\nA\tx\ty\tz\n";
+    let right = "id\tsecond\tfirst\nA\ty\tx\n";
+    let options = DiffOptions { columns_by_position: false, ..Default::default() };
+    let mut app = App::new(table(left), None, None);
+    app.open_file_diff(table(right), "peer".into(), &options, false, false).unwrap();
+    for c in "lli".chars() { key(&mut app, c); }
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    key(&mut app, 'X');
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.table.cell(0, 1), "xX");
+    assert_eq!(app.file_diff.as_ref().unwrap().right.cursor.1, 2);
+    key(&mut app, 'i');
+    for _ in 0..2 {
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.cursor.1, 3);
+    assert_eq!(app.file_diff.as_ref().unwrap().right.cursor.1, 2);
+}
+
+#[test]
+fn header_edit_exit_follows_the_new_name_not_the_old_mapping() {
+    let mut app = App::new(table("id\tlabel\nA\told\n"), None, None);
+    let options = DiffOptions { columns_by_position: false, ..Default::default() };
+    app.open_file_diff(table("id\tother\tlabelX\nA\tother\tnew\n"), "peer".into(), &options, false, false).unwrap();
+    for c in "ki".chars() { key(&mut app, c); }
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    key(&mut app, 'X');
+    enter(&mut app);
+    assert_eq!(app.table.col_name(1), Some("labelX"));
+    assert_eq!(app.file_diff.as_ref().unwrap().right.cursor.1, 2);
+}
+
+#[test]
 fn reordered_columns_follow_the_corresponding_physical_field() {
     let mut app = App::new(wide_table(0..16), None, None);
     let options = DiffOptions { columns_by_position: false, ..Default::default() };
@@ -1568,4 +2068,57 @@ fn missing_columns_keep_headers_and_cells_aligned_without_becoming_real_columns(
     );
     key(&mut app, 'u');
     assert_eq!(app.view().col_order, [0, 1, 2]);
+}
+
+#[test]
+fn take_and_push_use_record_keys_and_column_names_and_target_history() {
+    let mut app = App::new(table("id\tname\nA\told\nB\tstay\n"), None, None);
+    let options = DiffOptions { keys: vec!["id".into()], columns_by_position: false };
+    app.open_file_diff(table("name\tid\nstay\tB\nnew\tA\n"), "right.tsv".into(), &options, false, false).unwrap();
+    for c in "ldo".chars() { key(&mut app, c); }
+    assert_eq!(app.table.cell(0, 1), "new");
+    assert!(app.file_diff.as_ref().unwrap().result.changed_rows.is_empty());
+    for c in "udp".chars() { key(&mut app, c); }
+    assert_eq!(app.file_diff.as_ref().unwrap().right.table.cell(1, 0), "old");
+    assert_eq!(app.file_diff.as_ref().unwrap().right.table.cell(0, 0), "stay");
+    switch(&mut app);
+    key(&mut app, 'u');
+    assert_eq!(app.active_table_mut().table.cell(1, 0), "new");
+}
+
+#[test]
+fn folded_rows_need_an_explicit_target_for_destructive_actions() {
+    let source = "id\tvalue\nA\t1\nB\t2\n";
+    let mut app = App::new(table(source), None, None);
+    app.open_file_diff(table(source), "peer.tsv".into(), &DiffOptions::default(), false, true).unwrap();
+    for c in "dddw".chars() {
+        key(&mut app, c);
+    }
+    assert!(!app.history.has_unsaved_export());
+    assert_eq!(app.table.cell(0, 0), "A");
+    assert_eq!(&*app.view().row_indices, &[0, 1]);
+    for c in "zodd".chars() {
+        key(&mut app, c);
+    }
+    assert_eq!(&*app.view().row_indices, &[1]);
+}
+
+#[test]
+fn resolving_last_difference_keeps_the_edit_or_next_record_visible() {
+    let mut source = String::from("id\tvalue\n");
+    for row in 0..80 {
+        source.push_str(&format!("{row}\trow-{row:03}\n"));
+    }
+    for (finish, landing) in [(KeyCode::Enter, 40), (KeyCode::Esc, 39)] {
+        let mut app = App::new(table(&source.replace("row-039", "different")), None, None);
+        app.open_file_diff(table(&source), "right.tsv".into(), &DiffOptions::default(), false, true).unwrap();
+        app.cursor.1 = 1;
+        key(&mut app, 'c');
+        key(&mut app, 'w');
+        app.paste_input("row-039");
+        app.handle_key(KeyEvent::new(finish, KeyModifiers::NONE));
+        assert!(app.file_diff.as_ref().unwrap().result.changed_rows.is_empty());
+        assert_eq!(app.cursor, (landing, 1));
+        assert!(split_screen_at_height(&app, 24).join("\n").contains(&format!("row-{landing:03}")));
+    }
 }

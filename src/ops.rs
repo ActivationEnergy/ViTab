@@ -1,12 +1,12 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::expr::{
-    ColRef, ExprError, expr_uses_last_col, expr_uses_whole_row, rewrite_positional_refs,
+    ColRef, ExprError, SuspendedFilter, expr_uses_last_col, expr_uses_whole_row, rewrite_positional_refs,
 };
 use crate::kv::{
     KvDialect, discover_kv_keys_bounded_with_dialect, for_each_kv_pair_for_row, format_sep_pair,
@@ -23,6 +23,8 @@ const TRANSPOSE_MATERIALIZE_CELL_LIMIT: usize = 5_000_000;
 /// Errors produced when parsing or executing table pipeline operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpsError {
+    #[error("{0}")]
+    Analysis(String),
     #[error("{0}")]
     Expr(#[from] ExprError),
     #[error("{source}")]
@@ -93,6 +95,75 @@ pub struct FilterRule {
     pub is_drilldown: bool,
 }
 
+/// Only rules awaiting a field get an entry. Keep it with the rule through
+/// list edits and snapshots without changing the public FilterRule type.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SuspendedFilters(BTreeMap<usize, SuspendedFilter>);
+
+impl SuspendedFilters {
+    pub(crate) fn get(&self, at: usize) -> Option<&SuspendedFilter> {
+        self.0.get(&at)
+    }
+
+    pub(crate) fn remove_rule(&mut self, at: usize) -> Option<SuspendedFilter> {
+        let removed = self.0.remove(&at);
+        let tail = self.0.split_off(&at);
+        self.0.extend(tail.into_iter().map(|(i, value)| (i - 1, value)));
+        removed
+    }
+
+    pub(crate) fn insert_rule(&mut self, at: usize, binding: Option<SuspendedFilter>) {
+        let tail = self.0.split_off(&at);
+        self.0.extend(tail.into_iter().map(|(i, value)| (i + 1, value)));
+        if let Some(binding) = binding {
+            self.0.insert(at, binding);
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.retain(|&i, _| i < len);
+    }
+
+    pub(crate) fn shift_columns(&mut self, start: usize, count: usize) {
+        for binding in self.0.values_mut() {
+            binding.shift_columns(start, count);
+        }
+    }
+
+    /// Always try the original binding before parsing the old expression in
+    /// a new layout. An unresolved disabled rule must never change its target.
+    pub(crate) fn rewrite(
+        &mut self,
+        rules: &mut [FilterRule],
+        old: (&DataTable, &[usize]),
+        new: (&DataTable, &[usize]),
+        rewrite: impl Fn(&str) -> Result<String, ExprError>,
+    ) -> Result<(), ExprError> {
+        for (index, rule) in rules.iter_mut().enumerate() {
+            if let Some(binding) = self.0.get(&index) {
+                if let Some(expr) = binding.restore(&rule.expr, new.0, new.1) {
+                    rule.expr = expr;
+                    self.forget(index);
+                }
+                continue;
+            }
+            match rewrite(&rule.expr) {
+                Ok(expr) => rule.expr = expr,
+                Err(_) if !rule.enabled => {
+                    let binding = SuspendedFilter::capture(&rule.expr, old.0, old.1);
+                    self.0.insert(index, binding);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forget(&mut self, at: usize) {
+        self.0.remove(&at);
+    }
+}
+
 /// A single sort key specifying column reference, numeric comparison, and direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortKey {
@@ -128,6 +199,7 @@ pub fn invert_cut_spec(spec: CutSpec) -> CutSpec {
 /// An ordered pipeline operation from CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineOp {
+    Analysis(crate::analysis::Operation, String),
     Cut(CutSpec),
     Clean,
     Filter(String),
@@ -149,19 +221,39 @@ pub enum PipelineOp {
 pub struct TableView {
     pub base_row_indices: Arc<[u32]>,
     pub filter_rules: Vec<FilterRule>,
+    pub(crate) suspended_filters: SuspendedFilters,
     pub sort_spec: Option<Vec<SortKey>>,
     pub row_indices: Arc<[u32]>,
     pub col_order: Vec<usize>,
     pub cli_prefix_ops: Vec<PipelineOp>,
     pub prefix_col_order: Option<Vec<usize>>,
+    /// Why a frozen step cannot be reproduced from the original input.
+    pub(crate) cli_replay_gap: Option<&'static str>,
     pub pinned_cols: usize,
+    /// Manual prefix on the transposed screen, separate from ordinary fields.
+    /// A shorter filter temporarily clips it without forgetting the boundary.
+    pub transposed_pinned_cols: usize,
     pub transposed: bool,
     pub wrap: bool,
     pub has_manual_row_hides: bool,
+    /// Explicitly removed records, independent of filters, bookmarks and projected rows.
+    pub(crate) removed_records: Arc<BTreeSet<u32>>,
     pub bookmarked_rows: BTreeSet<u32>,
+    /// The source of a temporary marked-row snapshot. Stored with each history
+    /// frame so undo can restore both membership and the correct return view.
+    pub(crate) marked_parent: Option<Arc<MarkedParent>>,
     /// Frozen `@file` membership sets captured when rules were evaluated so undo/redo beyond the
     /// 16-frame row cache reproduces the exact historical result (F03).
     pub file_list_snapshots: Arc<crate::expr::FileListSnapshots>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MarkedParent {
+    pub view: TableView,
+    pub record: Option<u32>,
+    pub cursor: (usize, usize),
+    pub parent_id: Option<u64>,
+    pub drilldown_origin: Option<u64>,
 }
 
 struct ResolvedSortKey {
@@ -179,17 +271,47 @@ impl TableView {
         Self {
             base_row_indices,
             filter_rules: Vec::new(),
+            suspended_filters: SuspendedFilters::default(),
             sort_spec: None,
             row_indices,
             col_order: (0..table.num_cols()).collect(),
             cli_prefix_ops: Vec::new(),
             prefix_col_order: None,
+            cli_replay_gap: None,
             pinned_cols: 0,
+            transposed_pinned_cols: 0,
             transposed: false,
             wrap: false,
             has_manual_row_hides: false,
+            removed_records: Arc::default(),
             bookmarked_rows: BTreeSet::new(),
+            marked_parent: None,
             file_list_snapshots: Arc::default(),
+        }
+    }
+
+    /// Manual pins only. The grid also anchors field labels in transpose.
+    pub(crate) fn visible_pins(&self, headers: bool) -> usize {
+        if self.transposed {
+            self.transposed_pinned_cols.min(self.row_indices.len() + usize::from(headers))
+        } else {
+            self.pinned_cols.min(self.col_order.len())
+        }
+    }
+
+    pub(crate) fn clear_filter_rules(&mut self) {
+        self.filter_rules.clear();
+        self.suspended_filters.0.clear();
+    }
+
+    /// Appending in a marked view changes the parent's dynamic references.
+    /// Enabled dependencies were rejected before the append.
+    pub(crate) fn flag_disabled_projection_filters(&mut self, table: &DataTable) {
+        for (i, rule) in self.filter_rules.iter().enumerate() {
+            if !rule.enabled && (expr_uses_last_col(&rule.expr) || expr_uses_whole_row(&rule.expr)) {
+                self.suspended_filters.0.entry(i)
+                    .or_insert_with(|| SuspendedFilter::capture(&rule.expr, table, &self.col_order));
+            }
         }
     }
 
@@ -197,6 +319,10 @@ impl TableView {
     ///
     /// Leaves `self.row_indices` unchanged if any filter or sort key fails validation.
     pub fn recompute(&mut self, table: &DataTable) -> Result<(), OpsError> {
+        self.suspended_filters.truncate(self.filter_rules.len());
+        if self.suspended_filters.0.keys().any(|&i| self.filter_rules[i].enabled) {
+            return Err(OpsError::Analysis("Restore the original field or replace the suspended filter".into()));
+        }
         let needs_snapshots = self
             .filter_rules
             .iter()
@@ -411,12 +537,15 @@ impl TableView {
         table: &DataTable,
         new_col_order: Vec<usize>,
     ) -> Result<(), OpsError> {
-        let (rewritten_rules, rewritten_sort) = rewrite_view_col_refs(
-            table,
-            &self.col_order,
-            &new_col_order,
-            &self.filter_rules,
-            self.sort_spec.as_deref(),
+        let mut candidate = self.clone();
+        candidate.suspended_filters.rewrite(
+            &mut candidate.filter_rules,
+            (table, &self.col_order),
+            (table, &new_col_order),
+            |expr| rewrite_positional_refs(expr, table, &self.col_order, &new_col_order),
+        )?;
+        let rewritten_sort = rewrite_sort_refs(
+            table, &self.col_order, &new_col_order, self.sort_spec.as_deref(),
         )?;
 
         let old_sort_phys = resolve_sort_keys(self.sort_spec.as_deref(), table, &self.col_order, false)
@@ -430,14 +559,12 @@ impl TableView {
             .into_iter()
             .map(|k| (k.phys_col, k.reverse, k.numeric_vals.is_some()))
             .collect::<Vec<_>>();
-        let any_whole_row_or_last_filter = rewritten_rules.iter().any(|r| {
+        let any_whole_row_or_last_filter = candidate.filter_rules.iter().any(|r| {
             r.enabled && (expr_uses_whole_row(&r.expr) || expr_uses_last_col(&r.expr))
         });
 
-        let mut candidate = self.clone();
         candidate.col_order = new_col_order;
         candidate.pinned_cols = candidate.pinned_cols.min(candidate.col_order.len());
-        candidate.filter_rules = rewritten_rules;
         candidate.sort_spec = rewritten_sort;
 
         // If no enabled filter depends on `$0`/`$NF` (which depend on visible column set) and
@@ -597,28 +724,12 @@ fn compare_rows(table: &DataTable, keys: &[ResolvedSortKey], row_a: u32, row_b: 
     row_a.cmp(&row_b)
 }
 
-fn rewrite_view_col_refs(
+fn rewrite_sort_refs(
     table: &DataTable,
     old_col_order: &[usize],
     new_col_order: &[usize],
-    rules: &[FilterRule],
     sort_spec: Option<&[SortKey]>,
-) -> Result<(Vec<FilterRule>, Option<Vec<SortKey>>), OpsError> {
-    let mut new_rules = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let rewritten = match rewrite_positional_refs(&rule.expr, table, old_col_order, new_col_order)
-        {
-            Ok(expr) => expr,
-            Err(_) if !rule.enabled => rule.expr.clone(),
-            Err(e) => return Err(e.into()),
-        };
-        new_rules.push(FilterRule {
-            expr: rewritten,
-            enabled: rule.enabled,
-            is_drilldown: rule.is_drilldown,
-        });
-    }
-
+) -> Result<Option<Vec<SortKey>>, OpsError> {
     let new_sort = match sort_spec {
         None => None,
         Some(keys) => {
@@ -665,7 +776,7 @@ fn rewrite_view_col_refs(
         }
     };
 
-    Ok((new_rules, new_sort))
+    Ok(new_sort)
 }
 
 fn rewrite_sort_col_index(
@@ -709,15 +820,20 @@ fn rewrite_sort_col_index(
 struct TableViewSpec {
     base_row_indices: Arc<[u32]>,
     filter_rules: Vec<FilterRule>,
+    suspended_filters: SuspendedFilters,
     sort_spec: Option<Vec<SortKey>>,
     col_order: Vec<usize>,
     cli_prefix_ops: Vec<PipelineOp>,
     prefix_col_order: Option<Vec<usize>>,
+    cli_replay_gap: Option<&'static str>,
     pinned_cols: usize,
+    transposed_pinned_cols: usize,
     transposed: bool,
     wrap: bool,
     has_manual_row_hides: bool,
+    removed_records: Arc<BTreeSet<u32>>,
     bookmarked_rows: BTreeSet<u32>,
+    marked_parent: Option<Arc<MarkedParent>>,
     file_list_snapshots: Arc<crate::expr::FileListSnapshots>,
 }
 
@@ -726,15 +842,20 @@ impl TableViewSpec {
         Self {
             base_row_indices: Arc::clone(&view.base_row_indices),
             filter_rules: view.filter_rules.clone(),
+            suspended_filters: view.suspended_filters.clone(),
             sort_spec: view.sort_spec.clone(),
             col_order: view.col_order.clone(),
             cli_prefix_ops: view.cli_prefix_ops.clone(),
             prefix_col_order: view.prefix_col_order.clone(),
+            cli_replay_gap: view.cli_replay_gap,
             pinned_cols: view.pinned_cols,
+            transposed_pinned_cols: view.transposed_pinned_cols,
             transposed: view.transposed,
             wrap: view.wrap,
             has_manual_row_hides: view.has_manual_row_hides,
+            removed_records: view.removed_records.clone(),
             bookmarked_rows: view.bookmarked_rows.clone(),
+            marked_parent: view.marked_parent.clone(),
             file_list_snapshots: Arc::clone(&view.file_list_snapshots),
         }
     }
@@ -743,16 +864,21 @@ impl TableViewSpec {
         TableView {
             base_row_indices: Arc::clone(&self.base_row_indices),
             filter_rules: self.filter_rules.clone(),
+            suspended_filters: self.suspended_filters.clone(),
             sort_spec: self.sort_spec.clone(),
             row_indices,
             col_order: self.col_order.clone(),
             cli_prefix_ops: self.cli_prefix_ops.clone(),
             prefix_col_order: self.prefix_col_order.clone(),
+            cli_replay_gap: self.cli_replay_gap,
             pinned_cols: self.pinned_cols,
+            transposed_pinned_cols: self.transposed_pinned_cols,
             transposed: self.transposed,
             wrap: self.wrap,
             has_manual_row_hides: self.has_manual_row_hides,
+            removed_records: self.removed_records.clone(),
             bookmarked_rows: self.bookmarked_rows.clone(),
+            marked_parent: self.marked_parent.clone(),
             file_list_snapshots: Arc::clone(&self.file_list_snapshots),
         }
     }
@@ -778,12 +904,30 @@ struct HistoryFrame {
     cursor: (usize, usize),
     drilldown_depth: usize,
     parent_id: Option<u64>,
+    drilldown_origin: Option<u64>,
     cached_rows: Option<Arc<[u32]>>,
     extra_cols: Vec<ExtraColumn>,
     row_layout: Option<crate::table::RowLayout>,
+    front_matter: Option<Arc<crate::table::FrontMatterOverride>>,
     cell_edits: crate::table::CellEdits,
     buffer: Option<Arc<HistoryBuffer>>,
     hidden_columns: Arc<HashMap<usize, HiddenColumn>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FrontMatterDirty {
+    pub meta_dirty: bool,
+    pub header_stripped: bool,
+    /// Source records that used to be metadata or a header and are now data.
+    pub new_data: std::ops::Range<usize>,
+    pub edited_header_cols: BTreeSet<usize>,
+}
+
+impl FrontMatterDirty {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.meta_dirty && !self.header_stripped && self.new_data.is_empty()
+            && self.edited_header_cols.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -791,6 +935,45 @@ struct HistoryBuffer {
     id: u64,
     table: DataTable,
     from_source: bool,
+    edits: Option<BufferEdits>,
+    meta_edited: bool,
+    header_stripped: bool,
+}
+
+/// Axes whose contents must survive an export after edits have been folded into
+/// a new backing store. Each history buffer owns one mask, shared by view steps.
+#[derive(Debug)]
+pub(crate) struct BufferEdits {
+    pub rows: Vec<bool>,
+    pub cols: Vec<ColumnEdit>,
+}
+
+/// Keep structural changes independent of cell lifetimes. Track a sole owner
+/// exactly, without storing a potentially table-sized second grid of edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnEdit {
+    Clean,
+    Value(usize),
+    MultipleRows,
+    Structural,
+}
+
+impl ColumnEdit {
+    pub fn merge(&mut self, change: Self) {
+        use ColumnEdit::*;
+        *self = match (*self, change) {
+            (Structural, _) | (_, Structural) => Structural,
+            (Clean, other) | (other, Clean) => other,
+            (Value(a), Value(b)) if a == b => Value(a),
+            _ => MultipleRows,
+        };
+    }
+}
+
+pub(crate) enum BufferChange {
+    Generated,
+    Replace,
+    Patch { edits: BufferEdits, inserted_cols: std::ops::Range<usize> },
 }
 
 impl HistoryFrame {
@@ -843,8 +1026,12 @@ pub struct HistoryStack {
     next_id: u64,
     saved_export_revision: Option<u64>,
     saved_cell_edits: crate::table::CellEdits,
+    saved_front_matter: Option<Arc<crate::table::FrontMatterOverride>>,
+    saved_row_layout: Option<crate::table::RowLayout>,
+    saved_removed_records: Arc<BTreeSet<u32>>,
+    saved_extra_col_names: Vec<String>,
     saved_edit_buffer_id: u64,
-    saved_edit_target: Option<std::path::PathBuf>,
+    saved_edit_target: Option<(std::path::PathBuf, Option<u8>)>,
 }
 
 impl HistoryStack {
@@ -867,13 +1054,16 @@ impl HistoryStack {
             cursor: initial_cursor,
             drilldown_depth,
             parent_id: None,
+            drilldown_origin: (drilldown_depth > 0).then_some(0),
             cached_rows: Some(Arc::clone(&initial_view.row_indices)),
             extra_cols,
             row_layout: None,
+            front_matter: None,
             cell_edits: Arc::default(),
             buffer: None,
             hidden_columns: Arc::default(),
         };
+        let saved_extra_col_names: Vec<String> = frame0.extra_cols.iter().map(|c| c.name.clone()).collect();
         Self {
             frames: vec![frame0],
             pos: 0,
@@ -881,6 +1071,10 @@ impl HistoryStack {
             next_id: 1,
             saved_export_revision: Some(0),
             saved_cell_edits: Arc::default(),
+            saved_front_matter: None,
+            saved_row_layout: None,
+            saved_removed_records: Arc::default(),
+            saved_extra_col_names,
             saved_edit_buffer_id: 0,
             saved_edit_target: None,
         }
@@ -940,37 +1134,253 @@ impl HistoryStack {
         self.frames[self.pos].buffer.as_ref().map_or(0, |buffer| buffer.id)
     }
 
-    /// Current edits and cells restored to their import value since the last complete save.
-    pub(crate) fn cells_required_for_save(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let current = &self.frames[self.pos].cell_edits;
-        current.iter().flat_map(|(&row, cols)| cols.iter().map(move |(col, _)| (row, *col)))
-            .chain(self.saved_cell_edits.iter()
-                .filter(|_| self.current_buffer_id() == self.saved_edit_buffer_id)
-                .flat_map(move |(&row, cols)| {
-                let current_row = current.get(&row);
-                cols.iter().filter_map(move |(col, _)| {
-                    (!current_row.is_some_and(|values| values.binary_search_by_key(col, |(c, _)| *c).is_ok()))
-                        .then_some((row, *col))
-                })
-            }))
+    pub(crate) fn buffer_edits(&self) -> Option<(&BufferEdits, usize)> {
+        let buffer = self.frames[self.pos].buffer.as_ref()?;
+        Some((buffer.edits.as_ref()?, buffer.table.row_layout().data_start))
     }
 
-    pub(crate) fn mark_file_saved(&mut self, path: &std::path::Path) {
-        let edits = &self.frames[self.pos].cell_edits;
-        if !edits.is_empty() || !self.saved_cell_edits.is_empty() || self.saved_edit_target.is_some() {
-            self.saved_edit_target = Some(path.to_path_buf());
+    /// A forced partial overwrite can destroy the only structural checkpoint.
+    /// Do not treat its cached layout as evidence that a later subset is safe.
+    pub(crate) fn lost_structure_checkpoint(&self) -> bool {
+        self.saved_export_revision.is_none()
+            && (self.saved_row_layout.is_some_and(|layout| layout.edited)
+                || self.saved_front_matter.is_some() || self.saved_edit_buffer_id != 0)
+    }
+
+    fn saved_current_buffer(&self) -> bool {
+        self.current_buffer_id() == self.saved_edit_buffer_id && self.saved_export_revision.is_some()
+    }
+
+    /// Undo may bring back a record explicitly excluded from the saved
+    /// layout. Compare source positions, since a role change shifts row IDs.
+    pub(crate) fn restored_records(&self, table: &DataTable) -> impl Iterator<Item = usize> + '_ {
+        let start = table.row_layout().data_start;
+        let removed = &self.current_view.removed_records;
+        let saved = self.saved_row_layout.filter(|_| {
+            self.saved_current_buffer() && !Arc::ptr_eq(removed, &self.saved_removed_records)
+        });
+        let mask = self.buffer_edits();
+        saved.into_iter().flat_map(move |layout| {
+            self.saved_removed_records.iter().filter_map(move |&row| {
+                let record = layout.data_start + row as usize;
+                let current = u32::try_from(record.checked_sub(start)?).ok()?;
+                if removed.contains(&current) {
+                    return None;
+                }
+                let rebuilt = mask.is_some_and(|(edits, offset)| {
+                    record.checked_sub(offset).and_then(|r| edits.rows.get(r)) == Some(&true)
+                });
+                (layout.edited || rebuilt).then_some(record)
+            })
+        })
+    }
+
+    /// All view frames of a rebuilt buffer share the same immutable edit mask.
+    /// Saving covers that mask without mutating it for earlier undo frames.
+    pub(crate) fn pending_buffer_edits(&self) -> Option<(&BufferEdits, usize)> {
+        if self.saved_current_buffer() {
+            return None;
         }
-        self.saved_cell_edits = edits.clone();
+        self.buffer_edits()
+    }
+
+    /// True when the active frame belongs to a different underlying row buffer than a
+    /// completed save whose edits cannot be mapped into the current buffer by sparse
+    /// coordinates.
+    pub(crate) fn saved_in_different_buffer(&self) -> bool {
+        let cur = self.current_buffer_id();
+        if cur == self.saved_edit_buffer_id {
+            return false;
+        }
+        let cur_is_generated = self.frames[self.pos]
+            .buffer
+            .as_ref()
+            .is_some_and(|b| !b.from_source && b.edits.is_none());
+        if cur_is_generated {
+            return false;
+        }
+        self.saved_edit_buffer_id != 0
+            || !self.saved_cell_edits.is_empty()
+            || self.saved_front_matter.is_some()
+    }
+
+    /// Current edits and cells restored to their import value since the last complete save.
+    pub(crate) fn cells_required_for_save(&self, table: &DataTable) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let layout = table.row_layout();
+        let extra_cols = table.extra_col_count();
+        let frame = &self.frames[self.pos];
+        let current = &frame.cell_edits;
+        let same_buffer = self.current_buffer_id() == self.saved_edit_buffer_id;
+        current.iter().flat_map(|(&row, cols)| cols.iter().map(move |(col, _)| (row, *col)))
+            .chain(self.saved_cell_edits.iter()
+                .filter(move |_| same_buffer)
+                .flat_map(move |(&row, cols)| {
+                    let current_row = current.get(&row);
+                    cols.iter().filter_map(move |(col, _)| {
+                        (!current_row.is_some_and(|values| values.binary_search_by_key(col, |(c, _)| *c).is_ok()))
+                            .then_some((row, *col))
+                    })
+                }))
+            // A restored cell may now be part of the metadata or a wider former
+            // header. Those records are exported by the preamble writer.
+            .filter(move |&(record, col)| layout.contains_data_cell(record, col, extra_cols))
+    }
+
+    pub(crate) fn mark_file_saved(&mut self, table: &DataTable, path: &std::path::Path, delimiter: Option<u8>) {
+        let frame = &self.frames[self.pos];
+        self.saved_edit_target = Some((path.to_path_buf(), delimiter));
+        self.saved_cell_edits = frame.cell_edits.clone();
+        self.saved_front_matter = frame.front_matter.clone();
+        self.saved_row_layout = Some(table.row_layout());
+        self.saved_removed_records = Arc::clone(&self.current_view.removed_records);
+        self.saved_extra_col_names = frame.extra_cols.iter().map(|c| c.name.clone()).collect();
         self.saved_edit_buffer_id = self.current_buffer_id();
         self.mark_export_saved();
     }
 
+    pub(crate) fn front_matter_dirty(&self, table: &DataTable) -> FrontMatterDirty {
+        let mut dirty = FrontMatterDirty::default();
+        let frame = &self.frames[self.pos];
+        let same_buffer = self.current_buffer_id() == self.saved_edit_buffer_id;
+
+        // Never compare source offsets from unrelated backing stores. A new
+        // patch carries previous obligations and starts its own source layout.
+        let baseline = if same_buffer {
+            self.saved_row_layout
+        } else {
+            frame.buffer.as_ref().map(|buffer| buffer.table.row_layout())
+        };
+        if table.has_source_record_layout() && let Some(before) = baseline {
+            let now = table.row_layout();
+            dirty.meta_dirty = now.metadata_count() != before.metadata_count();
+            dirty.header_stripped = now.has_header != before.has_header;
+            if now.data_start < before.data_start {
+                dirty.new_data = now.data_start..before.data_start;
+            }
+            // Appending a computed column can pad a ragged source header
+            // with synthetic names. Only its declared fields changed role.
+            if (dirty.meta_dirty || dirty.header_stripped) && table.headers().is_some()
+                && let Some(headers) = table.base_headers_unmodified()
+            {
+                dirty.edited_header_cols.extend(0..headers.len());
+            }
+        }
+
+        if same_buffer {
+            let cur_meta = frame.front_matter.as_ref().and_then(|fm| fm.meta_lines.as_deref());
+            let saved_meta = self
+                .saved_front_matter
+                .as_ref()
+                .and_then(|fm| fm.meta_lines.as_deref());
+            if cur_meta != saved_meta {
+                dirty.meta_dirty = true;
+            }
+
+            let cur_hdrs = match frame.front_matter.as_ref().and_then(|fm| fm.headers.as_ref()) {
+                Some(opt) => opt.as_deref(),
+                None => table.base_headers_unmodified(),
+            };
+            let saved_hdrs = match self
+                .saved_front_matter
+                .as_ref()
+                .and_then(|fm| fm.headers.as_ref())
+            {
+                Some(opt) => opt.as_deref(),
+                None => table.base_headers_unmodified(),
+            };
+            match (cur_hdrs, saved_hdrs) {
+                (Some(c), Some(s)) => {
+                    let max_len = c.len().max(s.len());
+                    for col in 0..max_len {
+                        if c.get(col) != s.get(col) {
+                            dirty.edited_header_cols.insert(col);
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    dirty.header_stripped = true;
+                    if let Some(restored) = cur_hdrs {
+                        dirty.edited_header_cols.extend(0..restored.len());
+                    }
+                }
+            }
+            let base = table.base_num_cols();
+            let renamed_extra = frame
+                .front_matter
+                .as_ref()
+                .map(|fm| &fm.renamed_extra_cols);
+            for (idx, extra) in frame.extra_cols.iter().enumerate() {
+                let col = base + idx;
+                let changed_since_save = match self.saved_extra_col_names.get(idx) {
+                    Some(saved) => saved != &extra.name,
+                    None => renamed_extra.is_some_and(|set| set.contains(&col)),
+                };
+                if changed_since_save {
+                    dirty.edited_header_cols.insert(col);
+                }
+            }
+        } else {
+            if frame.buffer.as_ref().is_some_and(|b| b.meta_edited)
+                || frame
+                    .front_matter
+                    .as_ref()
+                    .is_some_and(|fm| fm.meta_lines.is_some())
+            {
+                dirty.meta_dirty = true;
+            }
+            if frame.buffer.as_ref().is_some_and(|b| b.header_stripped) {
+                dirty.header_stripped = true;
+            }
+            if let Some(fm) = frame.front_matter.as_ref() {
+                if let Some(hdr_override) = fm.headers.as_ref() {
+                    match (hdr_override.as_deref(), table.base_headers_unmodified()) {
+                        (Some(c), Some(s)) => {
+                            let max_len = c.len().max(s.len());
+                            for col in 0..max_len {
+                                if c.get(col) != s.get(col) {
+                                    dirty.edited_header_cols.insert(col);
+                                }
+                            }
+                        }
+                        (None, None) => {}
+                        _ => dirty.header_stripped = true,
+                    }
+                }
+                for &col in &fm.renamed_extra_cols {
+                    if col < table.num_cols() {
+                        dirty.edited_header_cols.insert(col);
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
     pub(crate) fn is_saved_edit_target(&self, path: &std::path::Path) -> bool {
-        self.saved_edit_target.as_deref().is_some_and(|saved| crate::writer::is_same_path(saved, path))
+        self.saved_edit_target().is_some_and(|saved| crate::writer::is_same_path(saved, path))
+    }
+
+    pub(crate) fn saved_edit_target(&self) -> Option<&std::path::Path> {
+        self.saved_edit_target.as_ref().map(|(path, _)| path.as_path())
+    }
+
+    pub(crate) fn saved_edit_delimiter(&self) -> Option<u8> {
+        self.saved_edit_target.as_ref().and_then(|(_, delim)| *delim)
+    }
+
+    /// The exported copy now owns its path. Keep the source buffer's in-memory checkpoint.
+    pub(crate) fn detach_export_path(&mut self) {
+        self.saved_edit_target = None;
+    }
+
+    pub(crate) fn invalidate_export_revision(&mut self) {
+        self.saved_export_revision = None;
     }
 
     pub(crate) fn invalidate_file_save(&mut self) {
-        self.saved_export_revision = None;
+        self.invalidate_export_revision();
+        self.detach_export_path();
     }
 
     /// Returns the cursor position recorded for the active history frame.
@@ -993,6 +1403,26 @@ impl HistoryStack {
     /// Returns the current drill-down nesting depth.
     pub fn drilldown_depth(&self) -> usize {
         self.frames[self.pos].drilldown_depth
+    }
+
+    /// Anchor a report's return target to this particular drill-down, not to
+    /// a depth that can be reused after undo or clearing a filter.
+    pub(crate) fn drilldown_origin(&self) -> Option<u64> {
+        self.frames[self.pos].drilldown_origin
+    }
+
+    pub(crate) fn current_parent_id(&self) -> Option<u64> {
+        self.frames[self.pos].parent_id
+    }
+
+    pub(crate) fn restore_drilldown_meta(
+        &mut self,
+        parent_id: Option<u64>,
+        drilldown_origin: Option<u64>,
+    ) {
+        let frame = &mut self.frames[self.pos];
+        frame.parent_id = parent_id;
+        frame.drilldown_origin = drilldown_origin;
     }
 
     /// Pushes a new view snapshot with no extra columns, truncating any redo tail and enforcing the 200/16 bounds.
@@ -1038,7 +1468,20 @@ impl HistoryStack {
             extra_cols,
             label,
             current.row_layout,
+            current.front_matter.clone(),
             current.cell_edits.clone(),
+            None,
+        );
+    }
+
+    pub(crate) fn push_table_view(
+        &mut self, view: TableView, cursor: (usize, usize), table: &DataTable, label: Option<String>,
+    ) {
+        let label = label.unwrap_or_else(|| infer_view_transition_label(&self.current_view, &view));
+        let current = &self.frames[self.pos];
+        self.push_snapshot(
+            view, cursor, table.snapshot_extra_columns(), label, current.row_layout,
+            current.front_matter.clone(), current.cell_edits.clone(), Some(table),
         );
     }
 
@@ -1055,7 +1498,28 @@ impl HistoryStack {
             table.snapshot_extra_columns(),
             label,
             self.frames[self.pos].row_layout,
+            self.frames[self.pos].front_matter.clone(),
             table.snapshot_cell_edits(),
+            None,
+        );
+    }
+
+    pub(crate) fn push_front_matter(
+        &mut self,
+        view: TableView,
+        cursor: (usize, usize),
+        table: &DataTable,
+        label: String,
+    ) {
+        self.push_snapshot(
+            view,
+            cursor,
+            table.snapshot_extra_columns(),
+            label,
+            self.frames[self.pos].row_layout,
+            table.snapshot_front_matter(),
+            table.snapshot_cell_edits(),
+            None,
         );
     }
 
@@ -1069,6 +1533,11 @@ impl HistoryStack {
     ) {
         // Before the first reclassification all frames use the original import layout.
         if self.frames[self.pos].row_layout.is_none() {
+            // Initial histories are built from a view, before a table layout
+            // is needed. Capture it once, independently of frame eviction.
+            if self.saved_row_layout.is_none() && self.current_buffer_id() == self.saved_edit_buffer_id {
+                self.saved_row_layout = Some(before);
+            }
             let current = self.frames[self.pos].buffer.clone();
             for frame in self.frames[..=self.pos].iter_mut().rev()
                 .take_while(|frame| frame.shares_buffer(&current))
@@ -1077,7 +1546,7 @@ impl HistoryStack {
             }
         }
         let edits = self.frames[self.pos].cell_edits.clone();
-        self.push_snapshot(view, cursor, Vec::new(), label, Some(after), edits);
+        self.push_snapshot(view, cursor, Vec::new(), label, Some(after), None, edits, None);
     }
 
     /// Records a replacement table while sharing its data with subsequent view frames.
@@ -1087,50 +1556,113 @@ impl HistoryStack {
         cursor: (usize, usize),
         before: &DataTable,
         after: &DataTable,
+        change: BufferChange,
         label: String,
     ) {
         if self.frames[self.pos].buffer.is_none() {
+            let mut original_table = before.buffer_snapshot();
+            original_table.set_front_matter(None);
             let original = Arc::new(HistoryBuffer {
                 id: 0,
-                table: before.buffer_snapshot(),
+                table: original_table,
                 from_source: true,
+                edits: None,
+                meta_edited: false,
+                header_stripped: false,
             });
             for frame in &mut self.frames[..=self.pos] {
                 frame.buffer = Some(Arc::clone(&original));
             }
         }
+        let prev_fm_dirty = self.front_matter_dirty(before);
+        let prev_meta_edited = before.has_edited_meta()
+            || prev_fm_dirty.meta_dirty
+            || self.frames[self.pos]
+                .buffer
+                .as_ref()
+                .is_some_and(|b| b.meta_edited);
+        let prev_header_stripped = prev_fm_dirty.header_stripped
+            || self.frames[self.pos]
+                .buffer
+                .as_ref()
+                .is_some_and(|b| b.header_stripped);
+        let (edits, hidden_columns) = match change {
+            BufferChange::Generated => (None, Arc::default()),
+            BufferChange::Replace => (Some(BufferEdits {
+                rows: vec![true; after.num_rows()],
+                cols: vec![ColumnEdit::Structural; after.num_cols()],
+            }), Arc::default()),
+            BufferChange::Patch { edits, inserted_cols } => {
+                let previous = &self.frames[self.pos].hidden_columns;
+                let hidden = if inserted_cols.is_empty() {
+                    Arc::clone(previous)
+                } else {
+                    let shift = |col| col + if col >= inserted_cols.start { inserted_cols.len() } else { 0 };
+                    Arc::new(previous.iter().map(|(&col, state)| {
+                        (shift(col), HiddenColumn {
+                            old_order: state.old_order.iter().copied().map(shift).collect(),
+                            index: state.index,
+                            step: state.step,
+                        })
+                    }).collect())
+                };
+                (Some(edits), hidden)
+            }
+        };
         self.push_snapshot(
-            view, cursor, after.snapshot_extra_columns(), label, Some(after.row_layout()),
+            view,
+            cursor,
+            after.snapshot_extra_columns(),
+            label,
+            Some(after.row_layout()),
+            after.snapshot_front_matter(),
             after.snapshot_cell_edits(),
+            None,
         );
         let frame = &mut self.frames[self.pos];
         frame.buffer = Some(Arc::new(HistoryBuffer {
             id: frame.id,
             table: after.buffer_snapshot(),
             from_source: false,
+            edits,
+            meta_edited: prev_meta_edited,
+            header_stripped: prev_header_stripped,
         }));
         frame.export_revision = frame.id;
-        frame.hidden_columns = Arc::default();
+        frame.hidden_columns = hidden_columns;
     }
 
     pub(crate) fn has_edited_buffer(&self) -> bool {
         self.frames[self.pos].buffer.as_ref().is_some_and(|buffer| !buffer.from_source)
     }
 
-    /// Records data changes that leave the physical rows and columns in place.
-    pub(crate) fn push_patched_buffer(
-        &mut self,
-        view: TableView,
-        cursor: (usize, usize),
-        before: &DataTable,
-        after: &DataTable,
-        label: String,
-    ) {
-        let hidden_columns = Arc::clone(&self.frames[self.pos].hidden_columns);
-        self.push_replacement_buffer(view, cursor, before, after, label);
-        self.frames[self.pos].hidden_columns = hidden_columns;
+    /// Marked rows start their own drill-down stack. Inside gm only the
+    /// contiguous suffix belongs to this visit; outside gm skip completed visits.
+    fn drilldown_frames(&self, end: usize, marked: bool) -> impl Iterator<Item = (usize, &HistoryFrame)> {
+        self.frames[..end]
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(move |(_, frame)| !marked || frame.spec.marked_parent.is_some())
+            .filter(move |(_, frame)| frame.spec.marked_parent.is_some() == marked)
     }
 
+    fn drilldown_parent_index(&self) -> Option<usize> {
+        let current = &self.frames[self.pos];
+        let marked = current.spec.marked_parent.is_some();
+        let mut fallback = None;
+        for (index, frame) in self.drilldown_frames(self.pos, marked) {
+            if Some(frame.id) == current.parent_id {
+                return Some(index);
+            }
+            if fallback.is_none() && frame.drilldown_depth < current.drilldown_depth {
+                fallback = Some(index);
+            }
+        }
+        fallback
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_snapshot(
         &mut self,
         view: TableView,
@@ -1138,28 +1670,53 @@ impl HistoryStack {
         extra_cols: Vec<ExtraColumn>,
         label: String,
         row_layout: Option<crate::table::RowLayout>,
+        front_matter: Option<Arc<crate::table::FrontMatterOverride>>,
         cell_edits: crate::table::CellEdits,
+        view_table: Option<&DataTable>,
     ) {
         self.frames.truncate(self.pos + 1);
         let prev = &self.frames[self.pos];
         let new_depth = count_drilldowns(&view.filter_rules);
-        let parent_id = if new_depth > prev.drilldown_depth {
-            Some(prev.id)
+        // F can edit or remove an outer condition while keeping an inner
+        // drill-down. Only an unchanged prefix identifies the old report.
+        let continued = new_depth.min(prev.drilldown_depth);
+        // A cut can rewrite $2 to $1 while preserving the physical field.
+        // Accept only the exact rewrite, and only for a view on the same table.
+        let same_rules = |frame: &HistoryFrame, depth| {
+            active_drilldowns(&view.filter_rules).take(depth)
+                .zip(active_drilldowns(&frame.spec.filter_rules)).all(|(new, old)| {
+                    old == new || (frame.spec.col_order != view.col_order
+                        && frame.shares_buffer(&prev.buffer)
+                        && view_table.is_some_and(|table| rewrite_positional_refs(
+                            &old.expr, table, &frame.spec.col_order, &view.col_order,
+                        ).is_ok_and(|expr| expr == new.expr)))
+                })
+        };
+        let same_prefix = same_rules(prev, continued);
+        let (parent_id, drilldown_origin) = if !same_prefix {
+            (None, None)
+        } else if new_depth > prev.drilldown_depth {
+            (Some(prev.id), Some(self.next_id))
         } else if new_depth == 0 {
-            None
+            (None, None)
         } else if new_depth == prev.drilldown_depth {
-            prev.parent_id
+            (prev.parent_id, prev.drilldown_origin)
         } else {
-            self.frames[..=self.pos]
-                .iter()
-                .rev()
-                .find(|f| f.drilldown_depth < new_depth)
-                .map(|f| f.id)
+            let marked = view.marked_parent.is_some();
+            let parent_id = self.drilldown_frames(self.pos + 1, marked)
+                .find(|(_, f)| f.drilldown_depth < new_depth)
+                .map(|(_, f)| f.id);
+            let origin = self.drilldown_frames(self.pos + 1, marked)
+                .find(|(_, f)| f.drilldown_depth == new_depth)
+                .filter(|(_, f)| same_rules(f, new_depth))
+                .and_then(|(_, f)| f.drilldown_origin);
+            (parent_id, origin)
         };
 
         // Presentation-only edits inherit the export revision. Row storage is shared by
         // those edits, so comparing its identity avoids scanning a large view on each push.
         let same_export = prev.row_layout == row_layout
+            && prev.front_matter == front_matter
             && Arc::ptr_eq(&prev.cell_edits, &cell_edits)
             && Arc::ptr_eq(&self.current_view.row_indices, &view.row_indices)
             && self.current_view.col_order == view.col_order
@@ -1176,9 +1733,11 @@ impl HistoryStack {
             cursor,
             drilldown_depth: new_depth,
             parent_id,
+            drilldown_origin,
             cached_rows: Some(Arc::clone(&view.row_indices)),
             extra_cols,
             row_layout,
+            front_matter,
             cell_edits,
             buffer: prev.buffer.clone(),
             hidden_columns: prev.hidden_after(&view.col_order, self.next_id),
@@ -1216,6 +1775,7 @@ impl HistoryStack {
     fn move_to(&mut self, target: usize, table: &mut DataTable) -> bool {
         let prev_extra = table.snapshot_extra_columns();
         let prev_edits = table.snapshot_cell_edits();
+        let prev_front_matter = table.snapshot_front_matter();
         let before = table.row_layout();
         let replaced = if self.frames[self.pos].shares_buffer(&self.frames[target].buffer) {
             None
@@ -1227,19 +1787,28 @@ impl HistoryStack {
         if let Some(layout) = self.frames[target].row_layout {
             table.restore_row_layout(layout);
         }
+        table.set_front_matter(self.frames[target].front_matter.clone());
         table.restore_cell_edits(self.frames[target].cell_edits.clone());
         table.restore_extra_columns(&self.frames[target].extra_cols);
         let view = self.materialize_frame(target, Some(table));
-        let Some(view) = view else {
+        let Some(mut view) = view else {
             if let Some(previous) = replaced {
                 *table = previous;
             } else {
                 table.restore_row_layout(before);
+                table.set_front_matter(prev_front_matter);
                 table.restore_cell_edits(prev_edits);
                 table.restore_extra_columns(&prev_extra);
             }
             return false;
         };
+        // Bookmarks are live annotations on physical rows. Filters, sorting and dd
+        // change membership, not those identities. A replacement buffer or new
+        // row layout instead needs its own mapped snapshot.
+        if replaced.is_none() && before == table.row_layout() {
+            view.bookmarked_rows = std::mem::take(&mut self.current_view.bookmarked_rows);
+            self.frames[target].spec.bookmarked_rows.clone_from(&view.bookmarked_rows);
+        }
         self.pos = target;
         self.current_view = view;
         self.evict_row_cache();
@@ -1273,37 +1842,53 @@ impl HistoryStack {
         if current.drilldown_depth == 0 {
             return false;
         }
-        let parent_idx = current
-            .parent_id
-            .and_then(|pid| self.frames[..self.pos].iter().rposition(|f| f.id == pid))
-            .or_else(|| {
-                self.frames[..self.pos]
-                    .iter()
-                    .rposition(|f| f.drilldown_depth < current.drilldown_depth)
-            });
-        let Some(p_idx) = parent_idx else {
+        let Some(p_idx) = self.drilldown_parent_index() else {
             return false;
         };
         let parent = &self.frames[p_idx];
         let mut expected_rules = current.spec.filter_rules.clone();
+        let mut expected_bindings = current.spec.suspended_filters.clone();
         if let Some(last_enabled_idx) = expected_rules.iter().rposition(|r| r.enabled) {
+            if !expected_rules[last_enabled_idx].is_drilldown {
+                return false;
+            }
             expected_rules.remove(last_enabled_idx);
+            expected_bindings.remove_rule(last_enabled_idx);
         } else {
             return false;
         }
-        parent.shares_buffer(&current.buffer)
+        current.parent_id == Some(parent.id)
+            && parent.shares_buffer(&current.buffer)
             && parent.row_layout == current.row_layout
+            && parent.front_matter == current.front_matter
             && Arc::ptr_eq(&parent.cell_edits, &current.cell_edits)
             && parent.hidden_columns == current.hidden_columns
             && parent.spec.filter_rules == expected_rules
+            && parent.spec.suspended_filters == expected_bindings
             && parent.spec.sort_spec == current.spec.sort_spec
             && parent.spec.col_order == current.spec.col_order
-            && parent.spec.base_row_indices == current.spec.base_row_indices
+            && (Arc::ptr_eq(&parent.spec.base_row_indices, &current.spec.base_row_indices)
+                || parent.spec.base_row_indices == current.spec.base_row_indices)
+            && parent.spec.has_manual_row_hides == current.spec.has_manual_row_hides
+            && parent.spec.removed_records == current.spec.removed_records
+            && parent.spec.cli_prefix_ops == current.spec.cli_prefix_ops
+            && parent.spec.prefix_col_order == current.spec.prefix_col_order
+            && parent.spec.cli_replay_gap == current.spec.cli_replay_gap
+            // Re-submitting a rule can reload its list without changing its text.
+            && parent.spec.filter_rules.iter().filter(|r| r.enabled).all(|rule| {
+                crate::expr::same_filter_lists(&rule.expr, &parent.spec.file_list_snapshots,
+                    &current.spec.file_list_snapshots)
+            })
             && parent.spec.pinned_cols == current.spec.pinned_cols
+            && parent.spec.transposed_pinned_cols == current.spec.transposed_pinned_cols
             && parent.spec.transposed == current.spec.transposed
             && parent.spec.wrap == current.spec.wrap
-            && parent.spec.bookmarked_rows == current.spec.bookmarked_rows
+            && parent.spec.marked_parent == current.spec.marked_parent
             && parent.extra_cols.len() == current.extra_cols.len()
+            && parent.extra_cols.iter().zip(&current.extra_cols).all(|(a, b)| {
+                a.name == b.name && a.kind == b.kind && a.origin == b.origin
+                    && a.values.ptr_eq(&b.values)
+            })
     }
 
     /// Pops the current drill-down layer (restoring the pre-drilldown parent view) as a
@@ -1324,21 +1909,14 @@ impl HistoryStack {
             return false;
         }
 
-        let parent_idx = current
-            .parent_id
-            .and_then(|pid| self.frames[..self.pos].iter().rposition(|f| f.id == pid))
-            .or_else(|| {
-                self.frames[..self.pos]
-                    .iter()
-                    .rposition(|f| f.drilldown_depth < current.drilldown_depth)
-            });
-
-        let Some(p_idx) = parent_idx else {
+        let Some(p_idx) = self.drilldown_parent_index() else {
             return false;
         };
 
         let row_layout = self.frames[p_idx].row_layout;
         if row_layout != current.row_layout
+            || self.frames[p_idx].front_matter != current.front_matter
+            || self.frames[p_idx].spec.marked_parent != current.spec.marked_parent
             || !self.frames[p_idx].shares_buffer(&current.buffer)
             || !Arc::ptr_eq(&self.frames[p_idx].cell_edits, &current.cell_edits)
         {
@@ -1350,15 +1928,18 @@ impl HistoryStack {
             t.restore_extra_columns(&parent_extra);
         }
 
-        let Some(parent_view) = self.materialize_frame(p_idx, table.as_deref()) else {
+        let Some(mut parent_view) = self.materialize_frame(p_idx, table.as_deref()) else {
             if let (Some(t), Some(prev)) = (table, prev_extra) {
                 t.restore_extra_columns(&prev);
             }
             return false;
         };
+        // Marks belong to records and do not affect the saved export revision.
+        parent_view.bookmarked_rows.clone_from(&self.current_view.bookmarked_rows);
         let parent_cursor = self.frames[p_idx].cursor;
         let parent_depth = self.frames[p_idx].drilldown_depth;
         let parent_pid = self.frames[p_idx].parent_id;
+        let parent_origin = self.frames[p_idx].drilldown_origin;
         let export_revision = self.frames[p_idx].export_revision;
 
         self.frames.truncate(self.pos + 1);
@@ -1370,9 +1951,11 @@ impl HistoryStack {
             cursor: parent_cursor,
             drilldown_depth: parent_depth,
             parent_id: parent_pid,
+            drilldown_origin: parent_origin,
             cached_rows: Some(Arc::clone(&parent_view.row_indices)),
             extra_cols: parent_extra,
             row_layout,
+            front_matter: self.frames[p_idx].front_matter.clone(),
             cell_edits: self.frames[p_idx].cell_edits.clone(),
             buffer: self.frames[p_idx].buffer.clone(),
             hidden_columns: Arc::clone(&self.frames[p_idx].hidden_columns),
@@ -1447,6 +2030,13 @@ fn infer_view_transition_label(prev: &TableView, next: &TableView) -> String {
             format!("pin {}", next.pinned_cols)
         };
     }
+    if next.transposed_pinned_cols != prev.transposed_pinned_cols {
+        return if next.transposed_pinned_cols == 0 {
+            "unpin in transpose".into()
+        } else {
+            format!("pin {} in transpose", next.transposed_pinned_cols)
+        };
+    }
     if next.sort_spec != prev.sort_spec {
         return match &next.sort_spec {
             Some(keys) => format!("sort {}", format_sort_keys(keys)),
@@ -1488,8 +2078,12 @@ fn infer_view_transition_label(prev: &TableView, next: &TableView) -> String {
     "view change".to_string()
 }
 
+fn active_drilldowns(rules: &[FilterRule]) -> impl Iterator<Item = &FilterRule> {
+    rules.iter().filter(|r| r.enabled && r.is_drilldown)
+}
+
 fn count_drilldowns(rules: &[FilterRule]) -> usize {
-    rules.iter().filter(|r| r.enabled && r.is_drilldown).count()
+    active_drilldowns(rules).count()
 }
 
 /// Parses a `--cut` specification such as `"gene,3-1"` or `"-pos,-gene"`.
@@ -2363,11 +2957,14 @@ pub fn apply_unpack_detailed(
     }
 
     let prev_extra_len = table.extra_col_count();
-    let prev_headers = table.headers().map(|h| h.to_vec());
+    let prev_header_len = table.raw_header_len();
 
     let mut created_phys_for_new = Vec::with_capacity(new_keys.len());
     let mut new_zero_visible: Vec<bool> = Vec::with_capacity(new_keys.len());
     if !new_keys.is_empty() {
+        // Pure reuse can move columns in the child, but adds nothing to its
+        // parent. Check mixed requests before packing or appending any keys.
+        crate::analysis::check_marked_parent_append(view).map_err(OpsError::Analysis)?;
         let num_new = new_keys.len();
         let num_rows = table.num_rows();
         if explicit_requested && num_rows == 0 {
@@ -2604,7 +3201,7 @@ pub fn apply_unpack_detailed(
 
     let mut next_view = view.clone();
     if let Err(err) = next_view.apply_col_order(table, new_col_order) {
-        table.truncate_extra_columns(prev_extra_len, Some(prev_headers));
+        table.rollback_column_append(prev_extra_len, prev_header_len);
         return Err(err);
     }
     Ok(UnpackOutcome {
@@ -2679,7 +3276,7 @@ pub fn materialize_transpose(table: &DataTable, view: &TableView) -> Result<Data
 
 /// Executes an ordered sequence of [`PipelineOp`] stages.
 ///
-/// Returns `(table, view, table_replaced_by_transpose)`. Consecutive `--sort A --sort B` ops
+/// Returns `(table, view, table_replaced)`. Consecutive `--sort A --sort B` ops
 /// merge as `[B..., A...]` so `B` is primary and `A` breaks ties.
 pub fn run_pipeline(
     table: DataTable,
@@ -2716,6 +3313,25 @@ pub fn run_pipeline_with_reports(
         }
 
         match op {
+            PipelineOp::Analysis(kind, args) => {
+                view.cli_prefix_ops.append(&mut pending_ops);
+                if kind.produces_summary() {
+                    let report = crate::analysis::Report::compute(*kind, args, &table, &view)
+                        .map_err(OpsError::Analysis)?;
+                    table = DataTable::from_owned(
+                        Some(report.headers), report.rows, table.delimiter(), table.quote(),
+                    );
+                    table_replaced = true;
+                    let prefix = view.cli_prefix_ops;
+                    view = TableView::initial(&table);
+                    view.cli_prefix_ops = prefix;
+                    view.prefix_col_order = Some(view.col_order.clone());
+                } else {
+                    crate::analysis::apply_stage(*kind, args, &mut table, &mut view, false)
+                        .map_err(OpsError::Analysis)?;
+                }
+                view.cli_prefix_ops.push(op.clone());
+            }
             PipelineOp::Clean => {
                 let outcome = clean_empty_columns(&table, &view);
                 reports.push(format_clean_report(&outcome, false));
@@ -2726,7 +3342,7 @@ pub fn run_pipeline_with_reports(
                     view.cli_prefix_ops.append(&mut pending_ops);
                     view.cli_prefix_ops.push(op.clone());
                     view.base_row_indices = Arc::clone(&view.row_indices);
-                    view.filter_rules.clear();
+                    view.clear_filter_rules();
                     view.sort_spec = None;
                     view.col_order = outcome.kept_col_order;
                     view.pinned_cols = view.pinned_cols.min(view.col_order.len());
@@ -2761,7 +3377,7 @@ pub fn run_pipeline_with_reports(
                     view.cli_prefix_ops.append(&mut pending_ops);
                     view.prefix_col_order = Some(view.col_order.clone());
                     view.base_row_indices = Arc::clone(&view.row_indices);
-                    view.filter_rules.clear();
+                    view.clear_filter_rules();
                     view.sort_spec = None;
                     view.col_order = new_col_order;
                     view.pinned_cols = view.pinned_cols.min(view.col_order.len());
@@ -2778,7 +3394,7 @@ pub fn run_pipeline_with_reports(
                             view.cli_prefix_ops.append(&mut pending_ops);
                             view.prefix_col_order = Some(view.col_order.clone());
                             view.base_row_indices = Arc::clone(&view.row_indices);
-                            view.filter_rules.clear();
+                            view.clear_filter_rules();
                             view.sort_spec = None;
                             view.col_order = new_col_order;
                             view.pinned_cols = view.pinned_cols.min(view.col_order.len());
@@ -2826,7 +3442,7 @@ pub fn run_pipeline_with_reports(
                 let arc: Arc<[u32]> = Arc::from(sliced);
                 view.base_row_indices = Arc::clone(&arc);
                 view.row_indices = arc;
-                view.filter_rules.clear();
+                view.clear_filter_rules();
                 view.sort_spec = None;
                 view.cli_prefix_ops.append(&mut pending_ops);
                 view.cli_prefix_ops.push(op.clone());
@@ -2838,7 +3454,7 @@ pub fn run_pipeline_with_reports(
                 let arc: Arc<[u32]> = Arc::from(sliced);
                 view.base_row_indices = Arc::clone(&arc);
                 view.row_indices = arc;
-                view.filter_rules.clear();
+                view.clear_filter_rules();
                 view.sort_spec = None;
                 view.cli_prefix_ops.append(&mut pending_ops);
                 view.cli_prefix_ops.push(op.clone());
@@ -2881,7 +3497,7 @@ pub fn run_pipeline_with_reports(
                 };
                 view.base_row_indices = Arc::clone(&view.row_indices);
                 view.cli_prefix_ops.append(&mut pending_ops);
-                view.filter_rules.clear();
+                view.clear_filter_rules();
                 view.sort_spec = None;
                 let outcome = apply_unpack_detailed(
                     &mut table,
@@ -2910,6 +3526,7 @@ pub(crate) fn format_filter_option(expression: &str) -> String {
 
 pub(crate) fn format_pipeline_op(op: &PipelineOp) -> String {
     match op {
+        PipelineOp::Analysis(kind, args) => format!("--{} {}", kind.name(), shell_quote_arg(args)),
         PipelineOp::Cut(spec) => format!("--cut -f {}", shell_quote_arg(&format_cut_spec(spec))),
         PipelineOp::Clean => "--clean".to_string(),
         PipelineOp::Filter(expr) => format_filter_option(expr),
@@ -2947,7 +3564,7 @@ pub(crate) fn format_unpack_arg(col: Option<&ColRef>, keys: Option<&[String]>, k
         Some(ColRef::Name(n)) => {
             if n.is_empty()
                 || n.contains([':', '{', '}', '\\'])
-                || n.starts_with(['$', '+'])
+                || n.starts_with(['$', '+', '-'])
                 || n.bytes().all(|b| b.is_ascii_digit())
                 || n == "NF"
                 || n.trim() != n
@@ -3023,7 +3640,7 @@ fn format_sort_keys(keys: &[SortKey]) -> String {
             ColRef::Name(name) => {
                 let needs_braces = name.is_empty()
                     || name.contains([':', ',', '{', '}', '\\'])
-                    || name.starts_with('$')
+                    || name.starts_with(['$', '-'])
                     || name.bytes().all(|b| b.is_ascii_digit())
                     || name == "NF"
                     || name.trim() != name;
@@ -3133,6 +3750,32 @@ mod tests {
         assert!(view.row_indices.is_empty());
         let tr = materialize_transpose(&t, &view).unwrap();
         assert_eq!(tr.num_rows(), 4); // 4 header names, 0 data columns beyond col 0
+    }
+
+    #[test]
+    fn pop_drilldown_keeps_the_latest_marks_in_the_restored_frame() {
+        for with_table in [false, true] {
+            let mut table = make_table();
+            let mut hist = HistoryStack::new(TableView::initial(&table), (1, 0));
+            hist.update_bookmarks(|marks| { marks.insert(0); });
+            let mut view = hist.current_view().clone();
+            view.push_drilldown(&table, "$chrom == 1".into()).unwrap();
+            hist.push(view, (0, 0));
+            hist.update_bookmarks(|marks| {
+                marks.clear();
+                marks.insert(1);
+            });
+            if with_table {
+                assert!(hist.pop_drilldown_with_table(&mut table));
+            } else {
+                assert!(hist.pop_drilldown());
+            }
+            assert_eq!(hist.current_view().bookmarked_rows, BTreeSet::from([1]));
+            assert_eq!(hist.frames[hist.pos].spec.bookmarked_rows, BTreeSet::from([1]));
+            assert_eq!(hist.frames[0].spec.bookmarked_rows, BTreeSet::from([0]));
+            assert!(!hist.has_unsaved_export());
+            assert_eq!(hist.current_cursor(), (1, 0));
+        }
     }
 
     #[test]
@@ -3529,6 +4172,44 @@ mod tests {
         assert!(!replaced);
         assert_eq!(pv.row_indices.as_ref(), &[1]);
         assert_eq!(pt.col_name(pv.col_order[2]), Some("Name"));
+    }
+
+    #[test]
+    fn unpack_failure_restores_the_raw_header_under_overrides_and_preserves_cache() {
+        use crate::table::FrontMatterOverride;
+        for (strip, existing, reuse) in [(true, false, false), (false, true, false), (false, true, true)] {
+            // The third physical column has no title. The first append pads
+            // the raw header before adding its own title.
+            let mut table = DataTable::from_reader(
+                b"attr\tid\nA=1;B=2\t1\t5\nA=3;B=4\t2\t6\n".as_slice(),
+                false,
+                LoadOptions::default(),
+            ).unwrap();
+            let mut view = TableView::initial(&table);
+            if existing {
+                (view, _) = apply_unpack(&mut table, &view, 0, Some(&["A".into()]), true).unwrap();
+            }
+            let raw = table.headers().unwrap().to_vec();
+            let headers = (!strip).then(|| vec!["id".into(), "id".into()]);
+            table.set_front_matter(FrontMatterOverride::new(
+                Some(headers.clone()), None, BTreeSet::new(),
+            ));
+            view.set_sort(&table, Some(parse_sort_spec(&["1".into()]).unwrap())).unwrap();
+            let cached_col = table.num_cols() - 1;
+            let cached = table.numeric_col(cached_col);
+            let key = if reuse { "A" } else { "B" };
+            let err = apply_unpack(&mut table, &view, 0, Some(&[key.into()]), false).unwrap_err();
+            assert!(matches!(err, OpsError::Expr(ExprError::HiddenNoHeaderCol { .. }
+                | ExprError::HiddenDuplicateCol { .. })), "{err}");
+            assert_eq!(table.headers(), headers.as_deref());
+            assert_eq!(table.num_cols(), cached_col + 1);
+            assert!(Arc::ptr_eq(&cached, &table.numeric_col(cached_col)));
+            table.set_front_matter(None);
+            assert_eq!(table.headers(), Some(raw.as_slice()), "{strip} {existing} {reuse}");
+            if existing {
+                assert_eq!(table.cell(0, cached_col), "1");
+            }
+        }
     }
 
     #[test]

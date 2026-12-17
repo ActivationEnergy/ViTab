@@ -12,12 +12,13 @@ enum TuiStep {
     Key(KeyCode, KeyModifiers),
     OpenCutNoEditConfirm,
     ApplyEx(String),
+    Paste(&'static str),
 }
 
 fn gen_steps(rng: &mut Rng, len: usize) -> Vec<TuiStep> {
     let mut steps = Vec::with_capacity(len);
     for _ in 0..len {
-        match rng.next_usize(14) {
+        match rng.next_usize(18) {
             0 => {
                 let (w, h) = gen_term_size(rng);
                 steps.push(TuiStep::Resize(w, h));
@@ -65,6 +66,17 @@ fn gen_steps(rng: &mut Rng, len: usize) -> Vec<TuiStep> {
                     "header",
                 ]);
                 steps.push(TuiStep::ApplyEx(cmd.to_string()));
+            }
+            14 => steps.push(TuiStep::Paste(rng.choose(&[
+                "中", "one\tmore\nnext\tline", "\"multi\nline\"\t42", "a\t\"broken", "##x\t 文",
+            ]))),
+            15..=17 => {
+                let code = *rng.choose(&[
+                    KeyCode::Char('i'), KeyCode::Char('o'), KeyCode::Char('x'), KeyCode::Char('界'),
+                    KeyCode::Home, KeyCode::Tab, KeyCode::BackTab, KeyCode::Enter,
+                    KeyCode::Backspace, KeyCode::Left, KeyCode::Right, KeyCode::Delete,
+                ]);
+                steps.push(TuiStep::Key(code, KeyModifiers::NONE));
             }
             _ => {
                 // Modal navigation / search keys
@@ -178,6 +190,7 @@ fn run_sequence(seed: u64, steps: &[TuiStep]) -> Result<(), String> {
             TuiStep::Key(code, mods) => {
                 app.handle_key(KeyEvent::new(*code, *mods));
             }
+            TuiStep::Paste(text) => app.paste_input(text),
             TuiStep::OpenCutNoEditConfirm => {
                 if matches!(app.mode, Mode::Normal) {
                     let before = app.view().col_order.clone();

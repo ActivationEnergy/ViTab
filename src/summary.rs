@@ -92,6 +92,91 @@ impl AggFn {
     }
 }
 
+/// O(1)-memory streaming accumulator for Mean/Sum/Min/Max; only Median keeps values.
+pub(crate) enum AggAcc {
+    Mean { count: usize, mean: f64 },
+    Sum { any: bool, sum: f64 },
+    Min(Option<f64>),
+    Max(Option<f64>),
+    Median(Vec<f64>),
+}
+
+impl AggAcc {
+    pub(crate) fn new(func: AggFn) -> Self {
+        match func {
+            AggFn::Mean => Self::Mean { count: 0, mean: 0.0 },
+            AggFn::Sum => Self::Sum { any: false, sum: 0.0 },
+            AggFn::Min => Self::Min(None),
+            AggFn::Max => Self::Max(None),
+            AggFn::Median => Self::Median(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, v: f64) {
+        match self {
+            Self::Mean { count, mean } => {
+                *count += 1;
+                let delta = v - *mean;
+                if delta.is_finite() {
+                    *mean += delta / (*count as f64);
+                } else {
+                    *mean = (*mean * ((*count - 1) as f64 / *count as f64))
+                        + (v / (*count as f64));
+                }
+            }
+            Self::Sum { any, sum } => {
+                *any = true;
+                *sum += v;
+            }
+            Self::Min(cur) => {
+                *cur = Some(match *cur {
+                    Some(m) => m.min(v),
+                    None => v,
+                });
+            }
+            Self::Max(cur) => {
+                *cur = Some(match *cur {
+                    Some(m) => m.max(v),
+                    None => v,
+                });
+            }
+            Self::Median(vals) => vals.push(v),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Option<f64> {
+        match self {
+            Self::Mean { count, mean } => (count > 0).then_some(mean),
+            Self::Sum { any, sum } => any.then_some(sum),
+            Self::Min(v) | Self::Max(v) => v,
+            Self::Median(mut vals) => {
+                if vals.is_empty() {
+                    return None;
+                }
+                let n = vals.len();
+                let mid = n / 2;
+                if n % 2 == 1 {
+                    let (_, &mut med, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
+                    Some(med)
+                } else {
+                    let (left, &mut hi, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
+                    let lo = left
+                        .iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let diff = hi - lo;
+                    Some(if diff.is_finite() {
+                        lo + 0.5 * diff
+                    } else {
+                        lo * 0.5 + hi * 0.5
+                    })
+                }
+            }
+        }
+    }
+}
+
 /// Specification of a single numeric column aggregation in `:group`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupAggSpec {
@@ -271,91 +356,6 @@ pub fn compute_group_summary(
     }
 
     let numeric_cols: Vec<_> = aggs.iter().map(|a| table.numeric_col(a.phys_col)).collect();
-
-    /// O(1)-memory streaming accumulator for Mean/Sum/Min/Max; only Median keeps values.
-    enum AggAcc {
-        Mean { count: usize, mean: f64 },
-        Sum { any: bool, sum: f64 },
-        Min(Option<f64>),
-        Max(Option<f64>),
-        Median(Vec<f64>),
-    }
-
-    impl AggAcc {
-        fn new(func: AggFn) -> Self {
-            match func {
-                AggFn::Mean => Self::Mean { count: 0, mean: 0.0 },
-                AggFn::Sum => Self::Sum { any: false, sum: 0.0 },
-                AggFn::Min => Self::Min(None),
-                AggFn::Max => Self::Max(None),
-                AggFn::Median => Self::Median(Vec::new()),
-            }
-        }
-
-        #[inline]
-        fn push(&mut self, v: f64) {
-            match self {
-                Self::Mean { count, mean } => {
-                    *count += 1;
-                    let delta = v - *mean;
-                    if delta.is_finite() {
-                        *mean += delta / (*count as f64);
-                    } else {
-                        *mean = (*mean * ((*count - 1) as f64 / *count as f64))
-                            + (v / (*count as f64));
-                    }
-                }
-                Self::Sum { any, sum } => {
-                    *any = true;
-                    *sum += v;
-                }
-                Self::Min(cur) => {
-                    *cur = Some(match *cur {
-                        Some(m) => m.min(v),
-                        None => v,
-                    });
-                }
-                Self::Max(cur) => {
-                    *cur = Some(match *cur {
-                        Some(m) => m.max(v),
-                        None => v,
-                    });
-                }
-                Self::Median(vals) => vals.push(v),
-            }
-        }
-
-        fn finish(self) -> Option<f64> {
-            match self {
-                Self::Mean { count, mean } => (count > 0).then_some(mean),
-                Self::Sum { any, sum } => any.then_some(sum),
-                Self::Min(v) | Self::Max(v) => v,
-                Self::Median(mut vals) => {
-                    if vals.is_empty() {
-                        return None;
-                    }
-                    let n = vals.len();
-                    let mid = n / 2;
-                    if n % 2 == 1 {
-                        let (_, &mut med, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-                        Some(med)
-                    } else {
-                        let (left, &mut hi, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-                        let lo = left
-                            .iter()
-                            .copied()
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        let diff = hi - lo;
-                        Some(if diff.is_finite() {
-                            lo + 0.5 * diff
-                        } else {
-                            lo * 0.5 + hi * 0.5
-                        })
-                    }
-                }
-            }
-        }
-    }
 
     struct Bucket {
         count: usize,

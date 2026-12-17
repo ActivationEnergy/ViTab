@@ -228,6 +228,62 @@ pub(crate) fn filter_uses_external_file(input: &str) -> Result<bool, ExprError> 
         .any(|token| matches!(token.kind, TokenKind::FileRef { .. })))
 }
 
+/// Compare only lists referenced by this rule. A popped rule can leave its
+/// snapshot behind while other lists are still in use.
+pub(crate) fn same_filter_lists(input: &str, before: &FileListSnapshots, after: &FileListSnapshots) -> bool {
+    if !input.contains('@') || crate::vcf_filter::rule_body(input).is_some() {
+        return true;
+    }
+    tokenize(input).is_ok_and(|tokens| tokens.into_iter().all(|token| {
+        let TokenKind::FileRef { path, sheet, sheet_quoted, col } = token.kind else {
+            return true;
+        };
+        let key = (path, sheet, sheet_quoted, col);
+        before.get(&key).is_some_and(|values| after.get(&key) == Some(values))
+    }))
+}
+
+/// Rewrite only path fields of parsed external references. Other tokens retain their original text.
+pub(crate) fn map_external_filter_paths(
+    input: &str,
+    mut map: impl FnMut(&str) -> Option<String>,
+) -> std::borrow::Cow<'_, str> {
+    if !input.contains('@') {
+        return input.into();
+    }
+    let Ok(tokens) = tokenize(input) else {
+        return input.into();
+    };
+    let mut rewritten = String::new();
+    let mut previous_end = 0;
+    for token in tokens {
+        let TokenKind::FileRef { path, .. } = token.kind else {
+            continue;
+        };
+        let Some(mapped) = map(&path) else { continue };
+        let start = token.start + 1;
+        let quote = input.as_bytes()[start];
+        let end = if matches!(quote, b'\'' | b'"') {
+            let Ok((_, end)) = scan_quoted_string(input, start, quote) else {
+                continue;
+            };
+            end
+        } else {
+            start + path.len()
+        };
+        rewritten.push_str(&input[previous_end..start]);
+        rewritten.push('"');
+        rewritten.push_str(&escape_filter_str(&mapped));
+        rewritten.push('"');
+        previous_end = end;
+    }
+    if previous_end == 0 {
+        return input.into();
+    }
+    rewritten.push_str(&input[previous_end..]);
+    rewritten.into()
+}
+
 pub(crate) fn compile_filter_with_cancel(
     input: &str,
     table: &DataTable,
@@ -273,6 +329,68 @@ pub fn validate_syntax(
     let mut mode = CompileMode::ValidateOnly;
     let _ = compile_ast(&ast, table, col_order, &mut mode)?;
     Ok(())
+}
+
+/// During typing a missing operator can hide an earlier column typo. Keep the
+/// parser's incomplete result for valid prefixes and for non-column operands.
+pub(crate) fn validate_draft(
+    input: &str, table: &DataTable, col_order: &[usize],
+) -> Result<(), ExprError> {
+    let result = validate_syntax(input, table, col_order);
+    if let Err(ExprError::UnexpectedToken { pos, .. }) = &result
+        && *pos == input.trim_end().len()
+        && let Some(Token { kind: TokenKind::Col(col), start, end }) = tokenize(input)?.pop()
+        && matches!(col, ColRef::Name(_) | ColRef::Index(_))
+    {
+        if let ColRef::Name(name) = &col
+            && end == input.len()
+            && !input[start + 1..].starts_with(['{', '"'])
+            && ("NF".starts_with(name) || (0..table.num_cols()).any(|c| {
+                table.col_name(c).is_some_and(|header| header.starts_with(name))
+            }))
+        {
+            return result;
+        }
+        resolve_col(&col, table, col_order)?;
+    }
+    result
+}
+
+/// Locate a definite error in a partially typed filter. Reuse lexer boundaries
+/// so a quoted value resembling a column never attracts the underline.
+pub(crate) fn draft_error_span(input: &str, err: &ExprError) -> Option<std::ops::Range<usize>> {
+    use ExprError::*;
+    let input = input.trim_end();
+    match err {
+        Empty | UnterminatedString { .. } => None,
+        InvalidFileRef { .. } => None, // the file and its column may still be incomplete
+        InvalidColRef { pos, .. } if input.get(*pos..).is_some_and(|tail| {
+            tail == "$" || (tail.starts_with("${") && !tail.contains('}'))
+        }) => None,
+        UnexpectedChar { pos, ch: '=' | '&' | '|' } if pos + 1 == input.len() => None,
+        UnknownColumn { .. } | ColIndexOutOfBounds { .. } => {
+            let token = tokenize(input).ok()?.into_iter().find(|token| match (&token.kind, err) {
+                (TokenKind::Col(ColRef::Name(col)), UnknownColumn { name, .. }) => col == name,
+                (TokenKind::Col(ColRef::Index(col)), ColIndexOutOfBounds { index, .. }) => col == index,
+                _ => false,
+            })?;
+            Some(token.start..token.end)
+        }
+        _ => {
+            let Some(start) = err.byte_position() else { return Some(0..input.len()) };
+            let tail = input.get(start..)?;
+            let ch = tail.chars().next()?;
+            if ["contains", "in", "not", "and", "or", "!=", "!~"]
+                .iter().any(|word| word.starts_with(&tail.to_ascii_lowercase()) && word.len() > tail.len())
+            {
+                return None;
+            }
+            let end = tokenize(input).ok()
+                .and_then(|tokens| tokens.into_iter().find(|t| t.start == start))
+                .map_or(start + ch.len_utf8(), |t| t.end);
+            Some(start..end)
+        }
+    }
 }
 
 /// Returns `true` if `expr` references `$NF` (`ColRef::Last`).
@@ -385,6 +503,125 @@ pub(crate) fn filter_scope_for_column(
         (true, false) => ColumnFilterScope::ColumnOnly,
         (true, true) => ColumnFilterScope::Shared,
         _ => ColumnFilterScope::Other,
+    }
+}
+
+/// Whole-row predicates depend on the ordered projection. Base slots are
+/// identified by their position; only derived columns need creation tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SuspendedProjection {
+    columns: Vec<usize>,
+    base_end: usize,
+    extras: Vec<(usize, crate::table::ColumnIdentity)>,
+}
+
+impl SuspendedProjection {
+    fn capture(table: &DataTable, columns: &[usize]) -> Self {
+        let mut base_end = 0;
+        let mut extras = Vec::new();
+        for &col in columns {
+            if col < table.base_num_cols() {
+                base_end = base_end.max(col + 1);
+            } else {
+                extras.push((col, crate::table::ColumnIdentity::capture(table, col)));
+            }
+        }
+        Self { columns: columns.to_vec(), base_end, extras }
+    }
+
+    fn matches(&self, table: &DataTable, columns: &[usize]) -> bool {
+        self.columns == columns && self.base_end <= table.base_num_cols()
+            && self.extras.iter().all(|(col, field)| field.matches_physical(table, *col))
+    }
+}
+
+/// References in a disabled expression that could not be rewritten. An
+/// unbound rule must be replaced explicitly before it can run again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SuspendedFilter {
+    Fields {
+        fields: Vec<(ColRef, usize, crate::table::ColumnIdentity)>,
+        projection: Option<Arc<SuspendedProjection>>,
+    },
+    Reselect,
+}
+
+impl SuspendedFilter {
+    pub(crate) fn capture(expr: &str, table: &DataTable, columns: &[usize]) -> Self {
+        let Ok(tokens) = tokenize(expr) else { return Self::Reselect };
+        let mut fields = Vec::new();
+        let mut projection = None;
+        for token in tokens {
+            if let TokenKind::Col(reference) = token.kind {
+                if matches!(reference, ColRef::WholeRow | ColRef::RowText) {
+                    projection.get_or_insert_with(|| Arc::new(SuspendedProjection::capture(table, columns)));
+                    continue;
+                }
+                let Ok(col) = resolve_col(&reference, table, columns) else {
+                    return Self::Reselect;
+                };
+                fields.push((reference, col, crate::table::ColumnIdentity::capture(table, col)));
+            }
+        }
+        Self::Fields { fields, projection }
+    }
+
+    pub(crate) fn shift_columns(&mut self, start: usize, count: usize) {
+        let Self::Fields { fields, projection } = self else { return };
+        let shift = |col: &mut usize| {
+            if *col >= start {
+                *col += count;
+            }
+        };
+        for (_, col, _) in fields {
+            shift(col);
+        }
+        if let Some(projection) = projection {
+            let old = Arc::make_mut(projection);
+            if old.base_end > start {
+                old.base_end += count;
+            }
+            old.columns.iter_mut().for_each(shift);
+            for (col, _) in &mut old.extras {
+                shift(col);
+            }
+        }
+    }
+
+    /// Never interpret a stale $N against the intervening projection.
+    pub(crate) fn restore(&self, expr: &str, table: &DataTable, columns: &[usize]) -> Option<String> {
+        let Self::Fields { fields, projection } = self else { return None };
+        if projection.as_ref().is_some_and(|old| !old.matches(table, columns)) {
+            return None;
+        }
+        let mut fields = fields.iter();
+        let mut result = String::with_capacity(expr.len());
+        let mut previous = 0;
+        for token in tokenize(expr).ok()? {
+            let TokenKind::Col(reference) = token.kind else { continue };
+            if matches!(reference, ColRef::WholeRow | ColRef::RowText) {
+                projection.as_ref()?;
+                continue;
+            }
+            let (original, col, identity) = fields.next()?;
+            if !identity.matches_physical(table, *col) || original != &reference {
+                return None;
+            }
+            if reference == ColRef::Last {
+                if columns.last() != Some(col) {
+                    return None;
+                }
+                continue;
+            }
+            result.push_str(&expr[previous..token.start]);
+            result.push_str(&format_col_expr_ref(*col, table, columns)?);
+            previous = token.end;
+        }
+        if fields.next().is_some() {
+            return None;
+        }
+        result.push_str(&expr[previous..]);
+        Some(result)
     }
 }
 
@@ -839,7 +1076,7 @@ fn parse_finite_numeric_literal(s: &str) -> Option<f64> {
     Some(v)
 }
 
-fn scan_col_ref(input: &str, dollar_pos: usize) -> Result<(ColRef, usize), ExprError> {
+pub(crate) fn scan_col_ref(input: &str, dollar_pos: usize) -> Result<(ColRef, usize), ExprError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let next = dollar_pos + 1;
@@ -927,7 +1164,7 @@ fn scan_col_ref(input: &str, dollar_pos: usize) -> Result<(ColRef, usize), ExprE
     }
 }
 
-fn scan_quoted_string(input: &str, quote_pos: usize, quote: u8) -> Result<(String, usize), ExprError> {
+pub(crate) fn scan_quoted_string(input: &str, quote_pos: usize, quote: u8) -> Result<(String, usize), ExprError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = quote_pos + 1;
@@ -989,7 +1226,7 @@ fn scan_quoted_string(input: &str, quote_pos: usize, quote: u8) -> Result<(Strin
 }
 
 /// Scans a `/pattern/` or `/pattern/i` regex literal, unescaping `\/` while preserving regex escapes (e.g. `\d`).
-fn scan_slash_regex(input: &str, slash_pos: usize) -> Result<(String, usize), ExprError> {
+pub(crate) fn scan_slash_regex(input: &str, slash_pos: usize) -> Result<(String, usize), ExprError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = slash_pos + 1;
@@ -2038,7 +2275,7 @@ enum TargetNumCols {
 const WHOLE_ROW_ERR_DETAIL: &str =
     "$0 (whole row) only supports ==, !=, ~, !~, contains, and in";
 
-fn resolve_col(col: &ColRef, table: &DataTable, col_order: &[usize]) -> Result<usize, ExprError> {
+pub(crate) fn resolve_col(col: &ColRef, table: &DataTable, col_order: &[usize]) -> Result<usize, ExprError> {
     match col {
         ColRef::RowText => Err(ExprError::InvalidOperand {
             op: "$*",

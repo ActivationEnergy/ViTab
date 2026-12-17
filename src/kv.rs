@@ -117,6 +117,27 @@ pub fn format_sep_pair(pair_sep: u8, kv_sep: u8) -> String {
     format!("{}{}", fmt_byte(pair_sep), fmt_byte(kv_sep))
 }
 
+/// Parse the part after an unpack colon. A standalone star requests the same
+/// visible-row key discovery as omitting the list, with the column still explicit.
+pub(crate) fn parse_unpack_keys(raw: &str) -> Result<Option<Vec<String>>, &'static str> {
+    if raw.trim() == "*" {
+        return Ok(None);
+    }
+    if raw.contains('*') {
+        return Err("Use :* alone to unpack all keys, or specify a list of key names");
+    }
+    let keys: Vec<_> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if keys.is_empty() {
+        return Err("Expected at least one key name after ':' (e.g. +attributes:ID or +attributes:*)");
+    }
+    Ok(Some(keys))
+}
+
 /// Parses an explicit `-s` / `--sep` two-character delimiter spec `<pair_sep><kv_sep>`
 /// (e.g. `,:`, `&=`, `|=`, `;:`, `\t=`, `\s=`).
 pub fn parse_unpack_sep(raw: &str) -> Result<(u8, u8), String> {

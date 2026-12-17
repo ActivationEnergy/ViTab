@@ -1,5 +1,6 @@
-//! Typed predicates over original VCF records, independent of the visible column projection.
+//! Typed predicates over current VCF records, independent of the visible column projection.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -66,8 +67,23 @@ pub(crate) fn header_samples(table: &DataTable) -> Result<Vec<&str>, String> {
     }
 }
 
-/// Check the mandatory text-record shape before passing an original row to a native writer.
-pub(crate) fn validate_source_record(line: &str, sample_count: usize) -> Result<(), &'static str> {
+/// Use the same edited line and validation for native queries and output.
+/// Untouched rows retain their original byte representation and lazy query checks.
+pub(crate) fn effective_record(
+    table: &DataTable,
+    row: usize,
+    sample_count: usize,
+) -> Result<Cow<'_, str>, String> {
+    let line = table.vcf_record(row)?;
+    if let Cow::Owned(text) = &line {
+        let record = validate_source_record(text, sample_count)?;
+        validate_edit(table, &record)?;
+    }
+    Ok(line)
+}
+
+/// Check the mandatory text-record shape before passing a row to a native writer.
+fn validate_source_record(line: &str, sample_count: usize) -> Result<Record<'_>, &'static str> {
     let record = Record::parse(line, sample_count != 0)?;
     if !record.fixed[1].bytes().all(|byte| byte.is_ascii_digit())
         || record.fixed[1].parse::<u32>().is_err()
@@ -84,6 +100,211 @@ pub(crate) fn validate_source_record(line: &str, sample_count: usize) -> Result<
         }
         if actual != sample_count {
             return Err("sample count does not match the #CHROM header");
+        }
+    }
+    Ok(record)
+}
+
+pub(crate) fn validate_original(line: &str, sample_count: usize) -> Result<(), &'static str> {
+    validate_source_record(line, sample_count).map(drop)
+}
+
+fn bases(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N'))
+}
+
+// A paired breakend places one local sequence before or after a remote
+// locus enclosed in two identical brackets.
+fn paired_breakend(value: &str) -> bool {
+    let Some(first) = value.find(['[', ']']) else { return false };
+    let bracket = value.as_bytes()[first] as char;
+    let Some((locus, suffix)) = value[first + 1..].split_once(bracket) else { return false };
+    let prefix = &value[..first];
+    if !(prefix.is_empty() && bases(suffix) || suffix.is_empty() && bases(prefix)) {
+        return false;
+    }
+    locus.rsplit_once(':').is_some_and(|(chrom, pos)| {
+        !chrom.is_empty() && !chrom.contains(['[', ']']) && chrom != "."
+            && pos.bytes().all(|c| c.is_ascii_digit()) && pos.parse::<u32>().is_ok()
+    })
+}
+
+fn validate_edit(table: &DataTable, record: &Record<'_>) -> Result<(), String> {
+    let [chrom, _, id, reference, alt, qual, filter, info] = record.fixed;
+    if chrom == "." || chrom.starts_with('#') || chrom.contains(char::is_whitespace) {
+        return Err("invalid CHROM".into());
+    }
+    if id.contains(char::is_whitespace) || id.split(';').any(str::is_empty) {
+        return Err("invalid ID".into());
+    }
+    if !bases(reference) {
+        return Err("invalid REF".into());
+    }
+    if alt != "." && alt.split(',').any(|value| {
+        value.contains(char::is_whitespace)
+            || !(bases(value) || value == "*"
+                || value.strip_prefix('<').and_then(|v| v.strip_suffix('>'))
+                    .is_some_and(|v| !v.is_empty() && !v.contains(['<', '>', '[', ']']))
+                || value.strip_prefix('.').or_else(|| value.strip_suffix('.')).is_some_and(bases)
+                || paired_breakend(value))
+    }) {
+        return Err("invalid ALT".into());
+    }
+    if qual != "." && !qual.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0) {
+        return Err("invalid QUAL".into());
+    }
+    let dict = table.vcf_header_dict();
+    if !matches!(filter, "." | "PASS") {
+        let mut seen = HashSet::new();
+        for name in filter.split(';') {
+            if matches!(name, "" | "." | "0" | "PASS")
+                || name.contains(char::is_whitespace)
+                || !seen.insert(name)
+                || !dict.is_some_and(|d| d.filter.contains_key(name))
+            {
+                return Err(format!("invalid, repeated or undeclared FILTER {name:?}"));
+            }
+        }
+    }
+    if info != "." {
+        let mut seen = HashSet::new();
+        for item in info.split(';') {
+            let (key, value) = item.split_once('=').map_or((item, None), |(k, v)| (k, Some(v)));
+            if key.is_empty() || key.contains(char::is_whitespace) {
+                return Err(format!("invalid INFO key {key:?}"));
+            }
+            if !seen.insert(key) {
+                return Err(format!("repeated INFO/{key}"));
+            }
+            let tag = dict.and_then(|d| d.info.get(key))
+                .ok_or_else(|| format!("undeclared INFO/{key}"))?;
+            validate_tag(record, tag, value, true, None)
+                .map_err(|why| format!("INFO/{key}: {why}"))?;
+        }
+    }
+    if record.samples.is_empty() {
+        return Ok(());
+    }
+    if record.format == "." && record.samples.split('\t').all(|s| s == ".") {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    let mut tags = Vec::new();
+    for key in record.format.split(':') {
+        if key.is_empty()
+            || key.contains(char::is_whitespace)
+            || !seen.insert(key)
+            || (key == "GT" && !tags.is_empty())
+        {
+            return Err(format!("invalid FORMAT key {key:?}: repeated key or misplaced GT"));
+        }
+        tags.push(dict.and_then(|d| d.format.get(key))
+            .ok_or_else(|| format!("undeclared FORMAT/{key}"))?);
+    }
+    for (i, sample) in record.samples.split('\t').enumerate() {
+        let mut ploidy = None;
+        for (j, value) in sample.split(':').enumerate() {
+            let tag = tags.get(j).ok_or_else(|| format!("sample {} exceeds FORMAT width", i + 1))?;
+            if tag.id == "GT" {
+                genotype(value, record)?;
+                ploidy = (value != ".").then(|| genotype_alleles(value).count());
+            }
+            validate_tag(record, tag, Some(value), false, ploidy)
+                .map_err(|why| format!("sample {} FORMAT/{}: {why}", i + 1, tag.id))?;
+        }
+    }
+    Ok(())
+}
+
+enum ExpectedCount {
+    Any,
+    Exact(usize),
+    AnyPloidyG,
+}
+
+fn genotype_combinations(alt_count: usize, ploidy: usize) -> Option<usize> {
+    let mut count = 1usize;
+    for i in 1..=ploidy {
+        count = count.checked_mul(alt_count.checked_add(i)?)? / i;
+    }
+    Some(count)
+}
+
+fn validate_tag(
+    record: &Record<'_>,
+    tag: &crate::meta::VcfTagMeta,
+    value: Option<&str>,
+    info: bool,
+    ploidy: Option<usize>,
+) -> Result<(), &'static str> {
+    if tag.conflicting {
+        return Err("conflicting declarations");
+    }
+    let kind = tag.value_type.as_deref().ok_or("missing Type")?;
+    let number = tag.number.as_deref().ok_or("missing Number")?;
+    if info && kind == "Flag" && number == "0" && value.is_none() {
+        return Ok(());
+    }
+    let value = value.ok_or("missing value")?;
+    if !matches!(kind, "Integer" | "Float" | "String" | "Character") {
+        return Err("invalid Type or non-bare flag");
+    }
+    if value == "." {
+        return Ok(());
+    }
+    let expected = match number {
+        "." => ExpectedCount::Any,
+        "A" => ExpectedCount::Exact(record.alt_count),
+        "R" => ExpectedCount::Exact(record.alt_count + 1),
+        "G" => match ploidy {
+            Some(p) => ExpectedCount::Exact(
+                genotype_combinations(record.alt_count, p).ok_or("Number=G overflow")?,
+            ),
+            None => ExpectedCount::AnyPloidyG,
+        },
+        n => ExpectedCount::Exact(n.parse::<usize>().map_err(|_| "unsupported Number")?),
+    };
+    let mut count = 0;
+    for item in value.split(',') {
+        count += 1;
+        if item == "." {
+            continue;
+        }
+        if item.is_empty() || item.contains([';', '=']) || item.contains(char::is_whitespace) {
+            return Err("empty or unescaped value");
+        }
+        match kind {
+            "Integer" if item.parse::<i32>().is_err() => return Err("invalid Integer"),
+            "Float" if item.parse::<f64>().is_err() => return Err("invalid Float"),
+            "Character" if item.chars().count() != 1 => return Err("invalid Character"),
+            _ => {}
+        }
+    }
+    match expected {
+        ExpectedCount::Any => {}
+        ExpectedCount::Exact(n) => {
+            if n != count {
+                return Err("value count does not match Number");
+            }
+        }
+        ExpectedCount::AnyPloidyG => {
+            let mut matched = false;
+            for p in 1..=8 {
+                let Some(c) = genotype_combinations(record.alt_count, p) else {
+                    break;
+                };
+                if c == count {
+                    matched = true;
+                    break;
+                }
+                if c > count {
+                    break;
+                }
+            }
+            if !matched {
+                return Err("value count does not match Number");
+            }
         }
     }
     Ok(())
@@ -476,7 +697,7 @@ struct Genotype {
 }
 
 fn genotype_alleles(gt: &str) -> impl Iterator<Item = &str> {
-    gt.strip_prefix(['/', '|']).unwrap_or(gt).split(['/', '|'])
+    gt.split(['/', '|'])
 }
 
 fn genotype_index(allele: &str) -> Option<usize> {
@@ -546,10 +767,8 @@ impl Query {
 
     fn keeps(&self, table: &DataTable, row: u32) -> Result<bool, ExprError> {
         let result = (|| {
-            let raw = table
-                .raw_arena_line(row as usize)
-                .ok_or("original record is unavailable; undo cell replacements first")?;
-            let record = Record::parse(raw, self.sample_count != 0)?;
+            let raw = effective_record(table, row as usize, self.sample_count)?;
+            let record = Record::parse(&raw, self.sample_count != 0)?;
             self.predicate.eval(&record, None, self.sample_count)
         })();
         result
@@ -929,6 +1148,21 @@ mod tests {
     }
 
     #[test]
+    fn edited_breakends_require_a_sequence_and_a_paired_remote_locus() {
+        let mut table = load(VCF);
+        let mut edit = |alt: &str| {
+            table.restore_cell_edits(table.with_cell_edits([(0, 4, alt.to_owned())]));
+            effective_record(&table, 0, header_samples(&table).unwrap().len()).map(drop)
+        };
+        for bad in ["[", "G[chr2:24]", "G[:24[", "G]chr2:x]", "[chr2:33[", "A]chr2:33]T"] {
+            assert!(edit(bad).unwrap_err().contains("invalid ALT"), "{bad}");
+        }
+        for alt in ["G[chr2:24[", "G]chr2:24]", "[chr2:24[G", "]chr2:24]G"] {
+            edit(alt).unwrap();
+        }
+    }
+
+    #[test]
     fn samples_use_one_sample_and_each_records_format_order() {
         let table = load(VCF);
         assert_eq!(
@@ -1071,5 +1305,40 @@ mod tests {
                 && error.contains("expected 2"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn validate_edit_handles_missing_gt_pl_empty_filter_desc_spaces_and_leading_slash() {
+        let text = "\
+##fileformat=VCFv4.3
+##FILTER=<ID=LowQual,Description=\"\">
+##INFO=<ID=NOTE,Number=1,Type=String,Description=\"Free text\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred likelihoods\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t100\t.\tA\tG\t30\tLowQual\tNOTE=ok\tGT:PL\t.:0,0,0
+";
+        let table = load(text);
+        let line = table.vcf_record(0).unwrap();
+        let rec = validate_source_record(&line, 1).unwrap();
+        // Missing GT "." with 3 diploid PL values and empty-description FILTER must pass.
+        validate_edit(&table, &rec).unwrap();
+        assert_eq!(
+            table.vcf_header_dict().unwrap().describe_filter("LowQual"),
+            None
+        );
+
+        // Whitespace in INFO string value must be rejected.
+        let bad_info = load(&text.replace("NOTE=ok", "NOTE=hello world"));
+        let bad_info_line = bad_info.vcf_record(0).unwrap();
+        let bad_info_rec = validate_source_record(&bad_info_line, 1).unwrap();
+        assert!(validate_edit(&bad_info, &bad_info_rec).is_err());
+
+        // Leading slash in GT must be rejected by both validate_edit and is_gt_literal.
+        assert!(!is_gt_literal("/0/1"));
+        let bad_gt = load(&text.replace(".:0,0,0", "/0/1:0,0,0"));
+        let bad_gt_line = bad_gt.vcf_record(0).unwrap();
+        let bad_gt_rec = validate_source_record(&bad_gt_line, 1).unwrap();
+        assert!(validate_edit(&bad_gt, &bad_gt_rec).is_err());
     }
 }

@@ -55,7 +55,7 @@ impl Query {
                     .collect();
                 (!rules.is_empty()).then_some(Self::Filter {
                     revision: state.preview_revision,
-                    rules,
+                    rules: super::modals::normalized_filter_rules(rules),
                 })
             }
             Mode::Command(state) if !state.history_search => {

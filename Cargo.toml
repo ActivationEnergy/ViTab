@@ -1,6 +1,6 @@
 [package]
 name = "vitab"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 build = "src/build.rs"
 description = "Vim-native interactive TUI & headless CLI tabular explorer for TSV/CSV/GFF/VCF/Excel"
@@ -9,6 +9,35 @@ repository = "https://github.com/ActivationEnergy/ViTab"
 readme = "README.md"
 keywords = ["tsv", "csv", "tui", "vim", "bioinformatics"]
 categories = ["command-line-utilities", "science"]
+# Keep local plans, publishing drafts and ad hoc input files out of source packages.
+include = [
+    "/.gitignore",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+    "/README.zh-CN.md",
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+    "/tests/fixtures/vcf-filter.vcf",
+    "/examples/GRCh38.p14_genes.example.bed",
+    "/examples/GRCh38.p14_genomic.gff.example.gz",
+    "/examples/GRCh38.p14_genomic.gff.example.xlsx",
+    "/examples/demos/README.md",
+    "/examples/demos/ViTab-demos.html",
+    "/examples/demos/demos.css",
+    "/examples/demos/demos.js",
+    "/examples/demos/detail-compare.cast",
+    "/examples/demos/index.html",
+    "/examples/demos/select-filter.cast",
+    "/examples/demos/summary-drill.cast",
+    "/examples/demos/unpack-match.cast",
+    "/examples/demos/vendor/asciinema-player.LICENSE.txt",
+    "/examples/demos/vendor/asciinema-player.css",
+    "/examples/demos/vendor/asciinema-player.min.js",
+    "/examples/genelist.txt",
+    "/examples/synthetic-variants.example.vcf",
+]
 
 [features]
 default = ["excel"]
@@ -16,7 +45,8 @@ excel = ["dep:calamine", "dep:rust_xlsxwriter"]
 
 [dependencies]
 ratatui = "0.29"
-crossterm = "0.28"
+# Its Unix poll backend returns from EOF instead of spinning inside the mio reader.
+crossterm = { version = "0.28", features = ["use-dev-tty"] }
 rayon = "1.10"
 regex = "1.11"
 aho-corasick = "1.1"
@@ -27,11 +57,13 @@ bzip2-rs = "0.1"
 lzma-rs = "0.3"
 thiserror = "2.0"
 unicode-width = "0.2"
+unicode-segmentation = "1"
 base64 = "0.22"
 calamine = { version = "0.39", optional = true, features = ["dates"] }
 rust_xlsxwriter = { version = "0.80", optional = true }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 tempfile = "3.27.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }

@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::ops::TableView;
 use crate::table::{DataTable, is_col_mostly_numeric, parse_f64_or_nan};
-use crate::tui::theme::Theme;
+use crate::tui::theme::{DiffFocus, Theme};
 use crate::tui::widgets::{
     pad_to_width, push_styled_col_label, sanitize_single_line, split_unpack_provenance,
     truncate_to_width, wrap_to_width,
@@ -131,6 +131,7 @@ pub(crate) fn draw_meta_banner(frame: &mut Frame, area: Rect, app: &App, theme: 
         return;
     }
     let focused = app.table_focus == TableFocus::MetaBanner;
+    let in_visual = app.visual_includes_meta();
     let (vis_rows, _) = app.visible_dims();
     let gutter_width = compute_gutter_width(app, vis_rows, area.width);
     let gutter = if gutter_width > 0 {
@@ -170,7 +171,19 @@ pub(crate) fn draw_meta_banner(frame: &mut Frame, area: Rect, app: &App, theme: 
     let used_w = gutter_w + UnicodeWidthStr::width(shown_summary.as_str()) + hint_w;
     let pad = " ".repeat(total_w.saturating_sub(used_w));
 
-    let line = if focused {
+    let line = if in_visual {
+        let bg = Style::default().bg(theme.bg_visual);
+        Line::from(vec![
+            Span::styled(gutter, bg.fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                shown_summary,
+                bg.fg(theme.fg_primary).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(pad, bg),
+            Span::styled(hint, bg.fg(theme.accent_cyan)),
+        ])
+        .style(bg)
+    } else if focused {
         let bg = Style::default().bg(theme.bg_modal_selected);
         Line::from(vec![
             Span::styled(gutter, bg.fg(theme.accent_cyan).add_modifier(Modifier::BOLD)),
@@ -226,6 +239,14 @@ pub(super) fn draw_table(
     }
 
     let body_height = area.height.saturating_sub(1) as usize;
+    let draft_slot = match &app.mode {
+        Mode::CellEdit(draft) if draft.new_row_fields(body_height).is_some() => {
+            draft.insertion_slot(app)
+        }
+        _ => None,
+    };
+    // Measure and scroll real records with one line reserved for the editable row.
+    let record_height = body_height.saturating_sub(usize::from(draft_slot.is_some()));
     let gutter_width = column_window.map_or_else(
         || compute_gutter_width(app, vis_rows, area.width),
         |(window, _)| window.gutter,
@@ -254,7 +275,7 @@ pub(super) fn draw_table(
         let rows = window.sample_rows();
         (rows.start, rows.end)
     } else {
-        let mut start = compute_eff_row_start(app, vis_rows, body_height);
+        let mut start = compute_eff_row_start(app, vis_rows, record_height);
         // Keep the preview match above the command drawer. The actual cursor and scroll stay put.
         if let Some(row) = preview_row
             && (row < start || row >= start + body_height.saturating_sub(4).max(1))
@@ -318,6 +339,7 @@ pub(super) fn draw_table(
     } else {
         None
     };
+    let visual_header_cols = app.visual_includes_header();
     let yank_flash = app.active_yank_flash(std::time::Instant::now()).map(|flash| flash.bounds);
 
     let header_rect = Rect {
@@ -339,7 +361,7 @@ pub(super) fn draw_table(
                 comparison,
                 marks,
                 changed_columns,
-                visual_col,
+                visual_col: visual_header_cols,
                 has_left_overflow,
                 has_right_overflow,
                 theme,
@@ -370,14 +392,18 @@ pub(super) fn draw_table(
         height: body_height as u16,
     };
 
-    if vis_rows == 0 && window.is_none() {
+    if vis_rows == 0 && window.is_none() && draft_slot.is_none() {
         draw_header(frame, &changed_columns);
         let p = Paragraph::new(" (0 matching rows — press F to edit filters or u to undo)")
             .style(theme.base_style().fg(theme.fg_muted));
         frame.render_widget(p, body_rect);
+        if let Mode::CellEdit(draft) = &app.mode {
+            draft.draw(frame, body_rect, None, app, theme);
+        }
         return cursor_col_rendered_w;
     }
 
+    let mut input_rect = None;
     let visual_block = app.visual_block_bounds();
     let visual_line = if matches!(app.mode, Mode::VisualLine { .. }) {
         app.visual_row_range()
@@ -385,7 +411,7 @@ pub(super) fn draw_table(
         None
     };
 
-    let bar_stats: Vec<Option<ColBarStats>> = if app.show_bars && !view.transposed && !view.wrap {
+    let bar_stats: Vec<Option<ColBarStats>> = if app.show_bars && !view.transposed && !view.wrap && !matches!(app.mode, Mode::Substitute(_)) {
         let mut cache = app.bar_stats_cache.borrow_mut();
         cache.prepare(app.view_epoch, view);
         visible_cols
@@ -423,8 +449,9 @@ pub(super) fn draw_table(
         vec![false; visible_cols.len()]
     };
 
+    let mut transposed_search_row = None;
     let (search_matcher, search_target_vis_col, whole_row): (Option<Arc<SearchMatcher>>, Option<usize>, bool) =
-        if substitute_input.is_some() {
+        if substitute_input.is_some() || matches!(app.mode, Mode::Substitute(_)) {
             (None, None, false)
         } else if let Mode::Search(ref s) = app.mode
             && !s.query.is_empty()
@@ -438,14 +465,16 @@ pub(super) fn draw_table(
             let active_search = app.last_search.as_ref().filter(|s| {
                 s.highlight_active
                     && (s.exact_cell || !s.query.is_empty())
+                    && !app.search_target_unavailable(s)
                     && app.hidden_search_col_name(s).is_none()
             });
             let matcher = active_search.map(|s| app.cached_search_matcher(&s.query, s.exact_cell, s.options));
             let target = active_search.and_then(|s| match s.scope {
                 SearchScope::AllVisibleCols | SearchScope::WholeRow => None,
                 SearchScope::CurrentCol => {
-                    if view.transposed {
-                        Some(app.cursor.1)
+                    if view.transposed && let Some(field) = s.phys_col {
+                        transposed_search_row = view.col_order.iter().position(|&col| col == field);
+                        None
                     } else {
                         s.phys_col
                             .and_then(|p| view.col_order.iter().position(|&c| c == p))
@@ -464,13 +493,13 @@ pub(super) fn draw_table(
             let mut used = 0usize;
             let mut cursor_fits = false;
             for r in row_start..=display_cursor_row {
-                let h = wrapped_row_height(app, r, &visible_cols, body_height);
+                let h = wrapped_row_height(app, r, &visible_cols, record_height);
                 if r == display_cursor_row {
-                    cursor_fits = used + h <= body_height || used == 0;
+                    cursor_fits = used + h <= record_height || used == 0;
                     break;
                 }
                 used += h;
-                if used >= body_height {
+                if used >= record_height {
                     break;
                 }
             }
@@ -498,7 +527,8 @@ pub(super) fn draw_table(
     let mut filler = None;
     let mut y = 0usize;
     let mut r = row_start;
-    while y < body_height {
+    let mut draft_y = None;
+    while y < record_height {
         if let Some(window) = window {
             let display = window.start + y;
             if display >= window.end {
@@ -506,10 +536,12 @@ pub(super) fn draw_table(
             }
             let slot = window.original(display);
             if let Some(count) = window.folded_count(slot) {
+                // Cell editing always displays unfolded records.
                 let line = Rect::new(body_rect.x, body_rect.y + y as u16, body_rect.width, 1);
                 let mut style = theme.base_style().fg(theme.fg_muted);
                 if active && app.table_focus == TableFocus::Data && window.slots.get(app.cursor.0) == Some(&slot) {
-                    style = style.bg(theme.bg_cursorline).add_modifier(Modifier::ITALIC);
+                    style = theme.diff_focus_style(style, DiffFocus::Row, false, None)
+                        .add_modifier(Modifier::ITALIC);
                 }
                 frame.render_widget(Paragraph::new(format!("  + {count} unchanged rows · zo: open")).style(style), line);
                 y += 1;
@@ -518,7 +550,12 @@ pub(super) fn draw_table(
             r += window.slots[r..].partition_point(|&candidate| candidate < slot);
             if window.slots.get(r) != Some(&slot) {
                 // A placeholder has no visible row index. It never enters cursor or selection logic.
-                let line = Rect::new(body_rect.x, body_rect.y + y as u16, body_rect.width, 1);
+                // o follows the preceding real row; O stays next to the next real row.
+                if draft_y.is_none() && draft_slot.is_some_and(|(at, above)| !above && r >= at) {
+                    draft_y = Some(y);
+                }
+                let offset = usize::from(draft_y.is_some());
+                let line = Rect::new(body_rect.x, body_rect.y + (y + offset) as u16, body_rect.width, 1);
                 let row = filler.get_or_insert_with(|| {
                     filler_row(app.show_line_numbers, gutter_width, &displayed_cols, &visible_cols, theme)
                 });
@@ -529,18 +566,26 @@ pub(super) fn draw_table(
         } else if r >= vis_rows {
             break;
         }
+        if draft_y.is_none() && draft_slot.is_some_and(|(at, _)| r >= at) {
+            draft_y = Some(y);
+        }
+        let offset = usize::from(draft_y.is_some());
         let row_h = if view.wrap {
-            wrapped_row_height(app, r, &visible_cols, body_height - y)
+            wrapped_row_height(app, r, &visible_cols, record_height - y)
         } else {
             1
         };
 
-        let is_cursor_row = active && app.table_focus == TableFocus::Data && r == app.cursor.0;
+        let is_cursor_row = active && draft_slot.is_none() && app.table_focus == TableFocus::Data && r == app.cursor.0;
         let diff_mark = (!view.transposed).then(|| view.row_indices.get(r)).flatten()
             .and_then(|&record| marks.get(record as usize))
             .filter(|&&mark| mark != crate::file_diff::DiffKind::Equal);
         let diff_row_bg = diff_mark.map(|_| theme.bg_diff_row);
-        let row_bg = diff_row_bg.or(is_cursor_row.then_some(theme.bg_cursorline));
+        let row_bg = if comparison && is_cursor_row {
+            theme.diff_focus_style(Style::default(), DiffFocus::Row, diff_mark.is_some(), None).bg
+        } else {
+            diff_row_bg.or(is_cursor_row.then_some(theme.bg_cursorline))
+        };
         let is_bookmarked = !view.transposed
             && view
                 .row_indices
@@ -558,7 +603,11 @@ pub(super) fn draw_table(
         let wrapped_cells: Vec<Vec<String>> = visible_cols
             .iter()
             .map(|spec| {
-                let raw = app.visible_cell(r, spec.vis_col);
+                let raw = match &app.mode {
+                    Mode::CellEdit(draft) => draft.staged(app, r, spec.vis_col)
+                        .map(std::borrow::Cow::Borrowed).unwrap_or_else(||app.visible_cell(r, spec.vis_col)),
+                    _ => app.visible_cell(r, spec.vis_col),
+                };
                 if view.wrap {
                     wrap_to_width(&raw, spec.width)
                 } else {
@@ -567,7 +616,9 @@ pub(super) fn draw_table(
             })
             .collect();
 
-        let highlights = if let Some(preview) = &substitute {
+        let highlights = if let Mode::Substitute(session) = &app.mode {
+            visible_cols.iter().map(|spec| session.highlight(r, spec.vis_col)).collect()
+        } else if let Some(preview) = &substitute {
             let columns = visible_cols.iter().map(|spec| {
                 (spec.vis_col, spec.width.saturating_mul(row_h).saturating_mul(4))
             });
@@ -581,7 +632,10 @@ pub(super) fn draw_table(
                 } else {
                     matched_fields.as_ref().map_or_else(Vec::new, |m| m.field(spec.vis_col).to_vec())
                 }
-            } else if search_target_vis_col.is_none_or(|target| target == spec.vis_col) {
+            } else if search_target_vis_col.is_none_or(|target| target == spec.vis_col)
+                && transposed_search_row.is_none_or(|row| row == r
+                    && (spec.vis_col > 0 || app.table.headers().is_none()))
+            {
                 // Search the original value to retain anchors. Bound styling work to the visible portion.
                 let visible_bytes = spec.width.saturating_mul(row_h).saturating_mul(4);
                 matcher.highlight_ranges(&raw, visible_bytes)
@@ -614,7 +668,7 @@ pub(super) fn draw_table(
             }
         }
         for sub_line in 0..row_h {
-            if y >= body_height {
+            if y >= record_height {
                 break;
             }
             let mut spans: Vec<Span<'static>> = Vec::with_capacity(visible_cols.len() * 3 + 2);
@@ -622,13 +676,19 @@ pub(super) fn draw_table(
             // Gutter
             if gutter_width > 0 {
                 let gutter_text = if sub_line == 0 {
-                    let star = if is_bookmarked { "★" } else { " " };
+                    let star = if is_bookmarked {
+                        "★"
+                    } else if view.marked_parent.is_some() && !view.transposed {
+                        "☆"
+                    } else {
+                        " "
+                    };
                     if app.show_line_numbers {
                         let num_w = gutter_width.saturating_sub(5);
                         if let Some(mark) = diff_mark {
-                            format!("{}{star}{:>num_w$} ┃ ", mark.symbol(), r + 1)
+                            format!("{}{star}{:>num_w$} ┃ ", mark.symbol(), r + offset + 1)
                         } else {
-                            format!("{star} {:>num_w$} │ ", r + 1)
+                            format!("{star} {:>num_w$} │ ", r + offset + 1)
                         }
                     } else if let Some(mark) = diff_mark {
                         format!("{}{star}┃ ", mark.symbol())
@@ -652,6 +712,11 @@ pub(super) fn draw_table(
                 } else if let Some(bg) = row_bg {
                     gutter_style = gutter_style.bg(bg);
                 }
+                if comparison && is_cursor_row {
+                    gutter_style = theme.diff_focus_style(
+                        gutter_style, DiffFocus::Row, diff_mark.is_some(), None,
+                    ).add_modifier(Modifier::BOLD);
+                }
                 spans.push(Span::styled(pad_to_width(&gutter_text, gutter_width), gutter_style));
             }
 
@@ -667,7 +732,19 @@ pub(super) fn draw_table(
                     DisplayColumn::Real(index) => index,
                 };
                 let spec = &visible_cols[idx];
-                let raw_cell = app.visible_cell(r, spec.vis_col);
+                let mut raw_cell = app.visible_cell(r, spec.vis_col);
+                if let Mode::CellEdit(draft) = &app.mode {
+                    if let Some(text) = draft.staged(app, r, spec.vis_col) {
+                        raw_cell = std::borrow::Cow::Borrowed(text);
+                    }
+                    if sub_line == 0 && r == app.cursor.0 && spec.vis_col == app.cursor.1 {
+                        let offset: usize = spans.iter().map(Span::width).sum();
+                        input_rect = Some(Rect::new(
+                            body_rect.x + offset as u16, body_rect.y + y as u16,
+                            spec.width as u16, 1,
+                        ));
+                    }
+                }
                 let trimmed = raw_cell.trim();
                 let is_na = app.table.is_na(trimmed);
                 let is_cursor_col = active && spec.vis_col == app.cursor.1;
@@ -719,9 +796,7 @@ pub(super) fn draw_table(
 
                 if let Some(bg) = diff_record_bg {
                     style = style.bg(bg);
-                } else if comparison && is_cursor_col {
-                    style = style.bg(theme.bg_cursorcol);
-                } else {
+                } else if !comparison {
                     style = cursor_background(style, is_cursor_row, is_cursor_col, theme);
                 }
 
@@ -729,15 +804,29 @@ pub(super) fn draw_table(
                 if field_changed {
                     style = theme.diff_field_style(style, decoration.is_some_and(|d| d.is_right()));
                 }
+                let diff_focus = comparison && (is_cursor_row || is_cursor_col);
+                if diff_focus && !in_visual {
+                    let focus = if is_focused {
+                        DiffFocus::Cell
+                    } else if is_cursor_row {
+                        DiffFocus::Row
+                    } else {
+                        DiffFocus::Column
+                    };
+                    style = theme.diff_focus_style(
+                        style, focus, diff_record_bg.is_some() || field_changed,
+                        field_changed.then(|| decoration.is_some_and(|d| d.is_right())),
+                    );
+                }
                 if in_visual {
                     style = style.bg(theme.bg_visual);
                 }
                 if is_focused {
-                    if is_na && !field_changed {
+                    if is_na && !field_changed && !diff_focus {
                         fg = theme.fg_secondary;
                         style = style.fg(fg);
                     }
-                    if !comparison {
+                    if !comparison || in_visual {
                         style = focus_cell(style);
                     }
                 }
@@ -749,7 +838,16 @@ pub(super) fn draw_table(
 
                 let use_underline = (is_focused || in_visual)
                     && !style.add_modifier.contains(Modifier::UNDERLINED);
-                let hit_style = if use_underline {
+                let hit_style = if diff_focus && !in_visual {
+                    // Changed fields already use underline. Reverse only the matching
+                    // text in color mode so both markers remain visible.
+                    let modifier = if style.add_modifier.contains(Modifier::UNDERLINED) {
+                        if theme.mono { Modifier::ITALIC } else { Modifier::REVERSED }
+                    } else {
+                        Modifier::UNDERLINED
+                    };
+                    style.add_modifier(modifier | Modifier::BOLD)
+                } else if use_underline {
                     style.add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
                 } else {
                     style.remove_modifier(Modifier::REVERSED)
@@ -757,9 +855,12 @@ pub(super) fn draw_table(
                         .fg(if theme.light { Color::Black } else { Color::Yellow })
                         .add_modifier(Modifier::BOLD)
                 };
-                let ranges = highlights.get(idx).map_or(&[][..], Vec::as_slice);
+                let editing_row = matches!(app.mode, Mode::CellEdit(_)) && is_cursor_row;
+                let ranges = if editing_row { &[][..] } else {
+                    highlights.get(idx).map_or(&[][..], Vec::as_slice)
+                };
 
-                let bar_rendered = if !view.wrap
+                let bar_rendered = if !view.wrap && !editing_row
                     && !is_na
                     && spec.width >= 8
                     && let Some(ref bstat) = bar_stats[idx]
@@ -770,7 +871,7 @@ pub(super) fn draw_table(
                     let frac = compute_bar_fraction(val, bstat.min, bstat.max);
                     let bar = format_inline_bar(frac, val);
                     let raw_text = &wrapped_cells[idx][0];
-                    let bar_style = if is_focused || field_changed || diff_record_bg.is_some() {
+                    let bar_style = if is_focused || diff_focus || field_changed || diff_record_bg.is_some() {
                         style
                     } else {
                         style.fg(theme.col_color(spec.vis_col))
@@ -792,7 +893,13 @@ pub(super) fn draw_table(
                 if !bar_rendered {
                     let cell_lines = &wrapped_cells[idx];
                     let text = cell_lines.get(sub_line).map_or("", String::as_str);
-                    if ranges.is_empty() || text.is_empty() {
+                    if !view.wrap && matches!(app.mode, Mode::Substitute(_))
+                        && let Some(hit) = ranges.first()
+                    {
+                        super::search_highlight::push_confirmation(
+                            &mut spans, text, hit, spec.width, align_right[idx], style, hit_style,
+                        );
+                    } else if ranges.is_empty() || text.is_empty() {
                         spans.push(Span::styled(align_cell(text, spec.width, align_right[idx]), style));
                     } else {
                         let offset = cell_lines[..sub_line].iter().map(String::len).sum();
@@ -824,7 +931,7 @@ pub(super) fn draw_table(
 
             let row_rect = Rect {
                 x: body_rect.x,
-                y: body_rect.y + y as u16,
+                y: body_rect.y + (y + offset) as u16,
                 width: body_rect.width,
                 height: 1,
             };
@@ -837,6 +944,8 @@ pub(super) fn draw_table(
         r += 1;
     }
 
+    let insertion_y = body_rect.y + draft_y.unwrap_or(y) as u16;
+    y += usize::from(draft_slot.is_some());
     if theme.light && y < body_height {
         let blank_rect = Rect {
             x: body_rect.x,
@@ -848,6 +957,48 @@ pub(super) fn draw_table(
     }
 
     draw_header(frame, &changed_columns);
+    if let Mode::CellEdit(draft) = &app.mode {
+        if let Some((slot, _)) = draft_slot && let Some(fields) = draft.new_row_fields(body_height) {
+            let row_y = insertion_y;
+            let line = Rect::new(body_rect.x,row_y,body_rect.width,1);
+            let style = theme.base_style().bg(theme.bg_cursorline).fg(theme.accent_yellow);
+            frame.render_widget(Paragraph::new("").style(style), line);
+            if gutter_width > 0 {
+                let marker = if app.show_line_numbers {
+                    format!("+ {:>width$} │ ", slot + 1, width = gutter_width.saturating_sub(5))
+                } else {
+                    "+ │ ".into()
+                };
+                let gutter_rect = Rect::new(body_rect.x, row_y, gutter_width as u16, 1).intersection(line);
+                frame.render_widget(
+                    Paragraph::new(pad_to_width(&marker, gutter_width)).style(style),
+                    gutter_rect,
+                );
+            }
+            let mut x = usize::from(body_rect.x) + gutter_width;
+            for (i, displayed) in displayed_cols.iter().enumerate() {
+                if i > 0 {
+                    let gap = Rect::new((x - COL_GAP) as u16, row_y, COL_GAP as u16, 1);
+                    frame.render_widget(Paragraph::new(" │ ").style(style), gap.intersection(line));
+                }
+                let width = match *displayed {
+                    DisplayColumn::Missing(w) => w,
+                    DisplayColumn::Real(idx) => {
+                        let col = &visible_cols[idx];
+                        let rect = Rect::new(x as u16,row_y,col.width as u16,1).intersection(line);
+                        if col.vis_col == app.cursor.1 {
+                            input_rect = Some(rect);
+                        } else if let Some(value) = fields.get(&view.col_order[col.vis_col]) {
+                            frame.render_widget(Paragraph::new(sanitize_single_line(value)).style(style),rect);
+                        }
+                        col.width
+                    }
+                };
+                x += width + COL_GAP;
+            }
+        }
+        draft.draw(frame, body_rect, input_rect, app, theme);
+    }
     cursor_col_rendered_w
 }
 
@@ -911,12 +1062,9 @@ fn format_inline_bar(frac: f64, val: f64) -> String {
 }
 
 fn effective_pinned_cols(app: &App, view: &TableView, vis_cols: usize) -> usize {
-    if view.transposed {
-        let min_pin = usize::from(app.table.headers().is_some());
-        view.pinned_cols.max(min_pin).min(vis_cols)
-    } else {
-        view.pinned_cols.min(vis_cols)
-    }
+    let headers = app.table.headers().is_some();
+    let anchor = usize::from(view.transposed && headers);
+    view.visible_pins(headers).max(anchor).min(vis_cols)
 }
 
 fn compute_eff_row_start(app: &App, vis_rows: usize, body_height: usize) -> usize {
@@ -1306,56 +1454,30 @@ pub(crate) fn select_visible_cols(
     let need_scroll_cursor = cursor_col >= eff_pinned && eff_col_start < vis_cols;
 
     if eff_pinned > 0 {
-        let mut pinned_desired: Vec<(usize, usize)> =
-            (0..eff_pinned).map(|c| (c, mctx.measure_col(c))).collect();
-
-        // When cursor is in the scrollable area, reserve at least `MIN_COL_WIDTH` (plus a gap)
-        // so `app.cursor.1` is ALWAYS rendered, shrinking pinned cols proportionally if needed.
-        if need_scroll_cursor {
-            let min_scroll_slot = COL_GAP + MIN_COL_WIDTH;
-            if grid_width <= min_scroll_slot {
-                pinned_desired.clear();
-            } else {
-                let pinned_budget = grid_width - min_scroll_slot;
-                // Drop trailing pinned columns if even at MIN_COL_WIDTH they cannot fit in pinned_budget.
-                while !pinned_desired.is_empty() {
-                    let min_needed = pinned_desired.len() * MIN_COL_WIDTH
-                        + COL_GAP * pinned_desired.len().saturating_sub(1);
-                    if min_needed <= pinned_budget {
-                        break;
-                    }
-                    pinned_desired.pop();
-                }
-                shrink_pinned_cols(&mut pinned_desired, pinned_budget, mctx);
-            }
-        } else if cursor_col < eff_pinned {
-            let total_unshrunk = pinned_desired.iter().map(|(_, w)| *w).sum::<usize>()
-                + COL_GAP * pinned_desired.len().saturating_sub(1);
-            if total_unshrunk > grid_width {
-                // Drop trailing pinned columns strictly after `cursor_col` while `min_needed > grid_width`.
-                while pinned_desired.len() > 1
-                    && pinned_desired.last().is_some_and(|&(c, _)| c > cursor_col)
-                {
-                    let min_needed = pinned_desired.len() * MIN_COL_WIDTH
-                        + COL_GAP * pinned_desired.len().saturating_sub(1);
-                    if min_needed <= grid_width {
-                        break;
-                    }
-                    pinned_desired.pop();
-                }
-                // If `0..=cursor_col` still exceed `grid_width`, drop leading pinned columns until
-                // `min_needed <= grid_width` or only `cursor_col` remains.
-                while pinned_desired.len() > 1 {
-                    let min_needed = pinned_desired.len() * MIN_COL_WIDTH
-                        + COL_GAP * pinned_desired.len().saturating_sub(1);
-                    if min_needed <= grid_width {
-                        break;
-                    }
-                    pinned_desired.remove(0);
-                }
-                shrink_pinned_cols(&mut pinned_desired, grid_width, mctx);
-            }
-        }
+        // Choose the interval before measuring: a transposed prefix can be
+        // much larger than the viewport. Reserve the active scroll column or
+        // slide the pinned interval just enough to keep the cursor visible.
+        let budget = if need_scroll_cursor {
+            grid_width.saturating_sub(COL_GAP + MIN_COL_WIDTH)
+        } else {
+            grid_width
+        };
+        let slots = ((budget + COL_GAP) / (MIN_COL_WIDTH + COL_GAP))
+            .max(usize::from(budget > 0))
+            .min(eff_pinned);
+        let start = if cursor_col < eff_pinned {
+            (cursor_col + 1).saturating_sub(slots)
+        } else {
+            0
+        };
+        let keep_labels = mctx.app.view().transposed && mctx.has_hdr && slots >= 2;
+        let mut pinned_desired: Vec<_> = (start..start + slots)
+            .map(|index| {
+                let c = if keep_labels && index == start { 0 } else { index };
+                (c, mctx.measure_col(c))
+            })
+            .collect();
+        shrink_pinned_cols(&mut pinned_desired, budget, mctx);
 
         for (c, desired_w) in pinned_desired {
             if remaining == 0 {
@@ -1517,16 +1639,22 @@ fn render_table_header(frame: &mut Frame, area: Rect, ctx: &HeaderRenderCtx<'_>)
             .fg(theme.col_color(spec.vis_col))
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
         if is_focused_hdr {
-            style = style.bg(if comparison { theme.bg_cursorcol } else { theme.bg_cursorline });
+            style = style.bg(if in_visual {
+                theme.bg_visual
+            } else if comparison {
+                theme.bg_cursorcol
+            } else {
+                theme.bg_cursorline
+            });
             if !comparison {
                 style = style.add_modifier(Modifier::REVERSED);
             }
-        } else if header_focused {
-            style = style.bg(theme.bg_cursorline);
         } else if in_visual {
             style = style.bg(theme.bg_visual);
-        } else if spec.vis_col == app.cursor.1 {
-            style = style.bg(if comparison && !active { theme.bg_cursorline } else { theme.bg_cursorcol });
+        } else if header_focused {
+            style = style.bg(theme.bg_cursorline);
+        } else if spec.vis_col == app.cursor.1 && !comparison {
+            style = style.bg(theme.bg_cursorcol);
         }
         if changed || record_marker.is_some() {
             style = theme.diff_axis_style(style);
@@ -1535,6 +1663,10 @@ fn render_table_header(frame: &mut Frame, area: Rect, ctx: &HeaderRenderCtx<'_>)
             } else if theme.bg_diff_row == Color::Reset {
                 style = style.add_modifier(Modifier::REVERSED);
             }
+        }
+        if comparison && active && spec.vis_col == app.cursor.1 && !in_visual {
+            let focus = if is_focused_hdr { DiffFocus::Cell } else { DiffFocus::Column };
+            style = theme.diff_focus_style(style, focus, changed || record_marker.is_some(), None);
         }
         let unpack_src = if !app.view().transposed {
             app.view()
@@ -1554,7 +1686,35 @@ fn render_table_header(frame: &mut Frame, area: Rect, ctx: &HeaderRenderCtx<'_>)
             (clean_hdr.as_ref(), "")
         };
         let (base, dimmed_at) = split_unpack_provenance(hdr_core, unpack_src.as_deref(), false);
-        if let Some(at_suf) = dimmed_at {
+        let header_edit = match &app.mode {
+            Mode::HeaderEdit(edit) if active && spec.vis_col == edit.vis_col => Some(edit),
+            _ => None,
+        };
+        if let Some(edit) = header_edit {
+            let edit_style = Style::default()
+                .fg(theme.fg_primary)
+                .bg(theme.bg_modal_selected)
+                .add_modifier(Modifier::BOLD);
+            let mut cur = edit.cursor.min(edit.text.len());
+            while cur > 0 && !edit.text.is_char_boundary(cur) {
+                cur -= 1;
+            }
+            let (win_s, win_e, left_el, right_el) =
+                super::filter_cut_view::horizontal_cursor_window(&edit.text, cur, spec.width);
+            let cur_clamped = cur.clamp(win_s, win_e);
+            let mut shown = String::new();
+            if left_el {
+                shown.push('‹');
+            }
+            shown.push_str(&edit.text[win_s..cur_clamped]);
+            shown.push('▎');
+            shown.push_str(&edit.text[cur_clamped..win_e]);
+            if right_el {
+                shown.push('›');
+            }
+            let label = pad_to_width(&sanitize_single_line(&shown), spec.width);
+            spans.push(Span::styled(label, edit_style));
+        } else if let Some(at_suf) = dimmed_at {
             let muted_style = if is_focused_hdr {
                 style.remove_modifier(Modifier::BOLD)
             } else {
@@ -1581,12 +1741,12 @@ fn render_table_header(frame: &mut Frame, area: Rect, ctx: &HeaderRenderCtx<'_>)
         if let Some(next) = displayed_cols.get(display_index + 1) {
             let next_spec = next.visible_spec(visible_cols);
             let next_is_pinned = next_spec.is_some_and(|next| next.is_pinned);
-            let sep_bg = if header_focused {
-                Some(theme.bg_cursorline)
-            } else if visual_col
+            let sep_bg = if visual_col
                 .is_some_and(|(c1, c2)| spec.vis_col >= c1 && next_spec.is_some_and(|next| next.vis_col <= c2))
             {
                 Some(theme.bg_visual)
+            } else if header_focused {
+                Some(theme.bg_cursorline)
             } else {
                 None
             };

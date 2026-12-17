@@ -210,7 +210,13 @@ pub(crate) fn draw_summary_modal(frame: &mut Frame, area: Rect, sum: &SummaryMod
                 .add_modifier(Modifier::BOLD),
         ))
     } else if let Some(ref msg) = sum.status_msg {
-        let fg = if msg.starts_with("Copied ") || msg.starts_with("Sent via terminal OSC52") {
+        let msg = super::row_roles::role_status(msg, inner.width);
+        let fg = if msg.starts_with("Metadata includes") || msg.starts_with("Meta adds") {
+            theme.accent_yellow
+        } else if msg.starts_with("Copied ")
+            || msg.starts_with("Sent via terminal OSC52")
+            || msg.starts_with("Updated ")
+        {
             theme.accent_cyan
         } else {
             theme.accent_red
@@ -225,7 +231,7 @@ pub(crate) fn draw_summary_modal(frame: &mut Frame, area: Rect, sum: &SummaryMod
         } else {
             "/:search"
         };
-        let sort_tag = if sum.show_histogram { "" } else { " · s/S:sort" };
+        let sort_tag = if sum.show_histogram { "" } else { " · c:change · s/S:sort" };
         let hist_tag = if sum.summary.hist_bins.is_empty() {
             String::new()
         } else {
@@ -233,7 +239,7 @@ pub(crate) fn draw_summary_modal(frame: &mut Frame, area: Rect, sum: &SummaryMod
         };
         Line::from(Span::styled(
             format!(
-                "Space:select · Enter/= keep · ! excl{sort_tag} · y:TSV · M:MD{hist_tag} · {search_tag} · q/Esc"
+                "Space:select · Enter:inspect · = keep · ! excl{sort_tag} · y:TSV · M:MD{hist_tag} · {search_tag} · q/Esc"
             ),
             Style::default().fg(theme.fg_muted),
         ))
@@ -492,7 +498,10 @@ pub(crate) fn draw_group_modal(frame: &mut Frame, area: Rect, grp: &GroupModalSt
                 .add_modifier(Modifier::BOLD),
         ))
     } else if let Some(ref msg) = grp.status_msg {
-        let fg = if msg.starts_with("Copied ") || msg.starts_with("Sent via terminal OSC52") {
+        let fg = if msg.starts_with("Copied ")
+            || msg.starts_with("Sent via terminal OSC52")
+            || msg.starts_with("Updated ")
+        {
             theme.accent_cyan
         } else {
             theme.accent_red
@@ -509,7 +518,7 @@ pub(crate) fn draw_group_modal(frame: &mut Frame, area: Rect, grp: &GroupModalSt
         };
         Line::from(Span::styled(
             format!(
-                "Space:select · Enter/= keep · ! excl · s/S:sort · y:TSV · M:MD · {search_tag} · q/Esc"
+                "Space:select · Enter:inspect · = keep · ! excl · s/S:sort · y:TSV · M:MD · {search_tag} · q/Esc"
             ),
             Style::default().fg(theme.fg_muted),
         ))
@@ -538,18 +547,30 @@ const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::Section("Search, Sort, Copy & Visual Selection"),
     HelpEntry::Item("/ / ?  and  g/ / g?", "/: visible cells, g/: whole row, ↑: scope, Tab: complete"),
     HelpEntry::Item("Ctrl+s / Ctrl+x (in /)", "Filter (keep / exclude) rows directly from live search"),
-    HelpEntry::Item("g= / g!  (Normal)", "Convert active search into keep / exclude filter"),
+    HelpEntry::Item("g= / g!  (Normal)", "Keep / exclude matches. A field search stays on its original field through transpose."),
     HelpEntry::Item("* / #  and  n / N", "Exact cell / repeat. Esc or :noh clears highlights"),
     HelpEntry::Item("Ctrl+f (in / or :)", "Escalate active search or :command into Filter/Cut modal"),
     HelpEntry::Item("s / S  (Normal)", "Smart sort current col asc (▲) / desc (▼); press again to clear"),
-    HelpEntry::Item("y / Y  (Normal)", "Copy current cell (y) or full visible row TSV (Y) to clipboard"),
+    HelpEntry::Item("yw / yy / YY", "Copy cells, rows or columns. Prefix a count, e.g. 4yw"),
+    HelpEntry::Item("i / p · Cell edit", "i/I/a edit, cw replaces, p/P pastes. Esc applies, Enter moves down, Shift+Enter or Ctrl+k up."),
+    HelpEntry::Item("o / O · Cell edit", "Draft a new row below / above. In VCF use :saveas copy.tsv then o to edit the copy."),
+    HelpEntry::Item("Tab · Cell edit", "Accept suggestion or next field. Esc dismisses suggestions first. ^G/F3 switches form."),
+    HelpEntry::Item("Ctrl+y/e · Cell edit", "Character from above/below. ^N/P options. ^X ^F paths. ^V then Tab/Enter inserts a literal."),
+    HelpEntry::Item("v · d/x · i · c · m", "Clear, enter, fill (^Y/^E adjacent) or mutate selection. u restores the previous operation."),
+    HelpEntry::Item(":Ex / :e PATH", "Browse files and ZIPs or open a path. j/k move, h parent, / find, Enter open, . hidden, F5 refresh."),
+    HelpEntry::Item("gf / gd / gm / gr / F5", "Open path, follow field source, review bookmarks or refresh."),
+    HelpEntry::Item(":unpack +attributes:*", "Expand all keys found in visible records and keep the source."),
+    HelpEntry::Item(":diffself [opened]", "Review saved or initial values. ]c/[c jump, do restore, u undo."),
+    HelpEntry::Item("Terminal Paste · Cell edit", "TSV/CSV grows to fit. In a cell, tabs and newlines stay inside."),
     HelpEntry::Item("Enter", "Row Detail (e:KV/JSON, h/l:pan, w:wrap, H:hide NA, y:copy)"),
     HelpEntry::Item("V+Enter / :cmp", "Compare 2-6 rows side-by-side (d:diff-only, e:KV-expand)"),
     HelpEntry::Item("Space / v / V / Ctrl+v", "Bookmark row (★) / Visual block / line / column"),
-    HelpEntry::Item("v / V / Ctrl+v + y / Y", "Copy the selection (Y includes available headers)"),
-    HelpEntry::Item("V d/x / Ctrl+v d/x/-", "Remove selected rows / cols (Ctrl+v o keeps selected cols)"),
-    HelpEntry::Item("dd / x or -  (Normal)", "Remove rows / columns from the cursor (supports a count)"),
-    HelpEntry::Item(".  (Normal)", "Repeat last edit at cursor (count replaces prior count)"),
+    HelpEntry::Item("Shift+Space / g Space", "Pin through cursor. Repeat at the boundary to unpin all."),
+    HelpEntry::Item("v / V / Ctrl+v + y / Y", "Copy selection (k at top includes header/meta; Y adds header)"),
+    HelpEntry::Item("Header / Meta edit", "Header: i/cw rename, Y copy header, dd remove header. Metadata: dd delete all, Enter then dd delete one line."),
+    HelpEntry::Item("V d/x / Ctrl+v d/x/-", "Remove selected records, header or metadata / hide selected columns. Ctrl+v o keeps only selected columns."),
+    HelpEntry::Item("dd / dw / -", "Remove records, clear one cell or hide one column. _ restores hidden columns"),
+    HelpEntry::Item(".  (Normal)", "Repeat last edit at cursor (count overrides). A new edit attempt clears repeat."),
     HelpEntry::Blank,
     HelpEntry::Section("Modals, Layer Popping & Undo"),
     HelpEntry::Item("F / C / K", "Filter modal / Cut ChipPicker (Ctrl+l:checklist) / Summary"),
@@ -557,15 +578,30 @@ const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::Item("> / <  (Normal)", "Open Filter modal pre-filled with $col >= / <= cell"),
     HelpEntry::Item("+  (Normal)", "Allow any value in this column. Keep filters on other columns."),
     HelpEntry::Item("_  (Normal)", "Choose which hidden columns to restore."),
+    HelpEntry::Item("F1 in an editor", "Show related help. F1 returns to your draft."),
+    HelpEntry::Item(":diffsplit FILE --key COL", "Tab completes paths, base columns and --columns name/position. Repeat --key for composite keys."),
+    HelpEntry::Item(":w PATH · Tab", "Complete a path or suffix, including .txt. Use ↑↓ then Enter to insert. Enter again runs."),
+    HelpEntry::Item("Metadata / Restore", "During search, Tab or → completes the current match."),
+    HelpEntry::Item("Summary (K)", "Tab switches frequency/histogram, / searches, c bulk-edits selected categories, F5 refreshes."),
+    HelpEntry::Item("Summary / Group", "Enter opens records. q returns to the refreshed report. With = or !, q only removes the filter."),
+    HelpEntry::Item(":group a,b / :crosstab a b", "Inspect counts. Enter drills down, q returns and refreshes."),
+    HelpEntry::Item(":addcol / :dedup", "Add a computed column or keep first visible row per key."),
+    HelpEntry::Item("m / :mutate", "Select cells or focus the header. Preview with Enter, then Enter applies and Esc cancels."),
+    HelpEntry::Item("Column jumper (gc)", "Type a name or position. Tab selects the next match. Enter jumps."),
+    HelpEntry::Item("Worksheet picker (gs / :sheet)", "Type a name or number. Tab selects the next sheet. Enter opens it."),
     HelpEntry::Item(":diffsplit FILE", "Compare using ordinary panes (Ctrl+w w: switch, ]c/[c: changes)"),
+    HelpEntry::Item("do / dp · Compare panes", "Take or send the matching field. Undo in the target pane."),
     HelpEntry::Item("Enter / g Enter", "On a confirmed difference, compare fields / open ordinary row details"),
     HelpEntry::Item(":diffonly / :diffdetail", "List differences or inspect the current paired record"),
     HelpEntry::Item("Ctrl+f/b · Ctrl+d/u · gg/G", "Page, half-page, or jump to the first/last item in difference lists"),
     HelpEntry::Item("zo / zc / za / zi", "In file comparisons, open, close or toggle a fold, or toggle all folding"),
     HelpEntry::Item(":diffcolumns / :diffmeta", "Inspect column or file metadata differences"),
-    HelpEntry::Item("F2 / :vi / :vim", "Edit view in Vim · --all: entire table · F2 saves"),
+    HelpEntry::Item("F2 / :vi / :vim", "Edit visible data. --view replaces the table, --all includes hidden data. --cell/--insert start Vim input."),
+    HelpEntry::Item("Row roles / :diffself", "Inspect header, metadata and data changes. Save new rows before moving them into a header or metadata."),
+    HelpEntry::Item("Structure / :wq", "Save all changed fields and records as TSV or CSV. A data-only export can leave changes unsaved."),
+    HelpEntry::Item("Hidden edits / :wq", "Use :clear for filters and _ for hidden columns. :w exports the chosen view. :wq requires all edits to be saved."),
     HelpEntry::Item("Esc / q", "Pop one drill-down or filter layer (Esc clears count first)"),
-    HelpEntry::Item("ZQ / ZZ", "Quit immediately / save to :saveas target (if set) and quit"),
+    HelpEntry::Item("ZQ / ZZ", "Discard and close / close without rewriting if unchanged, else save to :saveas target and close"),
     HelpEntry::Item("u / Ctrl+r", "Undo / Redo view state (filters, sorts, cuts; Space bookmarks stay off stack)"),
     HelpEntry::Item("F1 / :help / :h", "Open or close this cheat-sheet modal"),
     HelpEntry::Blank,
@@ -581,28 +617,33 @@ const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::Item("Normal: u Ctrl+r Enter", "Undo / Redo modal edits; Enter / Ctrl+s applies rules"),
     HelpEntry::Blank,
     HelpEntry::Section("Ex Commands (:) — Live Drawer & Ghost Completion"),
-    HelpEntry::Item("Tab / → / Alt+→ / ↑↓", "Complete / accept ghost / accept word / pick from live drawer"),
+    HelpEntry::Item("Red underline", "Check the marked command, column or expression. The message clears as you correct it."),
+    HelpEntry::Item("Tab / ↑↓", "Complete or cycle candidates. After ↑↓, Tab or Enter inserts the selection."),
+    HelpEntry::Item("Ctrl+E / →", "At the end of a :command, accept the complete inline suggestion without running it."),
+    HelpEntry::Item("Alt+F / Alt+→", "Complete one word of the inline suggestion."),
+    HelpEntry::Item("Ctrl+R / Ctrl+P / Ctrl+N", "Search command history or recall the previous/next matching command."),
+    HelpEntry::Item("[!] in F", "Restore the original fields or use S to replace the disabled rule, then Space to enable."),
     HelpEntry::Item(":filter <expr>  (:f)", "Append filter rule (e.g. :f $maf >= 0.05 && !is_na($gene))"),
     HelpEntry::Item(":[range]s/from/to/gc", "Vim patterns in visible original cells. Preview highlights as you type. % = visible rows, g = all, c = confirm"),
     HelpEntry::Item(":%s//to/gn", "Reuse the last cell search or replacement pattern. n counts matches, cells and rows. In Vim patterns use \\(...\\), \\|, \\+ or \\V for literal text"),
-    HelpEntry::Item("y/n/a/l/q (replace)", "Replace, skip, replace all, replace last, or stop. Ctrl+C discards the session. u undoes the batch"),
+    HelpEntry::Item("y/n/a/l/q (replace)", "y updates the grid, n skips, a accepts all, l accepts and stops, q/Esc keeps accepted edits. Ctrl+C cancels. u undoes the batch"),
     HelpEntry::Item(":g/pat/  and  :v/pat/", "Keep (:g) or exclude (:v) rows matching regex (live count preview)"),
     HelpEntry::Item(":$expr  (e.g. :$maf > 0.05)", "Shorthand for :filter $expr (bare :$ jumps to last row)"),
     HelpEntry::Item("~ /re/i, $0, and $NF", "Regex literal (/pat/i), whole visible row ($0), last col ($NF)"),
     HelpEntry::Item(":in / :notin <list|@f:$c>", "Filter current col in / not in list or @file:$col/$1/$NF"),
-    HelpEntry::Item(":clear (:nf/:nofilter)", "Clear all active filter rules (undoable with u)"),
+    HelpEntry::Item(":clear (:nf/:nofilter)", "Clear editable filters. Fixed pipeline steps stay in effect. u undoes the change."),
     HelpEntry::Item(":cut [-v] <spec>  (:c)", "Select/exclude cols, e.g. :cut -f 3,5,2,7- or :cut -v -f 1,2"),
     HelpEntry::Item(":clean  (:signal)", "Hide all-empty/NA columns and report hidden cols (u to undo)"),
     HelpEntry::Item(
         ":header  (:meta) / ↑↑@row1",
-        "Focus column header (↑ from row 1: Enter:summary, y:name, s/S:sort, x:hide) → file header (↑ again)",
+        "Focus column header (↑ from row 1: Enter:summary, y:name, s/S:sort, -:hide) → file header (↑ again)",
     ),
     HelpEntry::Item(":unpack / :kv [-s pk] [+col:keys]", "Unpack KV col (+col:k1,k2 keeps source; -s ,: custom sep)"),
     HelpEntry::Item(":group [col] [c:fn,...]", "Group-by counts + mean/median/min/max/sum (Enter drills down)"),
     HelpEntry::Item(":cmp  (:compare)", "Compare Space-bookmarked rows side-by-side (d:diff-only)"),
     HelpEntry::Item(":sort[!] [spec]", "Sort rows (e.g. :sort maf:nr,pos:n; no args = current col)"),
-    HelpEntry::Item(":transpose  (:T)", "Toggle virtual transposed view (columns <-> rows)"),
-    HelpEntry::Item(":pin [N] / :unpin", "Pin first N columns (default up to cursor) / unpin all"),
+    HelpEntry::Item(":transpose  (:T)", "Swap rows and columns. Separate pins count the field-name column when present."),
+    HelpEntry::Item(":pin [N] / :unpin [N]", "Pin N or through cursor. Unpin N from the right or all."),
     HelpEntry::Item(":set <opts>", "wrap | number | colwidth=<N> | bar | semantic | light | dark"),
     HelpEntry::Item(":tomd [range] [file]", "Copy visible/selected table as Markdown (or write to file)"),
     HelpEntry::Item(":w[!] / :saveas / :mw", "Export visible table / range ('<,'>w) / bookmarked rows"),
@@ -657,14 +698,14 @@ pub(crate) fn filtered_help_wrapped_line_count(query: &str, term_w: usize) -> us
 
 /// Computes Fish-style dimmed inline ghost completion `(full, suffix)` for `HelpModal` `/` search.
 pub(crate) fn help_search_ghost(query: &str) -> Option<(String, String)> {
-    if query.is_empty() {
-        return None;
-    }
     for entry in HELP_ENTRIES {
         if let HelpEntry::Item(keys, _) = entry {
             for tok in keys.split(|c: char| c.is_whitespace() || matches!(c, '/' | ',' | '(' | ')'))
             {
                 let t = tok.trim();
+                if query.is_empty() && !t.is_empty() {
+                    return Some((t.to_owned(), t.to_owned()));
+                }
                 if let Some(res) = crate::tui::modals::prefix_ghost_suffix(query, t) {
                     return Some(res);
                 }
@@ -816,7 +857,8 @@ pub(crate) fn draw_sheet_picker_modal(
     };
     frame.render_widget(Clear, modal);
 
-    let block = theme.modal_block(" Switch Excel Sheet (gs) ", theme.accent_cyan);
+    let title = " Switch Excel Sheet (gs) ";
+    let block = theme.modal_block(title, theme.accent_cyan);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -866,7 +908,7 @@ pub(crate) fn draw_sheet_picker_modal(
         ));
     }
     input_spans.push(Span::styled(
-        format!("  ({}/{} sheets)", state.filtered.len(), state.sheets.len()),
+        format!("  ({}/{} {})", state.filtered.len(), state.sheets.len(), "sheets"),
         Style::default().fg(theme.fg_muted),
     ));
     frame.render_widget(Paragraph::new(Line::from(input_spans)), input_area);

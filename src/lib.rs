@@ -15,6 +15,7 @@
 //! - [`writer`] / [`excel`]: Atomic delimited/gzip/pretty/Markdown/XLSX exporters.
 //! - [`tui`]: Vim-keybound interactive TUI with modals, live completion, and Ex command engine.
 
+pub mod analysis;
 pub mod cli;
 pub mod bounded_filter;
 pub mod command;

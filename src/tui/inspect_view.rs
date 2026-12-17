@@ -90,6 +90,7 @@ fn detail_lines(row: &super::RowDetailDisplayRow, column: Option<usize>, width: 
 pub(crate) fn draw_row_detail_modal(
     frame: &mut Frame,
     area: Rect,
+    app: &App,
     detail: &RowDetailState,
     theme: Theme,
     modal_rows: &mut usize,
@@ -100,7 +101,27 @@ pub(crate) fn draw_row_detail_modal(
     let (non_na_fields, total_fields) = detail.field_counts();
     let display = detail.display_rows();
 
-    let title = if detail.hide_na {
+    let visible = app.visible_field_mask();
+    let shown = visible.iter().filter(|&&v| v).count();
+    let projected = app.view().col_order.len();
+    let compact = modal.width < 58;
+    let title = if shown < total_fields || projected != shown {
+        let duplicates = if projected > shown {
+            format!(" in {projected} columns")
+        } else {
+            String::new()
+        };
+        let na = if detail.hide_na { " · non-NA only" } else { "" };
+        if compact && shown < total_fields {
+            format!(" Row {} · {shown}/{total_fields} visible · ~ hidden{na} ", detail.row_idx + 1)
+        } else {
+            format!(
+                " Row Detail — {shown}/{total_fields} fields visible{duplicates} · Row {} (phys #{}){na} ",
+                detail.row_idx + 1,
+                detail.phys_row + 1,
+            )
+        }
+    } else if detail.hide_na {
         format!(
             " Row Detail — Row {} (phys #{}) [Non-NA only: {non_na_fields}/{total_fields} fields | Space/H:toggle NA] ",
             detail.row_idx + 1,
@@ -150,7 +171,14 @@ pub(crate) fn draw_row_detail_modal(
                 } else {
                     let (base, suf) =
                         split_unpack_provenance(clean_lbl.as_ref(), r.unpack_source.as_deref(), true);
-                    (base.to_string(), suf)
+                    let label = if visible[r.col_idx] {
+                        base.to_string()
+                    } else if compact {
+                        format!("~ {base}")
+                    } else {
+                        format!("[hidden] {base}")
+                    };
+                    (label, suf)
                 }
             })
             .collect();
@@ -331,11 +359,14 @@ pub(crate) fn draw_row_detail_modal(
                 .add_modifier(Modifier::BOLD),
         ))
     } else if let Some(ref msg) = detail.status_msg {
+        let msg = super::row_roles::role_status(msg, inner.width);
         let fg = if msg.starts_with("Clipboard copy failed") {
             theme.accent_red
         } else if msg.starts_with("Pattern not found")
             || msg.starts_with("Cannot ")
             || msg.starts_with("Column is hidden")
+            || msg.starts_with("Metadata includes")
+            || msg.starts_with("Meta adds")
         {
             theme.accent_yellow
         } else {
@@ -365,7 +396,7 @@ pub(crate) fn draw_row_detail_modal(
         };
         Line::from(Span::styled(
             format!(
-                "j/k · [/]:row · h/l:pan · w:wrap · {search_tag} · e:expand · Space/H:NA · y/Y:copy · =/!:filter · Esc"
+                "j/k · [/]:row · h/l:pan · w:wrap · {search_tag} · e:expand · Space/H:NA · y/Y · =/!:filter · i/cw/o · Esc"
             ),
             Style::default().fg(theme.fg_muted),
         ))
@@ -574,7 +605,38 @@ pub(crate) fn draw_meta_detail_modal(
         }
     }
 
-    let footer = if meta.search_active {
+    let footer = if let Some(ref edit) = meta.edit {
+        let mut cur = edit.cursor.min(edit.text.len());
+        while cur > 0 && !edit.text.is_char_boundary(cur) {
+            cur -= 1;
+        }
+        let prefix = match edit.kind {
+            crate::tui::MetaLineEditKind::InsertAt(_) => "ADD> ",
+            crate::tui::MetaLineEditKind::Replace(_) => "EDIT> ",
+        };
+        let avail = (footer_area.width as usize).saturating_sub(prefix.len());
+        let (win_s, win_e, left_el, right_el) =
+            crate::tui::filter_cut_view::horizontal_cursor_window(&edit.text, cur, avail);
+        let cur_clamped = cur.clamp(win_s, win_e);
+        let mut shown = String::from(prefix);
+        if left_el {
+            shown.push('‹');
+        }
+        shown.push_str(&sanitize_single_line(&edit.text[win_s..cur_clamped]));
+        shown.push('▎');
+        shown.push_str(&sanitize_single_line(&edit.text[cur_clamped..win_e]));
+        if right_el {
+            shown.push('›');
+        }
+        let style = Style::default()
+            .fg(theme.fg_primary)
+            .bg(theme.bg_modal_selected)
+            .add_modifier(Modifier::BOLD);
+        Line::from(Span::styled(
+            pad_to_width(&shown, footer_area.width as usize),
+            style,
+        ))
+    } else if meta.search_active {
         let (matches, is_lit) = if meta.search_query.is_empty() {
             (n, false)
         } else {
@@ -596,11 +658,13 @@ pub(crate) fn draw_meta_detail_modal(
         };
         modal_search_footer_line(
             &meta.search_query,
-            None,
+            crate::tui::meta_search_ghost(meta)
+                .as_ref()
+                .map(|(_, suffix)| suffix.as_str()),
             matches,
             n,
             is_lit,
-            "Enter:jump  Esc:cancel",
+            "Tab/→:complete  Enter:jump  Esc:cancel",
             theme,
         )
     } else if meta.pending_g() {

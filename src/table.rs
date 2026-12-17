@@ -36,6 +36,9 @@ impl Default for LoadOptions {
 pub struct PackedCol {
     data: Arc<String>,
     ends: PackedOffsets,
+    // Row insertions rebuild storage, but undo + re-creation must be distinct
+    // even with exactly the same column name, kind and unpack provenance.
+    creation: Arc<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,10 +60,7 @@ impl PackedCol {
             }
             let final_end = data.len() as u32;
             ends.resize(num_rows, final_end);
-            Self {
-                data: Arc::new(data),
-                ends: PackedOffsets::U32(Arc::from(ends)),
-            }
+            Self::from_raw(data, ends)
         } else {
             let mut ends = Vec::with_capacity(num_rows);
             for s in values.iter().take(num_rows) {
@@ -69,10 +69,7 @@ impl PackedCol {
             }
             let final_end = data.len() as u64;
             ends.resize(num_rows, final_end);
-            Self {
-                data: Arc::new(data),
-                ends: PackedOffsets::U64(Arc::from(ends)),
-            }
+            Self::from_raw_u64(data, ends)
         }
     }
 
@@ -81,6 +78,7 @@ impl PackedCol {
         Self {
             data: Arc::new(data),
             ends: PackedOffsets::U32(Arc::from(ends)),
+            creation: Arc::new(()),
         }
     }
 
@@ -89,7 +87,15 @@ impl PackedCol {
         Self {
             data: Arc::new(data),
             ends: PackedOffsets::U64(Arc::from(ends)),
+            creation: Arc::new(()),
         }
+    }
+
+    /// Keep the creation identity across edits to the records of this column.
+    pub(crate) fn replace_rows(&mut self, values: Vec<String>, row_count: usize) {
+        let mut rebuilt = Self::from_strings(values, row_count);
+        rebuilt.creation = self.creation.clone();
+        *self = rebuilt;
     }
 
     #[inline]
@@ -781,12 +787,76 @@ pub struct UnpackOrigin {
     pub dialect: crate::kv::KvDialect,
 }
 
+/// Origin kind of a dynamically appended extra column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraColumnKind {
+    Unpacked,
+    BedLength,
+    Calculated,
+    User,
+}
+
 /// A dynamically appended derived column (e.g., created by `:unpack` / `--unpack`).
 #[derive(Debug, Clone)]
 pub struct ExtraColumn {
     pub name: String,
     pub values: PackedCol,
     pub origin: Option<UnpackOrigin>,
+    pub kind: ExtraColumnKind,
+}
+
+/// Identity of one referenced column at a particular physical position.
+/// The weak handle does not keep the packed column or its values alive.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnIdentity {
+    name: Option<String>,
+    kind: Option<ExtraColumnKind>,
+    origin: Option<UnpackOrigin>,
+    creation: Option<std::sync::Weak<()>>,
+}
+
+impl PartialEq for ColumnIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.kind == other.kind && self.origin == other.origin
+            && match (&self.creation, &other.creation) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ColumnIdentity {}
+
+impl ColumnIdentity {
+    pub(crate) fn capture(table: &DataTable, col: usize) -> Self {
+        let extra = col.checked_sub(table.base_num_cols).and_then(|i| table.extra_cols.get(i));
+        Self {
+            name: table.col_name(col).map(str::to_owned),
+            kind: extra.map(|c| c.kind),
+            origin: extra.and_then(|c| c.origin.clone()),
+            creation: extra.map(|c| Arc::downgrade(&c.values.creation)),
+        }
+    }
+
+    pub(crate) fn matches(&self, table: &DataTable, col: usize) -> bool {
+        self.matches_physical(table, col) && self.name.as_deref() == table.col_name(col)
+    }
+
+    /// Compares stable physical column identity without coupling to display header text.
+    /// Base columns are matched by physical base-column slot; extra columns require the same
+    /// kind, unpack origin, and creation token.
+    pub(crate) fn matches_physical(&self, table: &DataTable, col: usize) -> bool {
+        col < table.num_cols()
+            && self.kind == table.extra_col_kind(col)
+            && self.origin.as_ref() == table.unpack_origin(col)
+            && self.creation.as_ref().is_none_or(|identity| {
+                col >= table.base_num_cols
+                    && identity.ptr_eq(&Arc::downgrade(
+                        &table.extra_cols[col - table.base_num_cols].values.creation,
+                    ))
+            })
+    }
 }
 
 const MAX_META_LINES: usize = 50_000;
@@ -803,6 +873,10 @@ pub(crate) struct RowLayout {
 }
 
 impl RowLayout {
+    pub(crate) fn contains_data_cell(self, record: usize, col: usize, extra_cols: usize) -> bool {
+        record >= self.data_start && col < self.base_width + extra_cols
+    }
+
     pub(crate) fn metadata_count(self) -> usize {
         self.data_start - usize::from(self.has_header)
     }
@@ -812,6 +886,60 @@ impl RowLayout {
 pub(crate) struct RowCoordinates {
     backing: Weak<RowBacking>,
     layout: RowLayout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FrontMatterOverride {
+    /// `Some(None)` = stripped header (headerless); `Some(Some(hdrs))` = custom base headers; `None` = inherit buffer/RowLayout headers.
+    pub headers: Option<Option<Vec<String>>>,
+    /// `Some(lines)` = complete metadata records (including blank separator lines); `None` = inherit buffer/RowLayout metadata.
+    pub meta_lines: Option<Vec<String>>,
+    /// Derived non-blank metadata lines capped at `MAX_META_LINES`, matching `DataTable::meta_lines()`.
+    pub displayed_meta: Option<Vec<String>>,
+    /// Extra (`>= base_num_cols`) physical columns whose header names were explicitly renamed.
+    pub renamed_extra_cols: std::collections::BTreeSet<usize>,
+}
+
+impl FrontMatterOverride {
+    pub(crate) fn new(
+        headers: Option<Option<Vec<String>>>,
+        meta_lines: Option<Vec<String>>,
+        renamed_extra_cols: std::collections::BTreeSet<usize>,
+    ) -> Option<Arc<Self>> {
+        if headers.is_none() && meta_lines.is_none() && renamed_extra_cols.is_empty() {
+            return None;
+        }
+        let displayed_meta = meta_lines.as_ref().map(|lines| {
+            lines
+                .iter()
+                .filter(|line| !line.trim_ascii().is_empty())
+                .take(MAX_META_LINES)
+                .cloned()
+                .collect()
+        });
+        Some(Arc::new(Self {
+            headers,
+            meta_lines,
+            displayed_meta,
+            renamed_extra_cols,
+        }))
+    }
+}
+
+/// Padding an incomplete header must not shadow an existing named field,
+/// including when the original column order is restored by undo.
+fn pad_headers(headers: &mut Vec<String>, width: usize) {
+    if headers.len() >= width {
+        return;
+    }
+    let used: std::collections::HashSet<_> = headers.iter().map(String::as_str).collect();
+    let padding: Vec<_> = (headers.len()..width)
+        .map(|index| {
+            let name = format!("col_{}", index + 1);
+            if used.contains(name.as_str()) { String::new() } else { name }
+        })
+        .collect();
+    headers.extend(padding);
 }
 
 /// Physical tabular dataset backed by a contiguous zero-copy `Arc<String>` arena and lazy per-column `f64` cache.
@@ -824,6 +952,7 @@ pub struct DataTable {
     synthetic_records: bool,
     headers: Option<Vec<String>>,
     meta_lines: Vec<String>,
+    front_matter: Option<Arc<FrontMatterOverride>>,
     vcf_dict: Option<Arc<crate::meta::VcfHeaderDict>>,
     vcf_header_end: Option<usize>,
     base_headers_len: usize,
@@ -846,7 +975,10 @@ impl DataTable {
     }
 
     pub(crate) fn matches_row_coordinates(&self, coordinates: &RowCoordinates) -> bool {
-        coordinates.backing.as_ptr() == Arc::as_ptr(&self.backing)
+        coordinates
+            .backing
+            .upgrade()
+            .is_some_and(|b| Arc::ptr_eq(&b, &self.backing))
             && coordinates.layout == self.row_layout()
     }
 
@@ -856,7 +988,8 @@ impl DataTable {
             && (Arc::ptr_eq(&self.cell_edits, &previous.cell_edits)
                 || (self.cell_edits.is_empty() && previous.cell_edits.is_empty()))
             && self.row_layout() == previous.row_layout()
-            && self.headers == previous.headers
+            && self.headers() == previous.headers()
+            && self.front_matter == previous.front_matter
             && self.extra_cols.len() == previous.extra_cols.len()
             && self.extra_cols.iter().zip(&previous.extra_cols).all(|(a, b)| {
                 a.name == b.name && a.values.ptr_eq(&b.values)
@@ -864,7 +997,34 @@ impl DataTable {
     }
 
     pub(crate) fn declared_base_column_name(&self, col: usize) -> Option<&str> {
-        (col < self.base_headers_len).then(|| self.col_name(col)).flatten()
+        let base_len = match self.front_matter.as_ref().and_then(|fm| fm.headers.as_ref()) {
+            Some(Some(hdrs)) => hdrs.len(),
+            Some(None) => 0,
+            None => self.base_headers_len,
+        };
+        (col < base_len).then(|| self.col_name(col)).flatten()
+    }
+
+    pub(crate) fn front_matter(&self) -> Option<&Arc<FrontMatterOverride>> {
+        self.front_matter.as_ref()
+    }
+
+    pub(crate) fn snapshot_front_matter(&self) -> Option<Arc<FrontMatterOverride>> {
+        self.front_matter.clone()
+    }
+
+    pub(crate) fn set_front_matter(&mut self, front_matter: Option<Arc<FrontMatterOverride>>) {
+        self.front_matter = front_matter;
+    }
+
+    pub(crate) fn has_edited_front_matter(&self) -> bool {
+        self.front_matter.is_some()
+    }
+
+    pub(crate) fn has_edited_meta(&self) -> bool {
+        self.front_matter
+            .as_ref()
+            .is_some_and(|fm| fm.meta_lines.is_some())
     }
 
     /// Shares immutable row data with a preview job while keeping table edits and caches isolated.
@@ -877,6 +1037,7 @@ impl DataTable {
             synthetic_records: self.synthetic_records,
             headers: self.headers.clone(),
             meta_lines: Vec::new(),
+            front_matter: self.front_matter.clone(),
             vcf_dict: self.vcf_dict.clone(),
             vcf_header_end: self.vcf_header_end,
             base_headers_len: self.base_headers_len,
@@ -900,51 +1061,67 @@ impl DataTable {
     /// Imports explicit header/data records from the editor and retains the metadata prefix.
     /// Neither comment nor delimiter detection is appropriate for this round trip.
     pub(crate) fn replace_editor_buffer(&self, edited: String, has_header: bool) -> Result<Self, String> {
-        let metadata_count = self.row_layout().metadata_count();
+        let override_meta = self.front_matter.as_ref().and_then(|fm| fm.meta_lines.as_deref());
+        let metadata_count = override_meta
+            .map_or_else(|| self.row_layout().metadata_count(), <[String]>::len);
         let mut bounds = Vec::new();
         let (arena, body_start) = if metadata_count == 0 {
             (edited, 0)
         } else {
             let mut prefix = Vec::new();
-            for record in 0..metadata_count {
-                let start = prefix.len();
-                match self.backing.as_ref() {
-                    RowBacking::Arena { arena, bounds, .. } => {
-                        let (a, b) = bounds[record];
-                        prefix.extend_from_slice(&arena.as_bytes()[a as usize..b as usize]);
-                        prefix.push(b'\n');
-                    }
-                    RowBacking::Owned(rows) => crate::writer::write_delimited_row(
-                        &mut prefix,
-                        rows[record].iter().map(|cell| Cow::Borrowed(cell.as_str())),
-                        self.delimiter,
-                        false,
-                        false,
-                    ).map_err(|err| err.to_string())?,
+            if let Some(lines) = override_meta {
+                for line in lines {
+                    let start = prefix.len();
+                    prefix.extend_from_slice(line.as_bytes());
+                    prefix.push(b'\n');
+                    bounds.push((start as u64, (prefix.len() - 1) as u64));
                 }
-                bounds.push((start as u64, (prefix.len() - 1) as u64));
+            } else {
+                for record in 0..metadata_count {
+                    let start = prefix.len();
+                    match self.backing.as_ref() {
+                        RowBacking::Arena { arena, bounds, .. } => {
+                            let (a, b) = bounds[record];
+                            prefix.extend_from_slice(&arena.as_bytes()[a as usize..b as usize]);
+                            prefix.push(b'\n');
+                        }
+                        RowBacking::Owned(rows) => crate::writer::write_delimited_row(
+                            &mut prefix,
+                            rows[record].iter().map(|cell| Cow::Borrowed(cell.as_str())),
+                            self.delimiter,
+                            false,
+                            false,
+                        ).map_err(|err| err.to_string())?,
+                    }
+                    bounds.push((start as u64, (prefix.len() - 1) as u64));
+                }
             }
             let body_start = prefix.len();
             prefix.extend_from_slice(edited.as_bytes());
             (String::from_utf8(prefix).expect("editor buffer and metadata are UTF-8"), body_start)
         };
 
+        Self::parse_editor_body(arena, bounds, body_start, self.delimiter, has_header, self.meta_lines().to_vec())
+    }
+
+    fn parse_editor_body(
+        arena: String, mut bounds: Vec<(u64, u64)>, body_start: usize,
+        delimiter: u8, has_header: bool, meta_lines: Vec<String>,
+    ) -> Result<Self, String> {
+        let metadata_count = bounds.len();
         let mut start = body_start;
         let mut width = 0;
         while start < arena.len() {
             let rest = &arena.as_bytes()[start..];
-            let newline = find_data_record_newline(rest, self.delimiter, Some(b'"'), false);
-            let end = newline.map_or(arena.len(), |offset| start + offset);
-            let trimmed = trim_trailing_cr(arena.as_bytes(), start, end);
-            let fields = strict_record_width(&arena.as_bytes()[start..trimmed], self.delimiter, b'"', false)
+            let (end, consumed, fields) = strict_data_record(rest, delimiter)
                 .ok_or_else(|| format!("Invalid quoted field in Vim record {}", bounds.len() - metadata_count + 1))?;
             width = width.max(fields);
-            bounds.push((start as u64, trimmed as u64));
-            start = end + 1;
+            bounds.push((start as u64, (start + end) as u64));
+            start += consumed;
         }
 
         let headers = bounds.get(metadata_count).filter(|_| has_header).map(|&(start, end)| {
-            record_fields(&arena[start as usize..end as usize], self.delimiter, Some(b'"'))
+            record_fields(&arena[start as usize..end as usize], delimiter, Some(b'"'))
                 .map(Cow::into_owned).collect::<Vec<_>>()
         });
         let data_start = metadata_count + usize::from(headers.is_some());
@@ -960,7 +1137,8 @@ impl DataTable {
             edited_layout: true,
             synthetic_records: false,
             headers,
-            meta_lines: self.meta_lines.clone(),
+            meta_lines,
+            front_matter: None,
             vcf_dict: None,
             vcf_header_end: None,
             base_headers_len: header_width,
@@ -968,11 +1146,46 @@ impl DataTable {
             num_cols: width,
             base_num_cols: width,
             extra_cols: Vec::new(),
-            delimiter: self.delimiter,
+            delimiter,
             quote: Some(b'"'),
             bio_format: BioFormat::Standard,
             numeric_cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Imports a Vim buffer that contains the original metadata preamble, header, and data.
+    pub(crate) fn replace_editor_buffer_with_metadata(
+        &self,
+        edited: String,
+        has_header: bool,
+    ) -> Result<Self, String> {
+        let bytes = edited.as_bytes();
+        let mut bounds = scan_record_bounds(bytes, 0, self.delimiter, Some(b'"'));
+        // A user may have promoted ordinary rows to metadata. Respect that boundary
+        // even when the projected column count would change automatic detection.
+        let original = self
+            .front_matter
+            .as_ref()
+            .and_then(|fm| fm.meta_lines.as_ref())
+            .map_or_else(|| self.row_layout().metadata_count(), Vec::len);
+        let fixed = self.standard_metadata_records().any(|text| {
+            !text.trim().is_empty() && !text.starts_with('#')
+        });
+        let count = if fixed {
+            if bounds.len() < original + usize::from(has_header) {
+                return Err("Keep the manually assigned metadata and header records".into());
+            }
+            original
+        } else {
+            let count = classify_standard_leading_comments(bytes, &bounds, self.delimiter, Some(b'"'), has_header);
+            skip_blank_bounds_after_comments(bytes, &bounds, count)
+        };
+        let body_start = bounds.get(count).map_or(edited.len(), |&(s, _)| s as usize);
+        bounds.truncate(count);
+        let meta = bounds.iter().map(|&(s, e)| &edited[s as usize..e as usize])
+            .filter(|text| !text.trim_ascii().is_empty())
+            .take(MAX_META_LINES).map(str::to_owned).collect();
+        Self::parse_editor_body(edited, bounds, body_start, self.delimiter, has_header, meta)
     }
 
     pub(crate) fn row_storage(&self) -> *const () {
@@ -1195,6 +1408,7 @@ impl DataTable {
             synthetic_records: false,
                 headers: (format == BioFormat::Sam).then(|| crate::sam::COLUMNS.map(str::to_string).to_vec()),
                 meta_lines: Vec::new(),
+                front_matter: None,
                 vcf_dict: None,
                 vcf_header_end: None,
                 base_headers_len: if format == BioFormat::Sam { crate::sam::COLUMNS.len() } else { 0 },
@@ -1489,6 +1703,7 @@ impl DataTable {
             synthetic_records: false,
             headers,
             meta_lines,
+            front_matter: None,
             vcf_dict,
             vcf_header_end,
             base_headers_len: header_cols,
@@ -1686,6 +1901,7 @@ impl DataTable {
             synthetic_records: false,
             headers,
             meta_lines: Vec::new(),
+            front_matter: None,
             vcf_dict: None,
             vcf_header_end: None,
             base_headers_len: header_cols,
@@ -1776,9 +1992,65 @@ impl DataTable {
     }
 
     /// Visits the uncapped source preamble, including separators omitted from the metadata panel.
-    pub(crate) fn standard_metadata_records(&self) -> impl Iterator<Item = Cow<'_, str>> {
+    pub(crate) fn standard_metadata_records(&self) -> impl ExactSizeIterator<Item = Cow<'_, str>> + '_ {
         debug_assert_eq!(self.bio_format, BioFormat::Standard);
-        (0..self.row_layout().metadata_count()).map(|record| self.source_record_text(record))
+        let override_lines = self.front_matter.as_ref().and_then(|fm| fm.meta_lines.as_deref());
+        let len = override_lines.map_or_else(|| self.row_layout().metadata_count(), <[String]>::len);
+        (0..len).map(move |idx| match override_lines {
+            Some(lines) => Cow::Borrowed(lines[idx].as_str()),
+            None => self.source_record_text(idx),
+        })
+    }
+
+    pub(crate) fn all_standard_metadata_records_vec(&self) -> Vec<String> {
+        self.standard_metadata_records().map(Cow::into_owned).collect()
+    }
+
+    pub(crate) fn copyable_meta_lines(&self) -> Vec<String> {
+        if self.bio_format == BioFormat::Standard {
+            self.all_standard_metadata_records_vec()
+        } else {
+            self.meta_lines().to_vec()
+        }
+    }
+
+    pub(crate) fn base_headers_unmodified(&self) -> Option<&[String]> {
+        self.headers
+            .as_deref()
+            .map(|h| &h[..self.base_headers_len.min(h.len())])
+    }
+
+    pub(crate) fn displayed_meta_raw_indices(&self) -> Vec<usize> {
+        if self.bio_format != BioFormat::Standard {
+            return Vec::new();
+        }
+        self.standard_metadata_records()
+            .enumerate()
+            .filter_map(|(idx, line)| (!line.trim_ascii().is_empty()).then_some(idx))
+            .take(MAX_META_LINES)
+            .collect()
+    }
+
+    pub(crate) fn is_meta_truncated(&self) -> bool {
+        if self.bio_format != BioFormat::Standard {
+            return false;
+        }
+        self.standard_metadata_records()
+            .filter(|line| !line.trim_ascii().is_empty())
+            .take(MAX_META_LINES + 1)
+            .count()
+            > MAX_META_LINES
+    }
+
+    pub(crate) fn is_meta_at_edit_limit(&self) -> bool {
+        if self.bio_format != BioFormat::Standard {
+            return false;
+        }
+        self.standard_metadata_records()
+            .filter(|line| !line.trim_ascii().is_empty())
+            .take(MAX_META_LINES)
+            .count()
+            >= MAX_META_LINES
     }
 
     fn source_record_text(&self, record: usize) -> Cow<'_, str> {
@@ -1804,7 +2076,8 @@ impl DataTable {
         }
     }
 
-    fn source_record_width(&self, record: usize) -> usize {
+    /// Physical width of a source record, before padding ragged rows for display.
+    pub(crate) fn source_record_width(&self, record: usize) -> usize {
         let raw_width = match self.backing.as_ref() {
             RowBacking::Arena { arena, bounds, has_quotes } => {
                 let (start, end) = bounds[record];
@@ -1816,7 +2089,7 @@ impl DataTable {
         let edited_width = self
             .cell_edits
             .get(&record)
-            .and_then(|row| row.last())
+            .and_then(|row| row.iter().rev().find(|(col, _)| *col < self.base_num_cols))
             .map_or(0, |(col, _)| col + 1);
         raw_width.max(edited_width)
     }
@@ -1847,18 +2120,28 @@ impl DataTable {
     }
 
     pub fn headers(&self) -> Option<&[String]> {
-        self.headers.as_deref()
+        match self.front_matter.as_ref().and_then(|fm| fm.headers.as_ref()) {
+            Some(opt) => opt.as_deref(),
+            None => self.headers.as_deref(),
+        }
     }
 
     /// Returns leading file header/comment lines captured during load (VCF `##...`, GFF `#...`,
     /// BED `browser`/`track`/`#...`, or standard TSV/CSV leading `#` comment preambles).
     pub fn meta_lines(&self) -> &[String] {
-        &self.meta_lines
+        match self
+            .front_matter
+            .as_ref()
+            .and_then(|fm| fm.displayed_meta.as_deref())
+        {
+            Some(lines) => lines,
+            None => &self.meta_lines,
+        }
     }
 
     /// Returns `true` when the file had captured leading header/comment lines.
     pub fn has_meta_lines(&self) -> bool {
-        !self.meta_lines.is_empty()
+        !self.meta_lines().is_empty()
     }
 
     /// Returns the parsed VCF `##INFO`/`##FORMAT`/`##FILTER`/`##ALT` dictionary, if applicable.
@@ -1875,10 +2158,31 @@ impl DataTable {
         Some(arena[..end].trim_start_matches('\u{feff}'))
     }
 
+    /// Patch only original VCF fields, keeping each record's actual width. Empty
+    /// padding in a rectangular table must not become a new genotype column.
+    pub(crate) fn vcf_record(&self, row: usize) -> Result<Cow<'_, str>, String> {
+        if let Some(line) = self.raw_arena_line(row) {
+            return Ok(Cow::Borrowed(line));
+        }
+        let record = self.data_start + row;
+        let edits = self.cell_edits.get(&record).ok_or("source record unavailable")?;
+        let raw = self.source_record_text(record);
+        let mut fields: Vec<_> = raw.split('\t').collect();
+        for (col, value) in edits.iter().take_while(|(col, _)| *col < self.base_num_cols) {
+            let name = self.col_name(*col).unwrap_or("unknown");
+            let field = fields.get_mut(*col)
+                .ok_or_else(|| format!("field {name} is absent from the source record"))?;
+            if value.is_empty() || value.chars().any(char::is_control) {
+                return Err(format!("invalid {name}: use . for missing data and no control characters"));
+            }
+            *field = value;
+        }
+        Ok(Cow::Owned(fields.join("\t")))
+    }
+
     pub fn col_name(&self, phys_col: usize) -> Option<&str> {
         if phys_col < self.base_num_cols {
-            self.headers
-                .as_deref()
+            self.headers()
                 .and_then(|hdrs| hdrs.get(phys_col).map(String::as_str))
         } else {
             self.extra_cols
@@ -1887,10 +2191,39 @@ impl DataTable {
         }
     }
 
+    pub(crate) fn rename_extra_col(&mut self, phys_col: usize, name: String) -> bool {
+        if let Some(extra) = phys_col
+            .checked_sub(self.base_num_cols)
+            .and_then(|idx| self.extra_cols.get_mut(idx))
+        {
+            extra.name = name.clone();
+            if let Some(hdrs) = &mut self.headers
+                && let Some(slot) = hdrs.get_mut(phys_col)
+            {
+                *slot = name;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Appends a derived physical column with header `name` and per-row `values`,
     /// returning its new physical column index.
     pub fn append_column(&mut self, name: String, values: Vec<String>) -> usize {
-        self.append_column_with_origin(name, values, None)
+        self.append_column_with_kind(name, values, ExtraColumnKind::Calculated)
+    }
+
+    /// Appends a derived physical column with an explicit [`ExtraColumnKind`],
+    /// returning its new physical column index.
+    pub fn append_column_with_kind(
+        &mut self,
+        name: String,
+        values: Vec<String>,
+        kind: ExtraColumnKind,
+    ) -> usize {
+        let packed = PackedCol::from_strings(values, self.num_rows());
+        self.append_packed_column_with_kind(name, packed, None, kind)
     }
 
     /// Appends a derived physical column with optional [`UnpackOrigin`] provenance metadata,
@@ -1912,23 +2245,45 @@ impl DataTable {
         values: PackedCol,
         origin: Option<UnpackOrigin>,
     ) -> usize {
+        let kind = if origin.is_some() {
+            ExtraColumnKind::Unpacked
+        } else {
+            ExtraColumnKind::Calculated
+        };
+        self.append_packed_column_with_kind(name, values, origin, kind)
+    }
+
+    fn append_packed_column_with_kind(
+        &mut self,
+        name: String,
+        values: PackedCol,
+        origin: Option<UnpackOrigin>,
+        kind: ExtraColumnKind,
+    ) -> usize {
         let new_idx = self.num_cols;
         if let Some(hdrs) = &mut self.headers {
-            while hdrs.len() < self.num_cols {
-                hdrs.push(format!("col_{}", hdrs.len() + 1));
-            }
+            pad_headers(hdrs, self.num_cols);
             hdrs.push(name.clone());
         }
         self.extra_cols.push(ExtraColumn {
             name,
             values,
             origin,
+            kind,
         });
         self.num_cols += 1;
         if let Ok(mut cache) = self.numeric_cache.write() {
             cache.remove(&new_idx);
         }
         new_idx
+    }
+
+    /// Returns the [`ExtraColumnKind`] for a dynamically appended physical column, if any.
+    pub fn extra_col_kind(&self, phys_col: usize) -> Option<ExtraColumnKind> {
+        phys_col
+            .checked_sub(self.base_num_cols)
+            .and_then(|offset| self.extra_cols.get(offset))
+            .map(|c| c.kind)
     }
 
     /// Finds an already-unpacked physical column matching `(source_phys_col, kv_key, dialect)`.
@@ -1987,9 +2342,7 @@ impl DataTable {
         if let Some(ref mut hdrs) = self.headers {
             hdrs.truncate(self.base_headers_len);
             if !self.extra_cols.is_empty() {
-                while hdrs.len() < self.base_num_cols {
-                    hdrs.push(format!("col_{}", hdrs.len() + 1));
-                }
+                pad_headers(hdrs, self.base_num_cols);
                 for col in &self.extra_cols {
                     hdrs.push(col.name.clone());
                 }
@@ -2007,6 +2360,22 @@ impl DataTable {
                     _ => false,
                 }
             });
+        }
+    }
+
+    /// Appending columns only pads and extends the backing header. Its length
+    /// can differ from both the table width and a renamed or stripped overlay.
+    pub(crate) fn raw_header_len(&self) -> usize {
+        self.headers.as_ref().map_or(0, Vec::len)
+    }
+
+    pub(crate) fn rollback_column_append(&mut self, extra_len: usize, header_len: usize) {
+        if self.extra_cols.len() == extra_len {
+            return;
+        }
+        self.truncate_extra_columns(extra_len, None);
+        if let Some(headers) = &mut self.headers {
+            headers.truncate(header_len);
         }
     }
 
@@ -2082,6 +2451,18 @@ impl DataTable {
         !self.cell_edits.is_empty()
     }
 
+    /// Structural edits rebuild the packed columns with current values. Preserve only
+    /// overlays on base fields when the base backing itself is reused.
+    pub(crate) fn retain_base_edits(&mut self) {
+        let base = self.base_num_cols;
+        Arc::make_mut(&mut self.cell_edits).retain(|_, row| {
+            if row.last().is_some_and(|(col, _)| *col >= base) {
+                Arc::make_mut(row).retain(|(col, _)| *col < base);
+            }
+            !row.is_empty()
+        });
+    }
+
     pub(crate) fn has_edits_in_prefix(&self, end: usize) -> bool {
         self.cell_edits.keys().any(|&record| record < end)
     }
@@ -2090,7 +2471,10 @@ impl DataTable {
     #[inline]
     pub fn raw_arena_line(&self, row_idx: usize) -> Option<&str> {
         let record = self.data_start.checked_add(row_idx)?;
-        if self.cell_edits.contains_key(&record) {
+        if self.cell_edits.get(&record)
+            .and_then(|edits| edits.first())
+            .is_some_and(|(col, _)| *col < self.base_num_cols)
+        {
             return None;
         }
         match self.backing.as_ref() {
@@ -2117,13 +2501,6 @@ impl DataTable {
         if phys_col >= self.num_cols || row_idx >= self.num_rows() {
             return Cow::Borrowed("");
         }
-        if phys_col >= self.base_num_cols {
-            return self.extra_cols[phys_col - self.base_num_cols]
-                .values
-                .get(row_idx)
-                .map(Cow::Borrowed)
-                .unwrap_or(Cow::Borrowed(""));
-        }
         if let Some(row) = self.cell_edits.get(&(self.data_start + row_idx))
             && let Ok(index) = row.binary_search_by_key(&phys_col, |(col, _)| *col)
         {
@@ -2133,6 +2510,13 @@ impl DataTable {
     }
 
     fn original_cell(&self, row_idx: usize, phys_col: usize) -> Cow<'_, str> {
+        if phys_col >= self.base_num_cols {
+            return self.extra_cols[phys_col - self.base_num_cols]
+                .values
+                .get(row_idx)
+                .map(Cow::Borrowed)
+                .unwrap_or(Cow::Borrowed(""));
+        }
         match self.backing.as_ref() {
             RowBacking::Owned(rows) => rows
                 .get(self.data_start + row_idx)
@@ -2174,8 +2558,8 @@ impl DataTable {
             out.resize(self.num_cols, Cow::Borrowed(""));
             return;
         }
-        for col in &self.extra_cols {
-            out.push(Cow::Borrowed(col.values.get(row_idx).unwrap_or("")));
+        for col in self.base_num_cols..self.num_cols {
+            out.push(self.cell(row_idx, col));
         }
     }
 
@@ -3004,10 +3388,18 @@ fn scan_record_bounds(
     };
 
     let mut line_start = start_offset;
+    let mut preamble = true;
     while line_start < buf.len() {
-        let newline = find_record_newline(&buf[line_start..], delimiter, Some(q), false);
+        let rest = &buf[line_start..];
+        // A leading ## metadata line can contain unpaired literal quotes. After
+        // the first ordinary record, ## is just a possible first-field value.
+        let quote = (!(preamble && rest.starts_with(b"##"))).then_some(q);
+        let newline = find_data_record_newline(rest, delimiter, quote, false, false);
         let line_end = newline.map_or(buf.len(), |offset| line_start + offset);
         let end = trim_trailing_cr(buf, line_start, line_end);
+        if preamble && !rest.starts_with(b"#") && !buf[line_start..end].trim_ascii().is_empty() {
+            preamble = false;
+        }
         bounds.push((line_start as u64, end as u64));
         line_start = line_end + 1;
     }
@@ -3015,19 +3407,17 @@ fn scan_record_bounds(
     bounds
 }
 
-fn find_record_newline(
-    bytes: &[u8],
-    delimiter: u8,
-    quote: Option<u8>,
-    in_quotes: bool,
-) -> Option<usize> {
-    // Quotes in metadata are literal, even after a delimiter.
-    let quote = quote.filter(|_| in_quotes || !bytes.starts_with(b"##"));
-    find_data_record_newline(bytes, delimiter, quote, in_quotes)
+/// Parses one explicit editor/clipboard record, with no '#' comment detection.
+/// Returns the field-data length, bytes consumed (including CR, LF or CRLF), and width.
+pub(crate) fn strict_data_record(bytes: &[u8], delimiter: u8) -> Option<(usize, usize, usize)> {
+    let end = find_data_record_newline(bytes, delimiter, Some(b'"'), false, true).unwrap_or(bytes.len());
+    let width = strict_record_width(&bytes[..end], delimiter, b'"', false)?;
+    let consumed = if bytes[end..].starts_with(b"\r\n") { end + 2 } else { (end + 1).min(bytes.len()) };
+    Some((end, consumed, width))
 }
 
 fn find_data_record_newline(
-    bytes: &[u8], delimiter: u8, quote: Option<u8>, mut in_quotes: bool,
+    bytes: &[u8], delimiter: u8, quote: Option<u8>, mut in_quotes: bool, split_cr: bool,
 ) -> Option<usize> {
     let Some(quote) = quote else {
         return memchr::memchr(b'\n', bytes);
@@ -3039,8 +3429,12 @@ fn find_data_record_newline(
             in_quotes = bytes.get(end + 1) == Some(&quote);
             pos = end + if in_quotes { 2 } else { 1 };
         } else {
-            let idx = pos + memchr::memchr2(quote, b'\n', &bytes[pos..])?;
-            if bytes[idx] == b'\n' {
+            let idx = pos + if split_cr {
+                memchr::memchr3(quote, b'\n', b'\r', &bytes[pos..])?
+            } else {
+                memchr::memchr2(quote, b'\n', &bytes[pos..])?
+            };
+            if bytes[idx] != quote {
                 return Some(idx);
             }
             in_quotes = idx == 0 || bytes[idx - 1] == delimiter;
@@ -3084,7 +3478,7 @@ fn strict_record_width(mut bytes: &[u8], delimiter: u8, quote: u8, allow_padding
 }
 
 pub(crate) fn first_record_end(bytes: &[u8], delimiter: u8, quote: Option<u8>) -> usize {
-    let end = find_record_newline(bytes, delimiter, quote, false).unwrap_or(bytes.len());
+    let end = find_data_record_newline(bytes, delimiter, quote, false, false).unwrap_or(bytes.len());
     trim_trailing_cr(bytes, 0, end)
 }
 
@@ -3120,8 +3514,8 @@ pub(crate) fn read_tabular_record(
             record.push_str(text.strip_suffix('\r').unwrap_or(text));
             return Ok(true);
         }
-        if let Some(newline) = find_record_newline(
-            text.as_bytes(), delimiter, quote, !record.is_empty(),
+        if let Some(newline) = find_data_record_newline(
+            text.as_bytes(), delimiter, quote, !record.is_empty(), false,
         ) {
             let end = trim_trailing_cr(text.as_bytes(), 0, newline);
             record.push_str(&text[..end]);

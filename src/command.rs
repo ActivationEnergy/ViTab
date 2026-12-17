@@ -66,6 +66,12 @@ impl StatusMessage {
             StatusLevel::Error
         } else if lower.starts_with("no ")
             || lower.starts_with("pattern not found")
+            || lower.starts_with("deselect ")
+            || lower.starts_with("move selection")
+            || lower.starts_with("format headers/metadata")
+            || lower.starts_with("return from ")
+            || lower.starts_with("select ")
+            || lower.starts_with("use ")
             || lower.contains("already at")
             || lower.contains("nothing to ")
             || lower.contains("warning")

@@ -17,6 +17,17 @@ pub(super) struct JumpPosition {
     column: JumpColumn,
     occurrence: usize,
     focus: TableFocus,
+    detail: Option<JumpDetail>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JumpDetail {
+    Field {
+        cursor: usize,
+        hide_na: bool,
+        expand_kv: bool,
+    },
+    Definition(String),
 }
 
 impl JumpPosition {
@@ -31,6 +42,13 @@ impl JumpPosition {
             )
         } else {
             (Some(cursor.0), cursor.1)
+        };
+        // Transpose draws the header as grid column zero. Store its logical
+        // focus so a later jump can restore it in either orientation.
+        let focus = if view.transposed && row.is_none() && focus == TableFocus::Data {
+            TableFocus::Header
+        } else {
+            focus
         };
         let row = if focus == TableFocus::Data {
             Some(*view.row_indices.get(row?)?)
@@ -52,6 +70,18 @@ impl JumpPosition {
             column,
             occurrence,
             focus,
+            detail: match &app.mode {
+                Mode::RowDetail(d) => Some(JumpDetail::Field {
+                    cursor: d.cursor,
+                    hide_na: d.hide_na,
+                    expand_kv: d.expand_kv,
+                }),
+                Mode::MetaDetail(d) if app.table.bio_format() == crate::table::BioFormat::Vcf => d
+                    .entries
+                    .get(d.cursor)
+                    .map(|entry| JumpDetail::Definition(entry.raw.clone())),
+                _ => None,
+            },
         })
     }
 
@@ -79,7 +109,9 @@ impl JumpPosition {
         } else {
             matching_columns.nth(self.occurrence - 1).unwrap_or(first)
         };
-        Some(if view.transposed {
+        Some(if view.transposed && self.focus == TableFocus::Header {
+            (column, 0)
+        } else if view.transposed {
             (column, row + usize::from(app.table.headers().is_some()))
         } else {
             (row, column)
@@ -96,6 +128,12 @@ pub(super) struct JumpList {
 }
 
 impl JumpList {
+    pub(super) fn discard_forward(&mut self) {
+        if let Some(index) = self.index.take() {
+            self.entries.truncate(index);
+        }
+    }
+
     fn sync(&mut self, table: &DataTable) {
         if !self
             .coordinates
@@ -135,10 +173,13 @@ impl App {
         match &self.mode {
             Mode::Normal if plain => match (self.pending_key, key.code) {
                 (None, KeyCode::Char('G' | 'n' | 'N' | '*' | '#'))
-                | (Some('g'), KeyCode::Char('g'))
+                | (Some('g'), KeyCode::Char('g' | 'd'))
                 | (Some('[' | ']'), KeyCode::Char('m')) => self.jump_position(),
                 _ => None,
             },
+            Mode::RowDetail(d) if d.pending_g && plain && key.code == KeyCode::Char('d') => {
+                self.jump_position()
+            }
             Mode::Search(state) if key.code == KeyCode::Enter && !state.query.is_empty() => {
                 JumpPosition::capture(self, state.origin, self.table_focus)
             }
@@ -161,10 +202,9 @@ impl App {
             return;
         }
         self.jump_list.sync(&self.table);
+        self.files.branch();
         let history = &mut self.jump_list;
-        if let Some(index) = history.index.take() {
-            history.entries.truncate(index);
-        }
+        history.discard_forward();
         history.entries.retain(|entry| *entry != origin);
         if history.entries.len() >= MAX_JUMPS {
             history.entries.remove(0);
@@ -174,13 +214,32 @@ impl App {
 
     pub(super) fn go_to_jump(&mut self, forward: bool) {
         let count = self.take_count().unwrap_or(1);
+        self.clear_prefixes();
+        for step in 0..count {
+            if !self.jump_within_table(forward) && !self.jump_file(forward) {
+                if step == 0 {
+                    self.status_msg = Some(
+                        if forward {
+                            "No later jump"
+                        } else {
+                            "No earlier jump"
+                        }
+                        .into(),
+                    );
+                }
+                break;
+            }
+        }
+    }
+
+    fn jump_within_table(&mut self, forward: bool) -> bool {
         self.jump_list.sync(&self.table);
         let history = &self.jump_list;
         let index = history.index.unwrap_or(history.entries.len());
         let resolve = |(index, entry): (usize, &JumpPosition)| {
             entry
                 .visible_cursor(self)
-                .map(|cursor| (index, cursor, entry.focus))
+                .map(|cursor| (index, cursor, entry.focus, entry.detail.clone()))
         };
         let target = if forward {
             history
@@ -188,28 +247,16 @@ impl App {
                 .iter()
                 .enumerate()
                 .skip(index.saturating_add(1))
-                .filter_map(resolve)
-                .take(count)
-                .last()
+                .find_map(resolve)
         } else {
             history.entries[..index]
                 .iter()
                 .enumerate()
                 .rev()
-                .filter_map(resolve)
-                .take(count)
-                .last()
+                .find_map(resolve)
         };
-        let Some((index, cursor, focus)) = target else {
-            self.status_msg = Some(
-                if forward {
-                    "No later jump"
-                } else {
-                    "No earlier jump"
-                }
-                .into(),
-            );
-            return;
+        let Some((index, cursor, focus, detail)) = target else {
+            return false;
         };
         if self.jump_list.index.is_none()
             && let Some(current) = self.jump_position()
@@ -221,6 +268,31 @@ impl App {
         self.table_focus = focus;
         self.clamp_cursor_and_scroll();
         self.status_msg = None;
+        self.mode = Mode::Normal;
+        match detail {
+            Some(JumpDetail::Field {
+                cursor,
+                hide_na,
+                expand_kv,
+            }) => {
+                self.open_row_detail();
+                let height = self.list_viewport_rows();
+                if let Mode::RowDetail(state) = &mut self.mode {
+                    state.hide_na = hide_na;
+                    state.expand_kv = expand_kv;
+                    state.cursor = cursor.min(state.display_rows().len().saturating_sub(1));
+                    super::clamp_detail_scroll(state, height);
+                }
+            }
+            Some(JumpDetail::Definition(line)) => {
+                self.show_meta_entries(crate::meta::parse_meta_entries(
+                    &[line],
+                    self.table.bio_format(),
+                ));
+            }
+            None => {}
+        }
+        true
     }
 }
 
@@ -266,6 +338,22 @@ mod tests {
         keys(&mut app, "2");
         ctrl(&mut app, 'o');
         assert_eq!(app.cursor, (0, 0));
+    }
+
+    #[test]
+    fn transposed_definition_jumps_return_to_the_original_record_and_header() {
+        let mut app = App::new(table(), None, None);
+        crate::tui::ex::execute_ex_command(&mut app, "transpose").unwrap();
+        app.cursor = (1, 3);
+        keys(&mut app, "gd");
+        assert_eq!(app.cursor, (1, 0));
+        ctrl(&mut app, 'o');
+        assert_eq!(app.cursor, (1, 3));
+        assert_eq!(app.current_phys_row(), Some(2));
+        ctrl(&mut app, 'i');
+        assert_eq!(app.cursor, (1, 0));
+        assert_eq!(app.table_focus, TableFocus::Data);
+        assert_eq!(app.current_phys_row(), None);
     }
 
     #[test]

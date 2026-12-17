@@ -1,20 +1,41 @@
 # ViTab
 
-[简体中文](README.zh-CN.md) · [Watch the offline demos](examples/demos/README.md)
+[简体中文](README.zh-CN.md) · [Watch the offline demos](examples/demos/README.md) · [Download a release](https://github.com/ActivationEnergy/ViTab/releases/latest)
 
-ViTab is a terminal tool for reading, searching, and editing tabular data. Open a CSV, TSV, or spreadsheet, find the records you need, and save an edited copy. Compare two files with `vitdiff` or repeat a workflow from the command line.
+**View, filter, and edit tabular data in the terminal.**
 
-[Quick start](#quick-start) · [Open files](#open-files) · [Work in the grid](#explore-in-the-terminal) · [Write filters](#write-filters) · [Extract columns](#extract-columns) · [BED and VCF](#bed-and-vcf) · [Compare two files](#compare-two-files) · [Export](#export) · [Command line](#run-a-repeatable-pipeline) · [Key reference](#key-reference) · [Troubleshooting](#troubleshooting)
+Lightweight. Keyboard-driven. Built for large tables.
+
+Open a CSV, TSV, Excel workbook, or compressed GFF file. Find records, read long fields, and export the result.
+
+- **Narrow a wide table.** Use `C` to pick and reorder columns, then `F` to [try a filter](#write-filters). Press `u` to undo a step.
+- **See which rows make up a count.** Press `K` on a column to see its [frequencies or distribution](#count-values-and-open-the-rows-behind-a-count). Press Enter on a value or bin to open the matching rows.
+- **Repeat an interactive workflow from the shell.** Use `:cli` to copy a [shell command for a replayable view](#run-a-repeatable-pipeline). Check it before running it with another file.
+
+[Install and try a CSV](#quick-start) · [Supported inputs](#open-files) · [Compare two files by key](#compare-two-files) · [Export](#export) · [Key reference](#key-reference)
+
+Press `F1` for help in the grid. In the filter editor, use Tab to complete a column reference or value from the current table.
 
 ## Quick start
 
 ### Install with Homebrew
 
-On macOS, install both `vitab` and `vitdiff` with one command.
+On macOS or 64-bit Linux (x86_64 or ARM64), Homebrew selects the matching executable and installs `vitab`, its `vitdiff` and `vitabdiff` aliases, and shell completions.
 
 ```bash
 brew install activationenergy/tap/vitab
 ```
+
+### Run a single file on Linux
+
+Run `uname -m`, then open the [download directory](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab) and choose a version. For `x86_64`, download the file ending in `-linux-x86_64`. For `aarch64` or `arm64`, choose `-linux-arm64`. Save it as `vitab` and run the following commands in its directory.
+
+```sh
+chmod +x ./vitab
+./vitab --version
+```
+
+The executable is statically linked. Use `./vitab --diff base.tsv other.tsv` to compare files. To edit in external Vim, install `vim` on your `PATH`.
 
 ### Install from source
 
@@ -63,9 +84,11 @@ Try these steps in ViTab. The arrow keys work throughout the grid.
 
 The four offline demos show how to pick columns and filter, read and compare rows, drill into a frequency count, and extract fields for a list match. Each recording has step markers and captions. [Open the demo guide](examples/demos/README.md)
 
-The `[RO]` indicator means the workbook is open read-only. Export a table view to a new TSV, CSV, or data-only XLSX file when you want to save results. [Export options](#export)
+The `[Original protected]` indicator means ViTab keeps the original workbook intact. In the active sheet, use `o` / `O` to add rows, `yyp` to duplicate a row, or paste several rows. Press `u` to undo. Save edits with `:saveas edited.tsv` or export the current view with `:w! edited.xlsx`. The XLSX export contains one sheet of values and omits formulas, formatting and other sheets. [Export options](#export)
 
 The workbook uses public GRCh38.p14 reference annotations. You can also open the same records directly from the [compressed GFF](examples/GRCh38.p14_genomic.gff.example.gz). [NCBI GRCh38.p14](https://www.ncbi.nlm.nih.gov/grc/human/data?asm=GRCh38.p14)
+
+Next, try [reading and comparing rows](#read-and-compare-records), [extracting nested fields](#extract-columns), or [working with BED, SAM, and VCF](#bed-and-vcf). For input, terminal, or save issues, see [Troubleshooting](#troubleshooting).
 
 ## Open files
 
@@ -77,6 +100,31 @@ Use quotes around paths that contain spaces. ViTab uses the first row as the hea
 | Spreadsheets | `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, and `.ods` with worksheet selection. Included in the default build |
 | Bioinformatics | GFF/GFF3, GTF, VCF, BED, SAM, narrowPeak, broadPeak, and bedGraph |
 | Compressed text | `.gz`, `.bgz`, `.zst`, `.bz2`, and single-stream `.xz`, read directly |
+
+### Browse folders and ZIP archives
+
+Open a folder or a ZIP in a terminal and choose a table. Input options such as `-H`, `-d`, `--sheet` and pipeline steps apply to the first table you choose.
+
+```bash
+vitab .
+vitab "my results/"
+vitab results.zip
+```
+
+From a table, use `:Ex` (`:Explore`) to return to its folder with the current file selected. Use `:e path` to open a file, directory or ZIP, or press `gf` on a path in a cell. Use `Ctrl+o` and `Ctrl+i` to move back and forward through open tables.
+
+| In the file list | Keys |
+| --- | --- |
+| Move or jump to the first or last entry | `j` / `k`, arrow keys, `gg` / `G` |
+| Open a file, directory or ZIP | Enter, `l` or → |
+| Go up and reselect the folder or ZIP you just left | Select `../` at the top and press Enter, or use `h`, ←, Backspace or `-` |
+| Filter names in this folder | Type `/` and a query, ↑↓ to select, Enter to open, Esc to clear |
+| Toggle hidden entries or refresh the listing | `.` to toggle, F5 or `r` to refresh |
+| Close the list | `q` or Esc. Closing the startup list exits ViTab |
+
+In a ZIP, `gf` and `Ctrl+x Ctrl+f` resolve relative paths inside the archive. Only the selected file is unpacked to temporary storage. Edit normally and use `:saveas edited.tsv` to save a copy. Subsequent `:w` updates that copy. The original ZIP is protected even with `:w!`.
+
+Browse subfolders and open unencrypted stored or Deflate entries. Extract nested ZIPs separately. For batch processing and `:cli`, use a standalone table.
 
 ### Delimiters and headers
 
@@ -115,7 +163,7 @@ When you pipe ViTab's output to another command, it normally prints the table as
 
 Use `:header` or `:meta` to inspect the opening lines of a file, such as VCF definitions, GFF directives, BED track lines, or leading comments. In that panel, `/` searches, `R` toggles raw lines, `y` copies the current value or raw line, and `Y` copies all raw lines.
 
-From the first data row, press **↑** to focus the column header when one is shown. Here, Enter opens column statistics, `s` or `S` sorts, `y` copies the name, and `x` hides the column. Press **↑** again if a file metadata banner is visible, then Enter to inspect it. Press **↓** to move back down to the data.
+Press ↑ from the first record to focus the header. Enter shows column statistics, `s` / `S` sorts, `y` copies the name, and `-` hides the column. Another ↑ reaches file metadata when available. Press ↓ to return to data.
 
 For an ordinary table, press Enter on a data row, the column header, or the metadata banner. Tab cycles through the two role actions and back to the content, and Enter applies the selected action. In row detail, Left/Right or `[`/`]` move between records. In column statistics opened from a header, `t` switches between the histogram and frequencies. Esc closes the panel at the previous table position.
 
@@ -123,33 +171,94 @@ For an ordinary table, press Enter on a data row, the column header, or the meta
 - **Use as metadata** moves this record and all earlier records into metadata. Later records are data.
 - **Use as data** starts the data section at this record. Earlier records are metadata.
 
-The boundary follows the original file order. Press `u` to undo. Ordinary table exports contain the column header, if present, and the selected data.
+The boundary follows source order. Check the preview before confirming. New metadata can include filtered records and hidden fields. ViTab blocks a change that would bring back removed records. To keep those removals, export the records you want and reopen that file first. Use `u` to undo a completed change.
+
+ViTab stops a role change if it cannot preserve new records or edited cells that would leave the data section. Restore the rows and fields you need and run `:saveas complete.tsv`. If the warning persists, reopen the saved copy before changing roles. Use `:diffself` to review changes against the saved checkpoint or `:diffself opened` to compare with the original table. A header becoming data is reported even when its text stays the same.
+
+In ordinary tables, use `cw` on a header to rename it. Tab and Shift+Tab move between fields. Moving on or pressing Esc before typing keeps the name. Esc after typing applies the edit. On the header, `dd` removes the header. On the metadata banner it removes all metadata. Neither takes a count. To delete one metadata line, press Enter first, then `dd`.
+
+Header `Y`, metadata detail `y` / `Y`, and selections containing only header or metadata copy for external paste. For mixed selections, ViTab pastes only the data with `p`. Pressing `d` or `x` on a line selection (`V`) removes every selected layer in one undoable step. Select only data for substitution, `:mutate`, or Vim selection edits.
 
 ## Explore in the terminal
 
-### Edit the table in Vim
+While typing a `:` command, press `Tab` to complete or cycle through the list. At the end of the line, `Ctrl+E` (shown as `^E`) or `→` accepts the inline suggestion. Use `Alt+F` or `Alt+→` for just the next word. If the suggestion comes from command history, Tab also accepts it in full. After choosing a candidate with ↑↓, press Tab or Enter to insert it, then Enter to run.
 
-For an edit to one or more cells, start with [search and replace](#replace-text-in-visible-cells). Use Vim when you need to edit several values directly or reshape a block of cells.
-
-Press F2 or run `:vi` or `:vim` to edit the current view in Vim. The temporary file contains the visible rows and columns in display order, including the column header when present. Use `:vim --all` for the full table buffer in source order, including hidden rows and columns. `:vim --view` explicitly selects the default view scope. Saving either scope replaces the contents of the active table buffer. Use `:vi +12` to start at physical line 12 of the temporary file.
-
-To edit a region, select cells, rows, or columns in the normal orientation and press F2, or run `:'<,'>vim`. You can also use a row range such as `:2,5vim`. ViTab opens the selected data cells and writes the saved values at their captured positions. A larger result inserts the needed rows below the selection and columns to its right, shifting the surrounding data. A smaller result leaves empty cells inside the old selection.
-
-Press F2 in Vim's table buffer to save and return to ViTab, or use `:wq`. Use `:q!` before saving to discard the edit. ViTab records the last saved result as one undo step. An unchanged buffer creates no step. Use `u` to recover the previous data and view, or `Ctrl+r` to redo the import. A rejected import leaves the temporary file available at the location shown in ViTab.
-
-The command works on ordinary TSV and CSV with standard double quoting and uses the `vim` executable on your PATH. In comparison mode it edits the active pane. File metadata stays attached in ViTab. Use ViTab's usual write commands to export the result.
+A red underline marks a command or expression error as you type. The prompt explains the problem. For example, change `=` to `==` in `:filter $score = 10`. You can keep typing an unfinished expression or command prefix. The filter and column pickers also mark errors. In `/` or `?` search, a yellow underline means an invalid regular expression is being matched as literal text.
 
 ### Find a value and keep its rows
 
 In a data cell, `/` searches every visible cell separately and `g/` searches each whole row. Both highlight every match. Type a pattern and press Enter to jump to a match. Use `n` and `N` for the next and previous match. Press Esc or run `:nohlsearch` (`:noh` or `:nohls`) to clear the highlighting. Repeating the search shows it again. Search understands regular expressions and ignores case when the pattern is all lowercase. For an exact search using the current cell, press `*` or `#`. In the search prompt, press Up to choose a scope with Left/Right, then Enter or Down to confirm. From the input, Down opens recent searches. At the end of the input, Tab completes a column value and Right accepts a visible inline suggestion. Whole-row search joins visible fields with tabs, so a regex like `soma.*homo` can span columns. The equivalent filter is `$* ~ /soma.*homo/i`.
 
+A single-field search started in the regular grid keeps its field for `g=`, `g!` and `gF` after renaming, reordering or transposing. Restore a hidden field with `_`. If the field was replaced, search again. A column search started in a transposed view spans fields in one record. To filter by a field, return to the regular grid before searching.
+
 After a search, press `g=` to keep matching rows or `g!` to exclude them. While typing a search, `Ctrl+s` and `Ctrl+x` apply those actions directly. For a cell's exact value, press `=` to keep it or `!` to exclude it. On a numeric cell, `>` and `<` open editable filters starting with `>=` or `<=` at that value.
 
 To filter by a pattern across all visible columns in one command, use `:g/DMAP1/` to keep matching rows or `:v/DMAP1/` to exclude them.
 
+### Choose the columns you need
+
+In a regular grid or its header, press `Shift+Space` to pin through the current column. Repeat at the right edge of the pinned area to clear all pins, or move to another column and repeat to move the boundary. You can also press `g` then Space. Use this sequence if your terminal sends Shift+Space as plain Space, which bookmarks a row. Transpose keeps a separate pin boundary. Counts include the field-name column when present. `:unpin` clears manual pins and leaves those names in view.
+
+`:pin 5` pins the first five visible columns. Then `:unpin 2` releases the two rightmost pins, keeping the first three. With no count, `:pin` pins through the cursor and `:unpin` releases all manual pins. In a transposed table with headers, field names stay visible and Space marks the original record. Use `u` to undo and `Ctrl+r` to redo.
+
+Press `C` to open the column picker. The current visible columns are selected. To build a view from scratch, press `Ctrl+u` with an empty query, type a column name, and press Tab to add it. Try `type`, `seqid`, `start`, `end`, and `strand` from the workbook. Press Enter to apply the chosen order. Use `Ctrl+l` for the checklist view.
+
+Use `-` to hide one column. Press `Ctrl+v`, `ll`, `x` to select and hide three. `:cut -3` excludes the third visible column. Use `_` to restore hidden columns. Press `s` / `S` to sort or repeat the key to clear sorting. `:clean` hides columns with only missing values in the visible rows. It keeps constant data columns. Use `u` to undo or `Ctrl+r` to redo.
+
+Press `+` on a column to clear its single-column filters. Conditions shared with other columns remain active. To restore columns hidden with `-`, press `_`, mark the columns with Space, and press Enter. Columns return to their previous positions unless the visible columns were reordered in the meantime. In that case they appear on the right. Both actions can be undone with `u`.
+
+### Count values and open the rows behind a count
+
+In a fresh workbook view, use `gc` to jump to `type`, then press `K`. The frequency table shows six feature types. Search with `/exon`, press Enter to locate that entry, then Enter again to see its **2,811 rows**. Press `q` to return to the refreshed report at the same group when it still exists. If you filter directly with `=` or `!`, `q` only removes that filter. In the frequency table, use Space to select several entries before opening their rows.
+
+On a numeric column, `K` shows its distribution. Tab switches between frequencies and bins when both are available. For counts and coordinate bounds by reference sequence, run `:group seqid start:min,end:max`. Enter on a group opens its rows. Available numeric aggregations are `mean`, `median`, `min`, `max`, and `sum`. These are row counts. To count gene features, first keep only `type == "gene"`.
+
+### Calculate fields and inspect groups
+
+For a table with `sample`, `batch`, `group`, `status`, and `score` columns, the following commands work on the visible records in their current order.
+
+| Task | Command |
+| --- | --- |
+| Add an independent column | `:addcol grade = if($score >= 90, "A", "B")` |
+| Preview an update to an existing column | `:mutate group = upper(trim(value()))` |
+| Keep the first row per exact key | `:dedup sample,batch` |
+| Count groups and summarize scores | `:group group,status score:mean,score:median` |
+| Count combinations or calculate their means | `:crosstab group status` or `:crosstab group status score:mean` |
+
+`:addcol` rejects existing names, including hidden columns. It calculates a snapshot. Like `:dedup`, it fixes earlier filters and sorts in the pipeline. Press `u` to undo the step. For a selection or column header, press `m` and type an expression such as `upper(trim(value()))`. Enter opens a preview of the changed cells. Press Enter again to apply the batch, or Esc to cancel. A calculation error blocks the entire update.
+
+In the bookmarked view (`gm`), new columns also appear in the parent table. If the parent filter hides additional records, ViTab shows how many. Use `:addcol! grade = $score * 2` to include them or press `q` to return. A calculation error leaves the table unchanged. If the parent filters on `$NF`, `$0` or `$*`, or sorts by the last field, appending fields would change the result. ViTab blocks both new calculations and unpacking new keys in `gm`. Press `q` to adjust the parent rules first. Reusing existing unpacked fields is still allowed.
+
+Use `$column` or `$2` for source fields and `value()` for the current target in `:mutate`. Expressions support `+`, `-`, `*`, `/`, `%`, parentheses, quoted text, `if(filter, yes, no)`, `coalesce`, `concat`, `replace`, `trim`, `upper`, `lower`, `len`, `round`, `abs`, `floor`, `ceil`, `log10`, `basename`, `dirname`, `stem`, and `extname`. Arithmetic with missing values produces an empty field.
+
+In a cross-tab or multi-key summary use the arrow keys, then Enter to open the records behind a cell or group. Press `q` to refresh and return, and `q` again to close. Cross-tabs stop above 1,000,000 result cells, counting each metric. Use fewer categories or filter first.
+
+The CLI accepts a single quoted specification for each stage. Use `--group 'group,status score:mean'` for one row per group, or run the example below for a matrix.
+
+```bash
+vitab samples.tsv --dedup sample,batch --addcol 'grade = if($score >= 90, "A", "B")' \
+  --crosstab 'group grade' --no-tui
+```
+
+### Read and compare records
+
+Open a fresh workbook view and enter the command below. Lines beginning with `:` are typed inside ViTab and run with Enter.
+
+```text
+:filter $type == "gene"
+```
+
+The first two gene rows are **DMAP1** and **NRAS** on reference sequence `NC_000001.11`.
+
+1. Press Enter on the first row. Search the details with `/DMAP1`. Use `j` / `k` to move between fields and `J` / `K` to scroll a long value. Space hides or shows missing fields.
+2. Press `q` to return to the grid. On the first row, press `V`, then `j`, then Enter to compare the two rows.
+3. Press `d` to show only differences. Press `e` to toggle expanded key/value fields.
+
+For rows that are apart, press Space on each to bookmark it, then enter `:cmp` while two to six marked rows are visible. If you exceed the limit, your selection stays intact. `:mw` exports visible bookmarks. `gm` also shows marks hidden by editable filters, subject to earlier fixed steps and record removals. Use `]m` or `[m` to jump between bookmarks. When you return from a drill-down with `q`, changes to bookmarks follow the records. Bookmarking alone leaves the parent’s save status unchanged. Undoing a record removal restores its bookmark. Keep `seqid` and strand in the comparison when checking GFF coordinates.
+
 ### Replace text in visible cells
 
-To remove `chr` from numeric contigs in a BED table, move to the `chrom` column, press `v`, and extend the selection with `j`. Type `:s/^chr\([0-9]\+\)$/\1/gc`. ViTab inserts `'<,'>` when you press `:`. Each confirmation shows the row, column, and a before/after preview. In this example `chr1` becomes `1` within the selection, while `chrX` and other columns keep their values.
+To remove `chr` from numeric contigs in a BED table, move to the `chrom` column, press `v`, and extend the selection with `j`. Type `:s/^chr\([0-9]\+\)$/\1/gc`. ViTab inserts `'<,'>` when you press `:`. The grid highlights the current match and the bottom prompt shows the replacement. Each `y` immediately updates the displayed value and advances to the next match. Rows stay in place during confirmation. Filters and sorting reapply when you finish. In this example `chr1` becomes `1` within the selection, while `chrX` and other columns keep their values.
 
 | Command | Scope |
 | --- | --- |
@@ -168,47 +277,61 @@ Explicit substitution patterns use Vim syntax for the supported subset. Use `\(.
 
 Search with `/pattern`, then use `:%s//new/gn` to count matches, cells, and rows. Change `n` to `c` to confirm each match. An empty pattern reuses the last cell search or substitution pattern, including its matching rules. The range of the substitution determines which cells it visits.
 
-The scope follows the current filter, sort, and visible original columns. Headers, hidden rows and columns, and columns created with `:unpack` are outside the match scope. Edit an unpack source before extracting its fields. Use `:w cleaned.tsv` to export the new view. When exports omit edited cells, ViTab reports the remaining changes and keeps the quit guard active. Use `:clear` for rows excluded by a filter or `_` to restore hidden columns. Export a complete TSV or CSV view to clear the quit guard after cell edits.
+Substitution follows the visible editable fields. Source fields and unpacked snapshots match independently. Hidden rows and columns and headers are excluded. Use `:w cleaned.tsv` to export. If changes were omitted the quit guard stays active. Use `:clear` and `_` to restore rows and columns, then export a complete TSV or CSV.
 
-### Choose the columns you need
+### Edit and paste cells
 
-Press `C` to open the column picker. The current visible columns are selected. To build a view from scratch, press `Ctrl+u` with an empty query, type a column name, and press Tab to add it. Try `type`, `seqid`, `start`, `end`, and `strand` from the workbook. Press Enter to apply the chosen order. Use `Ctrl+l` for the checklist view.
+In either pane, `i` edits at the end, `I` at the start, `a` appends, `cw` replaces and `dw` clears. **Esc keeps your input and exits editing.** Enter applies the row and moves down. Shift+Enter applies it and moves up in the same column. Use `Ctrl+k` if your terminal sends the same key for both. Undo with `u`, redo with `Ctrl+r` and export with `:w`.
 
-For one column, press `x` to hide it, or `s` / `S` to sort by it. Press the same sort key again to clear the sort. Use `:clean` to hide columns whose values are all missing in the current rows. Constant columns with real values stay visible. The status line lists the hidden columns. Cleanup keeps the first visible column if every column is missing and keeps all columns if the view has zero rows. Press `u` to undo a view change, or `Ctrl+r` to redo it.
+Tab accepts a suggestion, then Tab moves right. Shift+Tab moves left. Esc dismisses a suggestion first. Enter applies only the text you typed or accepted. Browse values with `Ctrl+n/p`, take a character from above or below with `Ctrl+y/e`, or complete a path with `Ctrl+x Ctrl+f`. Press `Ctrl+v` then Tab or Enter to insert a literal tab or newline.
 
-Press `+` on a column to clear its single-column filters. Conditions shared with other columns remain active. To restore columns hidden with `-`, press `_`, mark the columns with Space, and press Enter. Columns return to their previous positions unless the visible columns were reordered in the meantime. In that case they appear on the right. Both actions can be undone with `u`.
+When the status bar shows `COL HEADER`, press Down to move into the first data row. When it shows `FILE META`, press Esc to return directly to the data. Edit and paste apply to visible data cells.
 
-### Read and compare records
+In TSV, CSV or an Excel sheet, `o` / `O` immediately displays a draft row marked `+` below or above the cursor. Existing records move down to make room. Tab across fields. `Ctrl+g` or F3 switches to a vertical form. Undo restores a whole record. Filters and sorting apply on commit. Esc drops an untouched new row and Enter inserts a blank row. From Row Detail use `i`, `cw` or `o` to open the form. Press `i` on a selected rectangle to enter a series of records.
 
-Open a fresh workbook view and enter the command below. Lines beginning with `:` are typed inside ViTab and run with Enter.
+**Adding rows from a VCF.** Run `:saveas view.tsv` then press `o` or `O`. ViTab verifies and opens the exported copy at the corresponding position. Use `:w` to save that copy and `Ctrl+o` to return to the VCF. After `:w view.tsv` you can also press `o`, then use `:w!` to update the opened copy. Export a fresh view if the data, projection or file has changed.
 
-```text
-:filter $type == "gene"
-```
+ViTab reopens a copy with its actual separator, even when the filename suggests another one. For a separator other than Tab or comma, use `:saveas -t fresh.tsv` before adding a row.
 
-The first two gene rows are **DMAP1** and **NRAS** on reference sequence `NC_000001.11`.
+Copy cells with `yw`, rows with `yy`, columns with `YY`. `4yw` includes empty fields. `p` overwrites cells from the cursor. For whole rows, `p` / `P` insert below or above, `yyp` duplicates a record, and `V` then `p` overwrites a selected row. Across panes, whole rows match unique column names and fall back to visible order when no names match.
 
-1. Press Enter on the first row. Search the details with `/DMAP1`. Use `j` / `k` to move between fields and `J` / `K` to scroll a long value. Space hides or shows missing fields.
-2. Press `q` to return to the grid. On the first row, press `V`, then `j`, then Enter to compare the two rows.
-3. Press `d` to show only differences. Press `e` to toggle expanded key/value fields.
+Pasting TSV into the grid can expand ordinary tables. Pasting inside a field keeps the entire text in that field. Review changes with `:diffself` or use `:diffself opened` for the initial values. `]c` / `[c` navigate, Enter expands a change, `do` restores a mapped value and `q` returns. In a two-file comparison `do` takes the opposite value and `dp` sends the current value. Undo in the receiving pane.
 
-For rows that are apart, press Space on each to bookmark it, then enter `:cmp` while two to six marked rows are visible. Use `]m` or `[m` to jump between bookmarks. A count or a displayed row number describes the current view. Keep `seqid` and strand in the comparison when checking GFF coordinates.
+### Edit the table in Vim
 
-### Count values and open the rows behind a count
+On a complete table in source order, `:vi --cell` starts Vim in Insert mode at the current cell. `:vi --insert` adds rows in ordinary TSV and CSV. For filtered, reordered or extended views use F2 or `o` to preserve the mapping to the original table.
 
-In a fresh workbook view, use `gc` to jump to `type`, then press `K`. The frequency table shows six feature types. Search with `/exon`, press Enter to locate that entry, then Enter again to see its **2,811 rows**. Press `q` to return. In the frequency table, use Space to select several entries before opening their rows.
+Use `:vi --cell` on editable fields in native formats. Original headers and metadata in native formats are read-only.
 
-On a numeric column, `K` shows its distribution. Tab switches between frequencies and bins when both are available. For counts and coordinate bounds by reference sequence, run `:group seqid start:min,end:max`. Enter on a group opens its rows. Available numeric aggregations are `mean`, `median`, `min`, `max`, and `sum`. These are row counts. To count gene features, first keep only `type == "gene"`.
+For an edit to one or more cells, start with [search and replace](#replace-text-in-visible-cells). Use Vim when you need to edit several values directly or reshape a block of cells.
+
+F2, `:vi` or `:vim` edits the current data. On a projected view keep the `_vitab_row` IDs, column labels and order intact so hidden data can be preserved. `:vim --all` edits the full table in source order. **`:vim --view` replaces the active table with the visible result.** Use `:vi +12` to start on physical line 12.
+
+To edit a region, select cells, rows, or columns in the normal orientation and press F2, or run `:'<,'>vim`. You can also use a row range such as `:2,5vim`. ViTab opens the selected data cells and writes the saved values at their captured positions. A larger result inserts the needed rows below the selection and columns to its right, shifting the surrounding data. A smaller result leaves empty cells inside the old selection.
+
+Press F2 in Vim's table buffer to save and return to ViTab, or use `:wq`. Use `:q!` before saving to discard the edit. ViTab records the last saved result as one undo step. An unchanged buffer creates no step. Use `u` to recover the previous data and view, or `Ctrl+r` to redo the import. A rejected import leaves the temporary file available at the location shown in ViTab.
+
+F2 and `:vi` work on ordinary TSV and CSV with standard double quoting and use the `vim` executable on your PATH. After saving in Vim, return to ViTab and use `:w result.tsv` to write the file.
+
+ViTab starts Vim without your vimrc or plugins and disables modelines. In a mixed selection keep the row IDs, column layout and read-only values unchanged. Changing a protected value rejects the whole import and keeps the draft. A selection containing only read-only fields stays in ViTab.
 
 ## Write filters
 
 Press `F` to open the filter editor. With an empty rule, start typing right away. If rules are already present, use `i` to edit the selected rule or `o` to add one below it. Press `Ctrl+s` to apply. You can also write a rule directly in the command bar.
+
+Press Space in the filter editor’s normal mode to disable or enable a rule. Disabled rules follow the original fields through renames and reordering where possible. A `[!]` means the target is uncertain. Restore the original columns or order, or press `S` to replace the whole rule. Return to normal mode with Esc and press Space to enable the replacement.
 
 ```text
 :filter $type == "gene" && $strand == "+"
 ```
 
 Use Tab to complete the current input or the arrow keys to select a suggestion. An Enter that inserts a candidate leaves you in the command bar. Press Enter once the command is ready. `Ctrl+w` deletes the preceding word or punctuation group in text inputs. `Alt+Backspace` does the same when your terminal sends that shortcut. At the `:` prompt, `Ctrl+r` searches command history.
+
+Type a space after `:w`, `:saveas`, or `:diffsplit` to see paths relative to the working directory. Tab completes a filename or enters a directory. Shift+Tab cycles backward. If `output.txt` exists, press Tab just after `ou` in `:w ou.txt` to get `:w output.txt`. For a new file, try `:w new.tx` followed by Tab to get `:w new.txt`. Press Right to accept a dim suggestion.
+
+Try `:vertical diffsplit "other table.tsv" --key id`. Tab after `--key ` suggests base columns. After `--columns `, choose `name` or `position`. In a command, search, or difference inspector, F1 shows related keys. Press F1 or Esc to return. Use `Ctrl+r` to look up a previous command while editing its arguments.
+
+In a filter, Tab can fill the file and column in an `@file:$column` reference. Use `#` to pick a worksheet in a workbook reference. Search offers literal table values. Replacement offers suggestions for the pattern, replacement text, and flags at the cursor.
 
 | To express | Example |
 | --- | --- |
@@ -244,7 +367,7 @@ Keep the `$` after the colon. While entering a rule, type `@` to browse paths, `
 
 ## Extract columns
 
-Long fields such as GFF `attributes` and VCF `INFO` can be easier to read and filter once their keys have separate columns. After keeping gene rows in the workbook, type `:unpack +attributes:` to see keys and sample values. Run the complete command to add two columns.
+Use `:unpack +attributes:*` to discover all keys in the visible records and keep the original column, or use the equivalent `:unpack +attributes`. Quote `--unpack '+attributes:*'` in the shell. Extracted values are independent snapshots. Press `gd` to inspect a source or definition. To extract two specific keys, run the following command.
 
 ```text
 :unpack +attributes:gene,gene_biotype
@@ -302,6 +425,8 @@ vitab "$book" --filter '$type == "gene"' --unpack attributes:gene \
 
 Commands use the currently visible rows. `:.bed extend 100` works on the cursor row and opens the result. Without `--genome`, starts are clamped to zero and the status line reports that chromosome ends were unchecked. Use `u` to undo and `Ctrl+r` to redo. Length and coverage use the outer span for BED12. Use `:w result.tsv` for the current table view with headers and derived columns.
 
+Save edits that would be left out before running `:bed merge` or `:bed extend`. For the resulting table, use `:saveas new.tsv` to choose a separate destination. Undo returns to the earlier table.
+
 ### SAM alignment records
 
 Open `vitab sample.sam`, or extract SAM from an indexed BAM with samtools.
@@ -353,7 +478,7 @@ vitab "$vcf" --vcf-filter 'FILTER == "PASS" && INFO/DP >= 30 && INFO/AF[*] >= 0.
   --cut CHROM,POS,ID --no-tui
 ```
 
-Use `:vcf write subset.vcf` for the original selected records, full VCF header, and every sample. Selected records with cell replacements must be restored before native export. Use `:w review.tsv` to export the visible columns and derived values.
+`:vcf write subset.vcf` exports the selected native records with validated native field edits, complete headers and all samples. Export visible snapshots separately with `:w review.tsv`.
 
 ## Compare two files
 
@@ -367,6 +492,8 @@ If your installation only provides `vitab`, replace `vitdiff` with `vitab --diff
 
 The shell command opens side-by-side panes by default. Add `-o` for stacked panes. Use `--key id` to match records by a unique column and repeat `--key` for a composite key. From within ViTab, open a second table with `:diffsplit other.tsv` for stacked panes or `:vertical diffsplit other.tsv` for side-by-side panes.
 
+In the active pane, the current row and column are teal over unchanged cells and purple over differences. The intersection has a stronger background. Row markers and underlined values still identify changes. Monochrome mode uses reverse video for the current cell.
+
 | Task | Keys or command |
 | --- | --- |
 | Find a change | `]c` / `[c` jump to the next or previous difference. `:diffonly` lists differences. |
@@ -374,9 +501,9 @@ The shell command opens side-by-side panes by default. Add `-o` for stacked pane
 | Inspect columns or file metadata | `:diffcolumns` compares column mappings and headers. `:diffmeta` compares file metadata. Press `g` then Enter to open regular row details, including header and metadata controls. |
 | Switch panes or orientation | Press `Ctrl+w`, then `w` to switch, `H` for side by side, or `K` for stacked. |
 
-Changed cells carry the strongest highlight. Changed rows and column headings provide context, and a divider separates the panes. You can hide a column with `-`, hide a row with `dd`, and undo with `u` in the active pane. Moving to a column also brings its peer into view. When the orders can align, blank placeholders keep unmatched rows or columns lined up with the other pane. Row wrapping, pinned columns, or transposing can limit this alignment.
+Changed cells carry the strongest highlight. Changed rows and column headings provide context, and a divider separates the panes. You can hide a column with `-`, remove a record with `dd`, and undo with `u` in the active pane. Moving to a column also brings its peer into view. When the orders can align, blank placeholders keep unmatched rows or columns lined up with the other pane. Row wrapping, pinned columns, or transposing can limit this alignment.
 
-Use `:q` or Ctrl+w then `q` or `c` to close the current pane with no unsaved changes. Use `:q!` or `ZQ` to discard that pane’s changes and close it, or `:wq` to save it and close it. The remaining pane keeps its changes and fills the terminal. Use `:qa` to quit all panes when saved, or `:qa!` to discard changes in all panes and quit.
+On a path, press `gf` to open the file. Use `Ctrl+o` to return and `Ctrl+i` to go forward. `gd` follows a field to its definition or source. With multiple files open via `gf`, `:q` closes the current file first. `:wq` saves it and closes it. `:q!` or `ZQ` discards its edits. Use `Ctrl+w` then `q` or `c` to close a clean pane. `:qa` checks all open tables before exiting. `:qa!` discards all changes and exits.
 
 Shell-launched comparisons keep six context rows on each side of a change and fold longer unchanged spans into a counted line. Press `zo` on that line to open it. To close it again, move to a row inside the opened span and press `zc`. Use `za` to toggle the current fold and `zi` to turn folding for the comparison off or back on. `gg` moves to the top with folds intact. Export still uses the full current table view.
 
@@ -388,13 +515,15 @@ By default, comparison aligns records by their decoded contents and compares fie
 
 ## Remove rows or columns and repeat an edit
 
-Press `dd` to remove the current row, or `3dd` to remove three visible rows starting at the cursor. Press `x` to remove the current column. Use `V` to select whole rows or `Ctrl+v` to select whole columns, then press `d` to remove the selection. Use a `v` rectangle to copy or export cells.
+Press `dd` to remove a record or `3dd` for three. Select rows with `V`, columns with `Ctrl+v`, or a rectangle with `v`. Press `d` or `x` to remove rows, hide columns or clear the rectangle immediately. Paste a cleared block with `p`. `u` undoes one action. Press `c` to fill a selection or `Ctrl+y/e` to fill a rectangle from above or below.
 
-Press `.` in the table body to repeat the last edit at the cursor. After `3dd`, `.` removes three more rows. `2.` changes the count to two. After `x`, `.` removes a column instead. Search, filters, and sorting preserve the last edit. Switching sheets clears it. Each comparison pane remembers its own last edit. Press `u` to undo each removal or use `_` to restore selected columns. Use `:w result.tsv` to export the resulting view.
+Press `.` to repeat an edit. Type `cwPASS`, Esc, then `j.` to set the next value to PASS. Searching, filtering and sorting keep your last edit. Once you start another edit, `.` will not repeat an earlier deletion, even if the new edit is refused or cancelled. Pressing Esc to discard an unsubmitted `:` command keeps the previous edit available. A successful count such as `:s/A/B/n` also keeps it. Submitting a substitution on a visual selection clears it, even with `n`.
+
+Each comparison pane remembers its own repeatable edit. A `do` or `dp` request clears the repeat in the active pane. The other pane loses its repeat only when its value changes. Use `-` to hide a column and `_` to restore it.
 
 ## Export
 
-When saving the full, non-transposed view of an ordinary text table with `:w` or `:saveas`, ViTab writes the file metadata above the table header and data in TSV, CSV, and their gzip variants. Metadata that could otherwise be read as a table row gets a comment prefix. Range, selection, and bookmark exports contain just the requested table content.
+When saving the full, non-transposed view of an ordinary text table with `:w` or `:saveas`, ViTab writes the file metadata above the table header and data in TSV, CSV, and their gzip variants. Metadata that could otherwise be read as a table row gets a comment prefix. Row ranges and bookmarked rows omit file comments. To include comments, extend a Visual selection up to the metadata banner and export to TSV or CSV. When a format omits selected comments, the export message says so. Selecting only the header and running `:tomd` copies the Markdown header and separator.
 
 An export uses the current rows and columns in their displayed order. Use a new destination when you want to keep the source and earlier results. Run `mkdir -p vitab-output` in your shell first. The following commands run inside ViTab.
 
@@ -409,9 +538,22 @@ For a new destination, `.csv` and `.tsv` select the output separator, including 
 | Write a data-only Excel sheet | `:w! vitab-output/view.xlsx` |
 | Save with a default destination for later writes | `:saveas vitab-output/view.tsv`, then `:w` or `:wq` |
 
-Press `V` to select rows or `Ctrl+v` to select columns. Use `:'<,'>w` with a destination to write the selection. The range identifies the selection when you use `:` from Visual mode. Use `y` or `Y` to copy a selection, with `Y` including column headers when available. When the clipboard is unavailable, save the view to a file.
+Press `V` to select rows or `Ctrl+v` to select columns. Use `:'<,'>w` with a destination to write the selection. The range identifies the selection when you use `:` from Visual mode. Use `y` or `Y` to copy a selection, with `Y` including column headers when available. When the clipboard is unavailable, save the view to a file. `p` and `P` use the last grid copy. Copying text from a detail, comparison or summary, or with `:cli` or `:tomd`, clears that grid copy in both panes.
 
-Plain `:w` protects existing files, though it can update a destination established with `:saveas`. Use `:w!` for an intentional replacement. An Excel export creates one worksheet of values, omitting formulas, styles, and other sheets. Use a new workbook filename. ViTab protects native bioinformatics files from in-place export. Use TSV for a table view. Use `:bed write` and `:sam write` for native BED and SAM output.
+Plain `:w` protects existing files, though it can update a destination established with `:saveas`. Use `:w!` for an intentional replacement. An Excel export creates one worksheet of values, omitting formulas, styles, and other sheets. ViTab protects the original workbook even with `!`, so choose a different filename. It also protects native bioinformatics inputs from in-place export. Use TSV for a table view. Use `:bed write` and `:sam write` for native BED and SAM output.
+
+Use `ZZ` to close the current table.
+
+- With unsaved changes, `ZZ` saves to the default file set by `:saveas` before closing. With no default file, ViTab keeps the changes open.
+- With no changes to save, `ZZ` closes without writing. If you set a default file and ViTab cannot confirm the last save went there or the file is missing, the table stays open. Use `:q` to close or `:saveas new.tsv` to save another copy.
+
+A filtered view, hidden columns or a row range can overwrite a complete copy with a subset. ViTab stops before writing in this case, even with `:wq!`, `:x` or `ZZ`. Write the subset to a new path with `:w subset.tsv`. To intentionally replace a writable copy, run `:w! path.tsv` separately and check the result before quitting. Sorting, reordering all columns and explicitly deleting rows with `dd` still allow a complete save.
+
+When comparing two views of the same source, save to a separate path. If you use a symbolic link to an open or saved file, its gzip suffix must agree with the saved filename.
+
+If filters or column choices hide edits, `:w new.tsv` exports the chosen view and reports what remains unsaved. `:wq` stops before writing. Use `:clear` to remove filters and `_` to restore columns, then save the complete TSV or CSV. To keep only the exported subset, check the file and use `:q!` to discard the other changes.
+
+After changing row roles, include the new header fields and any records moved into the data section when saving. Use ordinary TSV, CSV or their gzip versions to preserve metadata and headerless tables. Reopen a headerless file with `-H`. If an Excel, Markdown or transposed export would omit edits, you can still export a new copy with `:w` or `:saveas` using the required format options. The edits remain unsaved, and even `:wq!` stops before writing.
 
 Batch exports use `-o`, which can replace an existing destination. A `.md` or `.markdown` path selects Markdown by extension and `.xlsx` writes a data-only workbook.
 
@@ -424,7 +566,7 @@ vitab "$book" --filter '$type == "gene"' --unpack attributes:gene,gene_biotype \
 
 ## Run a repeatable pipeline
 
-ViTab applies operations in the order you write them. Keep a column until the steps that use it are finished. This example matches the [bundled gene list](examples/genelist.txt) after extracting the name from `attributes`. It writes a Markdown table containing **RET**.
+ViTab applies operations in the order you write them. If a filter uses a column number such as `$2`, run it before a `--cut` that would change that position. This example matches the [bundled gene list](examples/genelist.txt) after extracting the name from `attributes`. It writes a Markdown table containing **RET**.
 
 ```bash
 vitab "$book" --sheet 1 \
@@ -470,10 +612,12 @@ The keys below apply in the main grid. A panel can assign a different action to 
 | Jump history | Ctrl+o goes back. Ctrl+i or Tab in Normal mode goes forward |
 | Scroll | `Ctrl+d` / `Ctrl+u` for a half page, `Ctrl+f` / `Ctrl+b` for a page, `zz` to center the current row |
 | Search and filter | `/` or `g/` to search, `n` / `N` for matches, `=` / `!` to keep or exclude a cell value, `F` to edit rules |
-| Edit or change the view | `dd` remove row, `x` remove column, `.` repeat last edit, `u` / `Ctrl+r` undo or redo, `C` select columns, `s` / `S` sort |
+| Edit and paste | `cw` replace, `i` edit, `o` insert a row, `p` paste, F2 open Vim |
+| Edit or change the view | `dw` clear cell, `dd` remove row, `-` hide column, `.` repeat, `u` / `Ctrl+r` undo or redo, `C` select columns, `s` / `S` sort |
 | Inspect and summarize | Enter for row detail, `K` for column statistics, `V` then Enter on two to six selected rows to compare |
-| Select and copy | `v` for a rectangle, `V` for rows, `Ctrl+v` for columns, Space to bookmark, `y` for the cell or selection, `Y` for the current row or a selection with headers |
-| Read a wide table | `:pin 1` freezes the first column, `:unpin` clears pins, `:set wrap` wraps long cells, `:set colwidth=40` adjusts width, `:transpose` swaps rows and columns |
+| Select and copy | `v` / `V` / `Ctrl+v` select blocks, rows or columns. `yw` / `yy` / `YY` copy cells, rows or columns. `Y` includes headers on a selection |
+| Navigate and review | `gf` open a path relative to the source file, `gd` go to definition, `gm` open bookmarks, `gr` / F5 refresh, `:diffself` review changes |
+| Read a wide table | `Shift+Space` or `g` then Space toggles pins, `:pin [N]` pins columns, `:unpin [N]` releases them, `:set wrap` wraps long cells, `:set colwidth=40` adjusts width, `:transpose` swaps rows and columns |
 | Adjust display | `:set theme=light` or `:set theme=dark`, `:set nonumber` to hide row numbers, `:set nobar` to hide inline bars, or `:set nosemantic` to turn off semantic colors |
 | Get help or leave | F1 or `:help` for searchable keys and commands, `q` to close a panel or remove a layer, `:q` to quit a saved view, `:q!` or `ZQ` to discard changes |
 
@@ -500,6 +644,7 @@ Completions can suggest columns and keys for supported text files and for small 
 | What you see | What to do |
 | --- | --- |
 | `vitab: command not found` | Install from the checkout and put Cargo's executable directory on your `PATH`, or run `./target/release/vitab` after a release build |
+| A new build still behaves like the old one | Use `command -v vitab` to check the path. Compare the build time and Git revision in `vitab --version` and `./target/release/vitab --version` |
 | Everything is in one column | Set the input delimiter with `-d comma`, `-d tab`, or another suitable preset |
 | The first line became a header | Reopen an ordinary text table with `-H` and refer to columns as `$1`, `$2`, and so on |
 | A column name is rejected | Confirm its spelling with `gc` or Tab. Use `${Column Name}` for headers that contain spaces or punctuation |

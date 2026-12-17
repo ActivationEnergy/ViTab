@@ -96,11 +96,8 @@ impl VcfHeaderDict {
                     conflicting,
                 });
             } else if tag.eq_ignore_ascii_case("FILTER") {
-                if let Some(desc) = find_attr(&attrs, "Description")
-                    && !desc.is_empty()
-                {
-                    dict.filter.insert(id, desc.to_string());
-                }
+                let desc = find_attr(&attrs, "Description").unwrap_or_default();
+                dict.filter.insert(id, desc.to_string());
             } else if tag.eq_ignore_ascii_case("ALT")
                 && let Some(desc) = find_attr(&attrs, "Description")
                 && !desc.is_empty()
@@ -140,16 +137,17 @@ impl VcfHeaderDict {
             return Some(
                 self.filter
                     .get("PASS")
+                    .filter(|s| !s.is_empty())
                     .cloned()
                     .unwrap_or_else(|| "All filters passed".to_string()),
             );
         }
         if !trimmed.contains(';') {
-            return self.filter.get(trimmed).cloned();
+            return self.filter.get(trimmed).filter(|s| !s.is_empty()).cloned();
         }
         let mut parts = Vec::new();
         for tok in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(desc) = self.filter.get(tok) {
+            if let Some(desc) = self.filter.get(tok).filter(|s| !s.is_empty()) {
                 parts.push(format!("{tok}: {desc}"));
             }
         }
@@ -232,6 +230,17 @@ fn find_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+/// Match a VCF declaration by its ID attribute, including quoted IDs or
+/// declarations where ID is not the first attribute.
+pub(crate) fn vcf_declares(line: &str, section: &str, id: &str) -> bool {
+    let Some((name, value)) = line.strip_prefix("##").and_then(|line| line.split_once('=')) else {
+        return false;
+    };
+    name.trim().eq_ignore_ascii_case(section)
+        && value.trim().strip_prefix('<').and_then(|v| v.strip_suffix('>'))
+            .is_some_and(|attrs| find_attr(&parse_angle_bracket_attrs(attrs), "ID") == Some(id))
 }
 
 fn format_thousands(n: u64) -> String {

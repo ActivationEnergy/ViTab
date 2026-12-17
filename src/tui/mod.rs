@@ -1,4 +1,8 @@
 pub(crate) mod chrome;
+mod analysis;
+mod cell_input;
+mod record_input;
+mod review;
 mod editor;
 pub mod ex;
 mod clipboard;
@@ -17,6 +21,9 @@ mod column_actions;
 mod file_diff_view;
 mod history_file;
 mod jump_list;
+mod navigation;
+mod archive;
+mod browser;
 pub(crate) mod stats_help_view;
 mod substitute;
 mod substitute_pattern;
@@ -36,7 +43,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -58,6 +68,7 @@ const DEFAULT_MAX_COL_WIDTH: usize = 24;
 const SCROLLOFF_ROWS: usize = 3;
 
 pub use editor::VimScope;
+pub use record_input::CellDraft;
 pub use file_diff_view::DiffPanel;
 
 /// High-level action returned by [`App::handle_key`] to the terminal event loop.
@@ -139,6 +150,7 @@ pub struct SearchState {
     pub(crate) options: SearchOptions,
     origin: (usize, usize),
     origin_scroll: (usize, usize),
+    origin_focus: TableFocus,
     pub history: Vec<String>,
     focus: search_prompt::Focus,
 }
@@ -171,6 +183,8 @@ pub struct LastSearch {
     pub forward: bool,
     pub scope: SearchScope,
     pub exact_cell: bool,
+    /// Physical field for a column search begun in ordinary orientation.
+    /// A transposed screen column crosses fields and therefore has no field ID.
     pub phys_col: Option<usize>,
     pub highlight_active: bool,
     pub(crate) options: SearchOptions,
@@ -180,6 +194,7 @@ pub struct LastSearch {
 pub const MAX_COMMAND_HISTORY: usize = 500;
 /// Maximum number of recent commands surfaced at the top of the empty `:` command palette.
 pub(crate) const RECENT_PALETTE_MAX: usize = 4;
+const MAX_COMPARE_ROWS: usize = 6;
 
 /// Active `:` Ex-command prompt state (expanded in Task 8).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -209,6 +224,8 @@ pub struct CommandState {
     pub saved_before_history_search: Option<(String, usize)>,
     /// Last execution error when a `:` command fails so the user can edit the draft in place.
     pub last_error: Option<String>,
+    // Only a command opened directly from Visual mode can resume its anchor.
+    visual_origin: Option<(u64, VisualAnchor)>,
 }
 
 impl CommandState {
@@ -576,12 +593,40 @@ impl RowCompareState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderEditState {
+    pub vis_col: usize,
+    pub phys_col: usize,
+    pub original: String,
+    // cw starts with a blank draft. Only actual input makes that blank intentional.
+    pristine_change: bool,
+    pub text: String,
+    pub cursor: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaLineEditKind {
+    Replace(usize),
+    InsertAt(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaLineEdit {
+    pub kind: MetaLineEditKind,
+    pub original: String,
+    // cw starts with a blank draft. Only actual input makes that blank intentional.
+    pristine_change: bool,
+    pub text: String,
+    pub cursor: usize,
+}
+
 /// Unified two-column Key / Value inspector modal for leading file header/comment lines
 /// (VCF `##...`, GFF/GTF `#...`, BED `browser`/`track`/`#...`, or TSV/CSV comment preambles).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaDetailState {
     row_role_control: Option<row_roles::RowRoleControl>,
     pub entries: Vec<crate::meta::MetaEntry>,
+    pub raw_indices: Vec<usize>,
     pub bio_format: BioFormat,
     pub raw_mode: bool,
     pub cursor: usize,
@@ -594,11 +639,22 @@ pub struct MetaDetailState {
     pre_search_cursor: Option<usize>,
     pub status_msg: Option<String>,
     pending_g: bool,
+    pending_d: bool,
+    pending_c: bool,
+    pub edit: Option<MetaLineEdit>,
 }
 
 impl MetaDetailState {
     pub fn pending_g(&self) -> bool {
         self.pending_g
+    }
+
+    pub fn pending_d(&self) -> bool {
+        self.pending_d
+    }
+
+    pub fn pending_c(&self) -> bool {
+        self.pending_c
     }
 }
 
@@ -610,15 +666,51 @@ pub struct HelpState {
     pub searching: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisualAnchor {
+    Line(VisualRow),
+    Block(VisualRow, usize),
+    Column(VisualRow, usize),
+}
+
+impl VisualAnchor {
+    fn mode(self) -> Mode {
+        match self {
+            Self::Line(anchor) => Mode::VisualLine { anchor },
+            Self::Block(anchor_row, anchor_col) => Mode::VisualBlock { anchor_row, anchor_col },
+            Self::Column(top, anchor_col) => Mode::VisualCol { anchor_col, top },
+        }
+    }
+}
+
+/// Unified vertical band coordinate across Meta, Header, and visible Data rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VisualRow {
+    Meta,
+    Header,
+    Data(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VisualSelection {
+    pub include_meta: bool,
+    pub include_header: bool,
+    pub data_rows: Option<(usize, usize)>,
+    pub cols: (usize, usize),
+    pub whole_rows: bool,
+}
+
 /// Current TUI interaction mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
     Normal,
-    VisualBlock { anchor: (usize, usize) },
-    VisualLine { anchor_row: usize },
-    VisualCol { anchor_col: usize },
+    VisualBlock { anchor_row: VisualRow, anchor_col: usize },
+    VisualLine { anchor: VisualRow },
+    VisualCol { anchor_col: usize, top: VisualRow },
     Search(SearchState),
     Command(CommandState),
+    CellEdit(Box<CellDraft>),
+    HeaderEdit(HeaderEditState),
     Substitute(Box<substitute::Confirmation>),
     RowDetail(RowDetailState),
     RowCompare(RowCompareState),
@@ -628,9 +720,17 @@ pub enum Mode {
     RestoreColumns(column_actions::RestoreColumns),
     SummaryModal(SummaryModalState),
     GroupModal(GroupModalState),
+    Analysis(Box<analysis::Panel>),
     ColJump(ColJumpState),
     SheetPicker(SheetPickerState),
+    Files(Box<browser::Browser>),
     Help(HelpState),
+}
+
+impl Mode {
+    fn is_visual(&self) -> bool {
+        matches!(self, Self::VisualLine { .. } | Self::VisualCol { .. } | Self::VisualBlock { .. })
+    }
 }
 
 type ColTopValuesCache = (u64, usize, Vec<(String, usize)>);
@@ -650,6 +750,36 @@ type CachedSearchMatcher = ((String, bool, SearchOptions), Arc<SearchMatcher>);
 type SubstituteDraft = (u64, String, Result<Option<Arc<substitute::Preview>>, String>);
 type SubstituteResult = (u64, Arc<substitute::Preview>, substitute::MatchSummary);
 
+/// A mark belongs to a physical record. Filters, fixed steps and explicit
+/// removals can each make a different subset of those marks unavailable.
+#[derive(Debug, Clone, Copy, Default)]
+struct BookmarkCounts {
+    total: usize,
+    visible: usize,
+    available: usize,
+    removed: usize,
+    snapshot: bool,
+}
+
+impl BookmarkCounts {
+    fn exclusions(self) -> String {
+        let filtered = self.available.saturating_sub(self.visible);
+        let outside = self.total.saturating_sub(self.available + self.removed);
+        let mut note = String::new();
+        if self.removed > 0 {
+            note.push_str(&format!(" · {} removed", self.removed));
+        }
+        if filtered > 0 {
+            note.push_str(&format!(" · {filtered} filtered"));
+        }
+        if outside > 0 {
+            let scope = if self.snapshot { "snapshot" } else { "fixed scope" };
+            note.push_str(&format!(" · {outside} outside {scope}"));
+        }
+        note
+    }
+}
+
 
 #[derive(Debug, Default)]
 pub(crate) struct ExLiveCaches {
@@ -660,11 +790,12 @@ pub(crate) struct ExLiveCaches {
     pub transposed_col_top_values: Option<ColTopValuesCache>,
     pub ext_file_cols: Option<ExtFileColsCache>,
     pub ext_excel_sheets: Option<(String, Vec<String>)>,
-    pub fs_dir: Option<(String, Vec<String>)>,
+    path_palette: Option<(String, usize, Arc<ex::ExArgPalette>)>,
+    pub fs_dir: Option<(String, Result<Vec<String>, String>)>,
     pub grep_preview: Option<(u64, String, usize, bool)>,
     substitute_draft: Option<SubstituteDraft>,
     substitute_result: Option<SubstituteResult>,
-    pub vis_bookmark_count: Option<(u64, usize, usize)>,
+    vis_bookmark_count: Option<(u64, BookmarkCounts)>,
     search_matcher: [Option<CachedSearchMatcher>; 2],
 }
 
@@ -673,6 +804,7 @@ impl ExLiveCaches {
         self.ext_file_cols = None;
         self.ext_excel_sheets = None;
         self.fs_dir = None;
+        self.path_palette = None;
         self.substitute_draft = None;
         self.substitute_result = None;
     }
@@ -693,6 +825,10 @@ pub enum TableFocus {
 /// Pure headless TUI state machine for ViTab.
 #[derive(Debug)]
 pub struct App {
+    review: Option<review::Review>,
+    review_opened: Arc<review::Checkpoint>,
+    review_saved: Option<Arc<review::Checkpoint>>,
+    review_saved_path: Option<PathBuf>,
     file_diff: Option<file_diff_view::DiffView>,
     comparison_member: bool,
     comparison_peer_path: Option<PathBuf>,
@@ -702,12 +838,15 @@ pub struct App {
     /// preserves `-d '\t'` for stdin rather than falling back to stdin auto-detection; F07).
     pub explicit_delimiter: bool,
     pub source_path: Option<PathBuf>,
+    member: Option<archive::Member>,
     source_label: Option<String>,
     pub source_bio_format: crate::table::BioFormat,
     /// Pre-formatted single-line summary of file metadata headers (`##...`), computed once on load.
     pub(crate) meta_banner_summary: String,
     pub save_target: Option<PathBuf>,
     pub(super) save_target_delimiter: Option<u8>,
+    pub(super) save_target_is_full: bool,
+    pub(super) save_target_bed: Option<crate::table::RowCoordinates>,
     pub excel_meta: Option<crate::excel::ExcelWorkbookMeta>,
     pub history: HistoryStack,
     pub cursor: (usize, usize),
@@ -715,7 +854,10 @@ pub struct App {
     pub viewport_rows: usize,
     pub viewport_cols: usize,
     pub mode: Mode,
+    help_return: Option<(Box<Mode>, Option<char>)>,
     pub status_msg: Option<String>,
+    /// The current selection action left a message while preserving its selection.
+    visual_feedback: bool,
     pub show_line_numbers: bool,
     pub max_col_width: usize,
     pub show_bars: bool,
@@ -738,6 +880,9 @@ pub struct App {
     /// Real list height of the active modal as last rendered (0 = not yet rendered).
     pub(crate) modal_list_rows: std::cell::Cell<usize>,
     pub last_search: Option<LastSearch>,
+    // Only a search begun on a field has a filterable column. A transposed
+    // screen column runs down one record, across multiple fields.
+    last_search_field: Option<crate::table::ColumnIdentity>,
     last_substitute_pattern: Option<substitute_pattern::Pattern>,
     last_table_edit: Option<TableEdit>,
     search_position: Option<SearchPosition>,
@@ -746,11 +891,16 @@ pub struct App {
     command_history_path: Option<PathBuf>,
     search_history_path: Option<PathBuf>,
     pub last_yanked: Option<String>,
+    grid_yank: Arc<std::sync::Mutex<Option<cell_input::GridYank>>>,
+    // Local to the table, unlike the register shared by comparison panes.
+    row_copy_owner: Arc<()>,
     yank_flash: Option<YankFlash>,
-    last_visual_scope: Option<(u64, ExportScope)>,
+    last_visual_scope: Option<(u64, ExportScope, VisualSelection)>,
     count_buf: String,
     pending_key: Option<char>,
     jump_list: jump_list::JumpList,
+    analysis_returns: Vec<analysis::ReturnToReport>,
+    files: navigation::FileTrail,
     background_previews: bool,
     filter_preview_revision: std::cell::Cell<u64>,
     search_preview_revision: u64,
@@ -786,7 +936,13 @@ impl App {
         let search_history = search_history_path.as_deref()
             .map(|path| history_file::load(path, history_file::Kind::Search))
             .unwrap_or_default();
+        let checkpoint = review::Checkpoint::capture(&table, history.current_view());
+        let review_saved_path = source_path.clone();
         Self {
+            review: None,
+            review_opened: checkpoint.clone(),
+            review_saved: Some(checkpoint),
+            review_saved_path,
             file_diff: None,
             comparison_member: false,
             comparison_peer_path: None,
@@ -794,11 +950,14 @@ impl App {
             load_opts,
             explicit_delimiter: false,
             source_path,
+            member: None,
             source_label: None,
             source_bio_format,
             meta_banner_summary,
             save_target: None,
             save_target_delimiter: None,
+            save_target_is_full: false,
+            save_target_bed: None,
             excel_meta: None,
             history,
             cursor: (0, 0),
@@ -806,6 +965,7 @@ impl App {
             viewport_rows: DEFAULT_VIEWPORT_ROWS,
             viewport_cols: DEFAULT_VIEWPORT_COLS,
             mode: Mode::Normal,
+            help_return: None,
             status_msg: None,
             show_line_numbers: true,
             max_col_width: DEFAULT_MAX_COL_WIDTH,
@@ -826,6 +986,7 @@ impl App {
             rendered_bar_columns: std::cell::RefCell::new(Vec::new()),
             modal_list_rows: std::cell::Cell::new(0),
             last_search: None,
+            last_search_field: None,
             last_substitute_pattern: None,
             last_table_edit: None,
             search_position: None,
@@ -834,11 +995,16 @@ impl App {
             command_history,
             command_history_path,
             last_yanked: None,
+            grid_yank: Default::default(),
+            row_copy_owner: Arc::new(()),
             yank_flash: None,
             last_visual_scope: None,
+            visual_feedback: false,
             count_buf: String::new(),
             pending_key: None,
             jump_list: jump_list::JumpList::default(),
+            analysis_returns: Vec::new(),
+            files: navigation::FileTrail::default(),
             background_previews: false,
             filter_preview_revision: std::cell::Cell::new(0),
             search_preview_revision: 0,
@@ -852,22 +1018,42 @@ impl App {
     }
 
     pub(crate) fn save_last_visual_scope(&mut self) {
-        self.last_visual_scope = self
-            .current_visual_export_scope()
-            .map(|scope| (self.view_epoch, scope));
+        self.last_visual_scope = self.current_visual_export_scope()
+            .zip(self.current_visual_selection())
+            .map(|(scope, selection)| (self.view_epoch, scope, selection));
     }
 
     pub(crate) fn last_visual_export_scope(&self) -> Option<ExportScope> {
         self.last_visual_scope
-            .and_then(|(epoch, scope)| (epoch == self.view_epoch).then_some(scope))
+            .and_then(|(epoch, scope, _)| (epoch == self.view_epoch).then_some(scope))
+    }
+
+    fn visual_command_selection(&self) -> Option<VisualSelection> {
+        self.current_visual_selection().or_else(|| {
+            self.last_visual_scope
+                .and_then(|(epoch, _, sel)| (epoch == self.view_epoch).then_some(sel))
+        })
+    }
+
+    fn require_visual_data(&self) -> Result<(), String> {
+        if self.visual_command_selection().is_some_and(|s| s.include_meta || s.include_header) {
+            return Err("Deselect header/metadata or specify data row numbers before editing".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visual_export_force_meta(&self, scope: ExportScope) -> bool {
+        self.current_visual_export_scope().or_else(|| self.last_visual_export_scope()) == Some(scope)
+            && self.visual_command_selection().is_some_and(|s| s.include_meta)
     }
 
     /// A content-only edit invalidates search caches while keeping compatible visual coordinates.
     fn advance_edit_epoch(&mut self, visual: Option<ExportScope>) {
+        let previous = self.view_epoch;
         self.view_epoch = self.view_epoch.wrapping_add(1);
-        if let Some(scope) = visual {
-            self.last_visual_scope = Some((self.view_epoch, scope));
-        }
+        self.last_visual_scope = self.last_visual_scope
+            .filter(|(epoch, scope, _)| *epoch == previous && Some(*scope) == visual)
+            .map(|(_, scope, selection)| (self.view_epoch, scope, selection));
     }
 
     fn same_visible_mapping(&self, other: &TableView) -> bool {
@@ -915,33 +1101,42 @@ impl App {
         &self.count_buf
     }
 
-    /// Returns the cached count of currently visible bookmarked rows, avoiding per-frame O(N) scans.
-    pub(crate) fn cached_visible_bookmark_count(&self) -> usize {
+    /// Count the rows available to :mw and gm separately. Fixed pipeline
+    /// steps and removed records restrict gm even after clearing filters.
+    fn bookmark_counts(&self) -> BookmarkCounts {
         let view = self.view();
-        let total_bm = view.bookmarked_rows.len();
-        if total_bm == 0 {
-            return 0;
+        let total = view.bookmarked_rows.len();
+        if total == 0 {
+            return BookmarkCounts::default();
         }
-        if view.row_indices.len() == self.table.num_rows() {
-            return total_bm;
-        }
+        if let Some((epoch, cached)) = self.ex_live_caches.borrow().vis_bookmark_count
+            && epoch == self.view_epoch && cached.total == total
         {
-            let caches = self.ex_live_caches.borrow();
-            if let Some((epoch, cached_total, vis_bm)) = caches.vis_bookmark_count
-                && epoch == self.view_epoch
-                && cached_total == total_bm
-            {
-                return vis_bm;
-            }
+            return cached;
         }
-        let vis_bm = view
-            .row_indices
-            .iter()
-            .filter(|r| view.bookmarked_rows.contains(r))
-            .count();
-        self.ex_live_caches.borrow_mut().vis_bookmark_count =
-            Some((self.view_epoch, total_bm, vis_bm));
-        vis_bm
+        let removed = view.bookmarked_rows.intersection(&view.removed_records).count();
+        let count = |rows: &[u32]| rows.iter().filter(|r| view.bookmarked_rows.contains(r)).count();
+        // Base IDs exclude explicit removals and fixed steps. The common
+        // unfiltered case needs no scan, even after dd on a large table.
+        let available = if view.base_row_indices.len() + view.removed_records.len() == self.table.num_rows() {
+            total.saturating_sub(removed)
+        } else {
+            count(&view.base_row_indices)
+        };
+        let visible = if view.row_indices.len() == view.base_row_indices.len() {
+            available
+        } else {
+            count(&view.row_indices)
+        };
+        let counts = BookmarkCounts {
+            total, visible, available, removed, snapshot: view.marked_parent.is_some(),
+        };
+        self.ex_live_caches.borrow_mut().vis_bookmark_count = Some((self.view_epoch, counts));
+        counts
+    }
+
+    pub(crate) fn cached_visible_bookmark_count(&self) -> usize {
+        self.bookmark_counts().visible
     }
 
     /// Visible list rows of the active modal (as last rendered), falling back to the main viewport.
@@ -1116,7 +1311,10 @@ impl App {
                 return cols.clone();
             }
         }
-        let cols = crate::expr::peek_external_file_columns(path, sheet, sheet_quoted);
+        let resolved = ex::paths::resolve(path);
+        let cols = resolved.to_str().map_or_else(Vec::new, |p| {
+            crate::expr::peek_external_file_columns(p, sheet, sheet_quoted)
+        });
         self.ex_live_caches.borrow_mut().ext_file_cols = Some((
             path.to_string(),
             sheet.map(str::to_string),
@@ -1126,29 +1324,8 @@ impl App {
         cols
     }
 
-    /// Returns cached filesystem entries matching `prefix` (caching the directory listing per `dir_part`).
     pub(crate) fn cached_fs_path_candidates(&self, prefix: &str) -> Vec<String> {
-        let (dir_part, file_prefix) = match prefix.rfind('/') {
-            Some(pos) => (&prefix[..=pos], &prefix[pos + 1..]),
-            None => ("", prefix),
-        };
-        let all_entries: Vec<String> = {
-            let mut caches = self.ex_live_caches.borrow_mut();
-            if let Some((ref cached_dir, ref entries)) = caches.fs_dir
-                && cached_dir == dir_part
-            {
-                entries.clone()
-            } else {
-                let fresh = ex::list_fs_path_candidates(dir_part);
-                caches.fs_dir = Some((dir_part.to_string(), fresh.clone()));
-                fresh
-            }
-        };
-        let needle = format!("{dir_part}{file_prefix}");
-        all_entries
-            .into_iter()
-            .filter(|entry| entry.starts_with(&needle))
-            .collect()
+        self.path_matches(prefix).unwrap_or_default()
     }
 
     /// Returns cached Excel sheet names for an external `@file` path (avoids re-parsing zip XML per frame).
@@ -1163,7 +1340,7 @@ impl App {
                     return sheets.clone();
                 }
             }
-            let sheets = crate::excel::list_sheets(std::path::Path::new(path)).unwrap_or_default();
+            let sheets = crate::excel::list_sheets(&ex::paths::resolve(path)).unwrap_or_default();
             self.ex_live_caches.borrow_mut().ext_excel_sheets =
                 Some((path.to_string(), sheets.clone()));
             sheets
@@ -1265,6 +1442,10 @@ impl App {
 
     /// Appends a non-drilldown filter expression, recomputing and recording a history snapshot.
     pub fn apply_filter_expr(&mut self, expr: String) -> Result<(), String> {
+        let expr = match ex::paths::normalize_filter_paths(&expr) {
+            Cow::Owned(mapped) => mapped,
+            Cow::Borrowed(_) => expr,
+        };
         let mut next_view = self.view().clone();
         let mut rules = next_view.filter_rules.clone();
         let preserves_existing_snaps = !expr.contains('@');
@@ -1289,15 +1470,10 @@ impl App {
     }
 
     fn push_view_with_label(&mut self, next_view: TableView, label: Option<String>) {
+        let headers = self.table.headers().is_some();
+        self.adjust_unpinned_start(self.view().visible_pins(headers), next_view.visible_pins(headers));
         self.history.set_current_cursor(self.cursor);
-        let extra_cols = self.table.snapshot_extra_columns();
-        if let Some(label) = label {
-            self.history
-                .push_with_extra_labeled(next_view, self.cursor, extra_cols, label);
-        } else {
-            self.history
-                .push_with_extra(next_view, self.cursor, extra_cols);
-        }
+        self.history.push_table_view(next_view, self.cursor, &self.table, label);
         self.view_epoch = self.view_epoch.wrapping_add(1);
         self.clamp_cursor_and_scroll();
         self.history.set_current_cursor(self.cursor);
@@ -1306,9 +1482,15 @@ impl App {
     fn replace_genomic_table(&mut self, table: DataTable, label: String) {
         self.history.set_current_cursor(self.cursor);
         self.history.push_replacement_buffer(
-            TableView::initial(&table), (0, 0), &self.table, &table, label,
+            TableView::initial(&table), (0, 0), &self.table, &table, crate::ops::BufferChange::Generated, label,
         );
         self.table = table;
+        self.last_table_edit = None;
+        self.last_search = None;
+        self.search_position = None;
+        self.last_visual_scope = None;
+        self.scroll_offset = (0, 0);
+        self.row_copy_owner = Arc::new(());
         self.refresh_file_metadata();
         self.table_focus = TableFocus::Data;
         self.cursor = (0, 0);
@@ -1337,6 +1519,13 @@ impl App {
 
     /// Returns the cell text at visible `(vis_row, vis_col)` coordinates, or `""` if out of range.
     pub fn visible_cell(&self, vis_row: usize, vis_col: usize) -> Cow<'_, str> {
+        if let Mode::Substitute(session) = &self.mode
+            && let Some(&row) = self.view().row_indices.get(vis_row)
+            && let Some(&col) = self.view().col_order.get(vis_col)
+            && let Some(value) = session.displayed(row as usize, col)
+        {
+            return Cow::Borrowed(value);
+        }
         visible_cell_of(&self.table, self.view(), vis_row, vis_col)
     }
 
@@ -1368,23 +1557,150 @@ impl App {
         }
     }
 
+    pub(crate) fn has_selectable_meta(&self) -> bool {
+        !self.view().transposed && self.table.has_meta_lines()
+    }
+
+    pub(crate) fn has_selectable_header(&self) -> bool {
+        !self.view().transposed
+            && !self.view().col_order.is_empty()
+            && self.table.headers().is_some()
+    }
+
+    pub(crate) fn current_visual_row(&self) -> Option<VisualRow> {
+        match self.table_focus {
+            TableFocus::MetaBanner if self.has_selectable_meta() => Some(VisualRow::Meta),
+            TableFocus::Header if self.has_selectable_header() => Some(VisualRow::Header),
+            TableFocus::Data => {
+                let (vis_rows, _) = self.visible_dims();
+                (vis_rows > 0).then(|| VisualRow::Data(self.cursor.0.min(vis_rows - 1)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn current_visual_selection(&self) -> Option<VisualSelection> {
+        let (vis_rows, vis_cols) = self.visible_dims();
+        let max_col = vis_cols.saturating_sub(1);
+        match self.mode {
+            Mode::VisualLine { anchor } => {
+                if vis_cols == 0 && !self.has_selectable_meta() {
+                    return None;
+                }
+                let cur = self.current_visual_row()?;
+                let lo = anchor.min(cur);
+                let hi = anchor.max(cur);
+                let include_meta = lo == VisualRow::Meta && self.has_selectable_meta();
+                let include_header =
+                    lo <= VisualRow::Header && hi >= VisualRow::Header && self.has_selectable_header();
+                let data_rows = if vis_rows > 0 && hi >= VisualRow::Data(0) {
+                    let r1 = match lo {
+                        VisualRow::Data(r) => r.min(vis_rows - 1),
+                        _ => 0,
+                    };
+                    let r2 = match hi {
+                        VisualRow::Data(r) => r.min(vis_rows - 1),
+                        _ => 0,
+                    };
+                    Some((r1, r2))
+                } else {
+                    None
+                };
+                if !include_meta && !include_header && data_rows.is_none() {
+                    return None;
+                }
+                Some(VisualSelection {
+                    include_meta,
+                    include_header,
+                    data_rows,
+                    cols: (0, max_col),
+                    whole_rows: true,
+                })
+            }
+            Mode::VisualBlock {
+                anchor_row,
+                anchor_col,
+            } => {
+                if vis_cols == 0 && !self.has_selectable_meta() {
+                    return None;
+                }
+                let cur = self.current_visual_row()?;
+                let lo = anchor_row.min(cur);
+                let hi = anchor_row.max(cur);
+                let include_meta = lo == VisualRow::Meta && self.has_selectable_meta();
+                let include_header =
+                    lo <= VisualRow::Header && hi >= VisualRow::Header && self.has_selectable_header();
+                let data_rows = if vis_rows > 0 && hi >= VisualRow::Data(0) {
+                    let r1 = match lo {
+                        VisualRow::Data(r) => r.min(vis_rows - 1),
+                        _ => 0,
+                    };
+                    let r2 = match hi {
+                        VisualRow::Data(r) => r.min(vis_rows - 1),
+                        _ => 0,
+                    };
+                    Some((r1, r2))
+                } else {
+                    None
+                };
+                if !include_meta && !include_header && data_rows.is_none() {
+                    return None;
+                }
+                let c1 = anchor_col.min(self.cursor.1).min(max_col);
+                let c2 = anchor_col.max(self.cursor.1).min(max_col);
+                Some(VisualSelection {
+                    include_meta,
+                    include_header,
+                    data_rows,
+                    cols: (c1, c2),
+                    whole_rows: false,
+                })
+            }
+            Mode::VisualCol { anchor_col, top } => {
+                if vis_cols == 0 {
+                    return None;
+                }
+                let c1 = anchor_col.min(self.cursor.1).min(max_col);
+                let c2 = anchor_col.max(self.cursor.1).min(max_col);
+                let include_meta = top == VisualRow::Meta && self.has_selectable_meta();
+                let include_header = top <= VisualRow::Header && self.has_selectable_header();
+                let data_rows = (vis_rows > 0).then(|| (0, vis_rows - 1));
+                if !include_meta && !include_header && data_rows.is_none() {
+                    return None;
+                }
+                Some(VisualSelection {
+                    include_meta,
+                    include_header,
+                    data_rows,
+                    cols: (c1, c2),
+                    whole_rows: false,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn visual_includes_meta(&self) -> bool {
+        self.current_visual_selection()
+            .is_some_and(|sel| sel.include_meta)
+    }
+
+    pub(crate) fn visual_includes_header(&self) -> Option<(usize, usize)> {
+        self.current_visual_selection()
+            .filter(|sel| sel.include_header)
+            .map(|sel| sel.cols)
+    }
+
+    pub(crate) fn visual_includes_front_matter(&self) -> bool {
+        self.current_visual_selection()
+            .is_some_and(|sel| sel.include_meta || sel.include_header)
+    }
+
     /// Returns sorted inclusive visible row range `(r1, r2)` when in a visual selection mode.
     pub fn visual_row_range(&self) -> Option<(usize, usize)> {
-        let (vis_rows, _) = self.visible_dims();
-        if vis_rows == 0 {
-            return None;
-        }
-        let max_row = vis_rows - 1;
         match self.mode {
-            Mode::VisualBlock { anchor } => {
-                let r1 = anchor.0.min(self.cursor.0).min(max_row);
-                let r2 = anchor.0.max(self.cursor.0).min(max_row);
-                Some((r1, r2))
-            }
-            Mode::VisualLine { anchor_row } => {
-                let r1 = anchor_row.min(self.cursor.0).min(max_row);
-                let r2 = anchor_row.max(self.cursor.0).min(max_row);
-                Some((r1, r2))
+            Mode::VisualBlock { .. } | Mode::VisualLine { .. } => {
+                self.current_visual_selection()?.data_rows
             }
             _ => None,
         }
@@ -1392,18 +1708,12 @@ impl App {
 
     /// Returns sorted inclusive `(r1, r2, c1, c2)` when in `Mode::VisualBlock`.
     pub fn visual_block_bounds(&self) -> Option<(usize, usize, usize, usize)> {
-        let (vis_rows, vis_cols) = self.visible_dims();
-        if vis_rows == 0 || vis_cols == 0 {
+        if !matches!(self.mode, Mode::VisualBlock { .. }) {
             return None;
         }
-        let Mode::VisualBlock { anchor } = self.mode else {
-            return None;
-        };
-        let r1 = anchor.0.min(self.cursor.0).min(vis_rows - 1);
-        let r2 = anchor.0.max(self.cursor.0).min(vis_rows - 1);
-        let c1 = anchor.1.min(self.cursor.1).min(vis_cols - 1);
-        let c2 = anchor.1.max(self.cursor.1).min(vis_cols - 1);
-        Some((r1, r2, c1, c2))
+        let sel = self.current_visual_selection()?;
+        let (r1, r2) = sel.data_rows?;
+        Some((r1, r2, sel.cols.0, sel.cols.1))
     }
 
     /// Returns sorted inclusive visible column range `(c1, c2)` when in `Mode::VisualCol` or `Mode::VisualBlock`.
@@ -1414,14 +1724,14 @@ impl App {
         }
         let max_col = vis_cols - 1;
         match self.mode {
-            Mode::VisualCol { anchor_col } => {
+            Mode::VisualCol { anchor_col, .. } => {
                 let c1 = anchor_col.min(self.cursor.1).min(max_col);
                 let c2 = anchor_col.max(self.cursor.1).min(max_col);
                 Some((c1, c2))
             }
-            Mode::VisualBlock { anchor } => {
-                let c1 = anchor.1.min(self.cursor.1).min(max_col);
-                let c2 = anchor.1.max(self.cursor.1).min(max_col);
+            Mode::VisualBlock { anchor_col, .. } => {
+                let c1 = anchor_col.min(self.cursor.1).min(max_col);
+                let c2 = anchor_col.max(self.cursor.1).min(max_col);
                 Some((c1, c2))
             }
             _ => None,
@@ -1429,23 +1739,26 @@ impl App {
     }
 
     pub(crate) fn current_visual_export_scope(&self) -> Option<ExportScope> {
-        match self.mode {
-            Mode::VisualBlock { .. } => self
-                .visual_block_bounds()
-                .map(|(r1, r2, c1, c2)| ExportScope::RectBlock { r1, r2, c1, c2 }),
-            Mode::VisualLine { .. } => self
-                .visual_row_range()
-                .map(|(r1, r2)| ExportScope::RowRange(r1, r2)),
-            Mode::VisualCol { .. } => {
-                let (vis_rows, _) = self.visible_dims();
-                self.visual_col_range()
-                    .map(|(c1, c2)| ExportScope::RectBlock {
-                        r1: 0,
-                        r2: vis_rows.saturating_sub(1),
-                        c1,
-                        c2,
-                    })
+        let sel = self.current_visual_selection()?;
+        match (self.mode.clone(), sel.data_rows) {
+            (Mode::VisualLine { .. }, Some((r1, r2))) => Some(ExportScope::RowRange(r1, r2)),
+            (Mode::VisualBlock { .. } | Mode::VisualCol { .. }, Some((r1, r2))) => {
+                Some(ExportScope::RectBlock {
+                    r1,
+                    r2,
+                    c1: sel.cols.0,
+                    c2: sel.cols.1,
+                })
             }
+            (
+                Mode::VisualLine { .. } | Mode::VisualBlock { .. } | Mode::VisualCol { .. },
+                None,
+            ) => Some(ExportScope::FrontMatterOnly {
+                include_meta: sel.include_meta,
+                include_header: sel.include_header,
+                c1: sel.cols.0,
+                c2: sel.cols.1,
+            }),
             _ => None,
         }
     }
@@ -1547,10 +1860,16 @@ impl App {
         } else {
             String::new()
         };
+        self.review_opened = review::Checkpoint::capture(&new_table, &initial_view);
+        self.review_saved = Some(self.review_opened.clone());
+        self.review_saved_path = self.source_path.clone();
         self.table = new_table;
+        self.row_copy_owner = Arc::new(());
         self.history = HistoryStack::new(initial_view, (0, 0));
         self.save_target = None;
         self.save_target_delimiter = None;
+        self.save_target_is_full = false;
+        self.save_target_bed = None;
         self.cursor = (0, 0);
         self.scroll_offset = (0, 0);
         self.table_focus = TableFocus::Data;
@@ -1565,6 +1884,7 @@ impl App {
         let idx1 = new_meta.active_index + 1;
         let total = new_meta.sheets.len();
         self.excel_meta = Some(new_meta);
+        self.analysis_returns.clear();
         self.status_msg = Some(format!("Switched to sheet '{sheet_name}' ({idx1}/{total})"));
         Ok(())
     }
@@ -1572,14 +1892,42 @@ impl App {
     /// Pops the most recently added active filter or drill-down layer strictly in LIFO order
     /// (undoable with `u`).
     pub fn pop_filter_or_drilldown(&mut self) -> bool {
+        let depth = self.history.drilldown_depth();
+        let origin = (depth > 0).then(|| self.history.drilldown_origin()).flatten();
+        let popped = self.pop_view_layer();
+        if popped && self.history.drilldown_depth() < depth && let Some(origin) = origin {
+            analysis::return_to_report(self, origin);
+        }
+        popped
+    }
+
+    fn pop_view_layer(&mut self) -> bool {
         let Some(pos) = self.view().filter_rules.iter().rposition(|r| r.enabled) else {
+            if let Some(parent) = self.view().marked_parent.clone() {
+                let mut view = parent.view.clone();
+                view.bookmarked_rows.clone_from(&self.view().bookmarked_rows);
+                if let Err(error) = view.recompute(&self.table) {
+                    self.status_msg = Some(error.to_string());
+                    return false;
+                }
+                let row = parent.record
+                    .and_then(|id| view.row_indices.iter().position(|&r| r == id))
+                    .unwrap_or(parent.cursor.0);
+                self.push_view_with_label(view, Some("Leave marked rows".into()));
+                self.history
+                    .restore_drilldown_meta(parent.parent_id, parent.drilldown_origin);
+                self.cursor = (row, parent.cursor.1);
+                self.clamp_cursor_and_scroll();
+                self.status_msg = Some("Returned from marked rows".into());
+                return true;
+            }
             let has_fixed_prefix = self
                 .view()
                 .cli_prefix_ops
                 .iter()
                 .any(|op| !matches!(op, crate::ops::PipelineOp::Transpose));
             self.status_msg = Some(if has_fixed_prefix {
-                "No editable filters to pop (fixed prefix steps still active; press u to undo)"
+                "No editable filters to pop (fixed prefix steps still active)"
                     .to_string()
             } else {
                 "At root view (use :q to quit)".to_string()
@@ -1600,6 +1948,7 @@ impl App {
         let mut next_view = self.view().clone();
         let mut rules = next_view.filter_rules.clone();
         rules.remove(pos);
+        next_view.suspended_filters.remove_rule(pos);
         match next_view.set_filter_rules_preserving_snapshots(&self.table, rules) {
             Ok(()) => {
                 self.push_view(next_view);
@@ -1609,6 +1958,102 @@ impl App {
             Err(err) => {
                 self.status_msg = Some(err.to_string());
                 false
+            }
+        }
+    }
+
+    /// Handles a complete bracketed paste in the focused pane and input mode.
+    pub fn paste_input(&mut self, text: &str) {
+        if self.file_diff.is_some() {
+            self.handle_file_diff_paste(text);
+            return;
+        }
+        if self.review.is_some() {
+            return;
+        }
+        match &mut self.mode {
+            Mode::Files(browser) => {
+                browser.paste(text);
+                return;
+            }
+            Mode::VisualBlock { .. } | Mode::VisualLine { .. } | Mode::VisualCol { .. }
+                if !text.is_empty() =>
+            {
+                self.reject_table_edit("Use Esc to leave the selection before terminal paste");
+                self.visual_feedback = true;
+                return;
+            }
+            Mode::Normal => {
+                self.put_terminal_grid(text);
+                return;
+            }
+            Mode::CellEdit(draft) => {
+                self.status_msg = draft.paste(text).err().map(str::to_owned);
+                return;
+            }
+            _ => {}
+        }
+        let mut text: String = text
+            .chars()
+            .filter_map(|ch| match ch {
+                '\r' | '\n' | '\t' => Some(' '),
+                ch if !crate::is_unsafe_terminal_char(ch) => Some(ch),
+                _ => None,
+            })
+            .collect();
+        if text.is_empty() {
+            return;
+        }
+        let active = self.active_table_mut();
+        let input_focused = match &mut active.mode {
+            Mode::Command(cmd) => {
+                if cmd.history_search {
+                    cmd.history_query
+                        .insert_str(cmd.history_query_cursor, &text);
+                    cmd.history_query_cursor += text.len();
+                    cmd.history_selected = 0;
+                } else {
+                    cmd.input.insert_str(cmd.cursor, &text);
+                    cmd.cursor += text.len();
+                    cmd.selected = 0;
+                    cmd.palette_navigated = false;
+                    cmd.last_error = None;
+                    cmd.clear_arg_complete();
+                    cmd.clear_history_nav();
+                    let (input, cursor) = (cmd.input.clone(), cmd.cursor);
+                    ex::live_palette(active, &input, cursor);
+                }
+                return;
+            }
+            Mode::Search(state) => state.focus.is_input(),
+            Mode::RowDetail(state) => state.search_active,
+            Mode::RowCompare(state) => state.search_active,
+            Mode::MetaDetail(state) => state.search_active || state.edit.is_some(),
+            Mode::HeaderEdit(_) => true,
+            Mode::FilterModal(state) => {
+                state.edit_mode == modals::FilterEditMode::Insert && !state.pending_insert_ctrl_r
+            }
+            Mode::CutModal(state) => {
+                if state.mode == CutModalMode::ChipPicker && !state.editing_spec {
+                    // A leading Space toggles the selected chip in keyboard mode.
+                    if state.chip_query.is_empty() {
+                        text.drain(..text.len() - text.trim_start().len());
+                    }
+                    true
+                } else {
+                    state.editing_spec || state.search_active || state.cmd_active
+                }
+            }
+            Mode::RestoreColumns(state) => state.searching,
+            Mode::SummaryModal(state) => state.search_active,
+            Mode::GroupModal(state) => state.search_active,
+            Mode::ColJump(_) | Mode::SheetPicker(_) => true,
+            Mode::Help(state) => state.searching,
+            _ => false,
+        };
+        if input_focused {
+            for ch in text.chars() {
+                self.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
             }
         }
     }
@@ -1623,6 +2068,75 @@ impl App {
             return self.handle_file_diff_key(key);
         }
 
+        let action = self.handle_table_key(key);
+        match action {
+            AppAction::Quit if self.close_linked_file() => AppAction::Continue,
+            AppAction::QuitAll { .. } if !self.comparison_member => AppAction::Quit,
+            _ => action,
+        }
+    }
+
+    fn handle_table_key(&mut self, key: KeyEvent) -> AppAction {
+        if self.review.is_some() {
+            return self.handle_review_key(key);
+        }
+
+        if matches!(self.mode, Mode::Files(_)) {
+            return browser::handle(self, key);
+        }
+
+        // Clear the previous action on input, not redraw. Repeated keys can
+        // produce identical feedback, so comparing message text is unreliable.
+        let was_visual = self.mode.is_visual();
+        if was_visual {
+            self.status_msg = None;
+            self.visual_feedback = false;
+        }
+
+        // Suspend the active editor without committing its draft or discarding its selection.
+        if key.code == KeyCode::F(1) && !matches!(self.mode, Mode::Normal | Mode::Help(_)) {
+            let topic = match &self.mode {
+                Mode::Command(cmd) if cmd.input.contains("diffsplit") => "diffsplit",
+                Mode::Command(_) => "complete",
+                Mode::FilterModal(_) => "Insert:",
+                Mode::CutModal(_) => "cut",
+                Mode::Substitute(_) => "replace",
+                Mode::CellEdit(_) | Mode::HeaderEdit(_) => "Cell edit",
+                Mode::Search(_) => "search",
+                Mode::RowDetail(_) => "Row Detail",
+                Mode::RowCompare(_) => "cmp",
+                Mode::MetaDetail(_) => "metadata",
+                Mode::RestoreColumns(_) => "restore",
+                Mode::SummaryModal(_) => "summary",
+                Mode::GroupModal(_) => "group",
+                Mode::Analysis(_) => "crosstab",
+                Mode::ColJump(_) => "jumper",
+                Mode::SheetPicker(_) => "Worksheet picker",
+                _ => "visual",
+            };
+            self.open_context_help(topic);
+            return AppAction::Continue;
+        }
+        if self.help_return.is_some() {
+            if matches!(&self.mode, Mode::Help(help) if !help.searching)
+                && (key.code == KeyCode::Esc
+                    || key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c' | 'C')))
+            {
+                self.mode = Mode::Normal;
+            } else {
+                self.handle_help_key(key);
+            }
+            if matches!(self.mode, Mode::Normal)
+                && let Some((old, pending)) = self.help_return.take()
+            {
+                self.mode = *old;
+                self.pending_key = pending;
+                self.modal_list_rows.set(0);
+            }
+            return AppAction::Continue;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
@@ -1634,6 +2148,23 @@ impl App {
                     session.restore_position(self);
                 }
                 self.status_msg = Some("Replacement cancelled".into());
+                return AppAction::Continue;
+            }
+            if matches!(self.mode, Mode::HeaderEdit(_)) {
+                self.mode = Mode::Normal;
+                self.table_focus = TableFocus::Header;
+                self.last_interrupt = None;
+                self.status_msg = Some("Rename cancelled".into());
+                self.clear_prefixes();
+                return AppAction::Continue;
+            }
+            if let Mode::MetaDetail(ref mut meta) = self.mode
+                && meta.edit.is_some()
+            {
+                meta.edit = None;
+                meta.status_msg = Some("Edit cancelled".into());
+                self.last_interrupt = None;
+                self.clear_prefixes();
                 return AppAction::Continue;
             }
             if matches!(self.mode, Mode::Normal)
@@ -1656,9 +2187,13 @@ impl App {
                 if let Mode::Search(state) = &self.mode {
                     self.cursor = state.origin;
                     self.scroll_offset = state.origin_scroll;
+                    self.table_focus = state.origin_focus;
+                } else if !matches!(self.mode, Mode::ColJump(_) | Mode::SheetPicker(_))
+                    && self.pending_key != Some('g')
+                {
+                    self.table_focus = TableFocus::Data;
                 }
                 self.mode = Mode::Normal;
-                self.table_focus = TableFocus::Data;
                 self.modal_list_rows.set(0);
                 self.last_interrupt = None;
                 self.status_msg = Some("Cancelled".into());
@@ -1668,16 +2203,44 @@ impl App {
         }
         self.last_interrupt = None;
 
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && let Some(forward) = jump_list::history_direction(key)
+            && (matches!(&self.mode, Mode::RowDetail(state) if !state.search_active)
+                || matches!(&self.mode, Mode::MetaDetail(state) if !state.search_active && state.edit.is_none()))
+        {
+            self.go_to_jump(forward);
+            // A failed jump leaves the inspector open, where a pending g
+            // would hide the result and consume the next key.
+            match &mut self.mode {
+                Mode::RowDetail(state) => {
+                    state.pending_g = false;
+                    state.status_msg.clone_from(&self.status_msg);
+                }
+                Mode::MetaDetail(state) => {
+                    state.pending_g = false;
+                    state.status_msg.clone_from(&self.status_msg);
+                }
+                _ => {}
+            }
+            return AppAction::Continue;
+        }
         let jump_origin = self.jump_origin_for_key(key);
         let jump_epoch = self.view_epoch;
         let prev_mode = std::mem::discriminant(&self.mode);
         let action = match self.mode {
+            Mode::Normal | Mode::VisualBlock { .. } | Mode::VisualLine { .. } | Mode::VisualCol { .. }
+                if key.code == KeyCode::F(2) && key.modifiers.is_empty() =>
+            {
+                self.handle_vim_key(key)
+            }
             Mode::Normal => self.handle_normal_key(key),
             Mode::VisualBlock { .. } | Mode::VisualLine { .. } | Mode::VisualCol { .. } => {
                 self.handle_visual_key(key)
             }
             Mode::Search(_) => self.handle_search_key(key),
             Mode::Command(_) => self.handle_command_key(key),
+            Mode::CellEdit(_) => self.handle_cell_editor_key(key),
+            Mode::HeaderEdit(_) => self.handle_header_edit_key(key),
             Mode::Substitute(_) => substitute::handle(self, key),
             Mode::RowDetail(_) => self.handle_row_detail_key(key),
             Mode::RowCompare(_) => self.handle_row_compare_key(key),
@@ -1687,27 +2250,125 @@ impl App {
             Mode::RestoreColumns(_) => self.handle_restore_columns(key),
             Mode::SummaryModal(_) => modals::handle_summary_modal_key(self, key),
             Mode::GroupModal(_) => modals::handle_group_modal_key(self, key),
+            Mode::Analysis(_) => analysis::handle(self, key),
             Mode::ColJump(_) => modals::handle_col_jump_key(self, key),
             Mode::SheetPicker(_) => modals::handle_sheet_picker_key(self, key),
+            Mode::Files(_) => unreachable!("handled before table shortcuts"),
             Mode::Help(_) => self.handle_help_key(key),
         };
         if std::mem::discriminant(&self.mode) != prev_mode {
             self.modal_list_rows.set(0);
         }
-        if self.view_epoch == jump_epoch && matches!(self.mode, Mode::Normal) {
+        if was_visual && self.mode.is_visual() && self.status_msg.is_some() {
+            self.clear_prefixes();
+            self.visual_feedback = true;
+        }
+        if let Mode::Command(cmd) = &self.mode
+            && !cmd.history_search
+            && ex::paths::owns_input(&cmd.input)
+        {
+            let input = cmd.arg_complete_prefix.as_deref().unwrap_or(&cmd.input);
+            let cursor = cmd.arg_complete_cursor.unwrap_or(cmd.cursor);
+            ex::live_palette(self, input, cursor);
+        }
+        if self.view_epoch == jump_epoch && matches!(self.mode, Mode::Normal | Mode::RowDetail(_) | Mode::MetaDetail(_)) {
             self.record_jump(jump_origin);
         }
         action
+    }
+
+    fn enter_visual_mode(&mut self, kind: char) {
+        self.clear_prefixes();
+        self.status_msg = None;
+        let (vis_rows, vis_cols) = self.visible_dims();
+        // Align focus when entering Visual from a synthetic headerless `$1/$2` header bar.
+        if self.table_focus == TableFocus::Header && !self.has_selectable_header() {
+            self.table_focus = if vis_rows > 0 {
+                TableFocus::Data
+            } else if self.has_visible_meta_banner() {
+                TableFocus::MetaBanner
+            } else {
+                TableFocus::Data
+            };
+        }
+        let Some(row) = self.current_visual_row() else {
+            self.status_msg = Some("No rows to select (press k for header/metadata)".into());
+            return;
+        };
+        if vis_cols == 0 && row != VisualRow::Meta {
+            self.status_msg = Some("No columns to select".into());
+            return;
+        }
+        match kind {
+            'C' => {
+                if vis_cols == 0 {
+                    self.status_msg = Some("No columns to select".into());
+                    return;
+                }
+                let top = match self.table_focus {
+                    TableFocus::MetaBanner if self.has_selectable_meta() => VisualRow::Meta,
+                    TableFocus::Header if self.has_selectable_header() => VisualRow::Header,
+                    _ => VisualRow::Data(0),
+                };
+                if vis_rows == 0 && top == VisualRow::Data(0) {
+                    self.status_msg =
+                        Some("No rows to select (press k for header/metadata)".into());
+                    return;
+                }
+                self.mode = Mode::VisualCol {
+                    anchor_col: self.cursor.1.min(vis_cols - 1),
+                    top,
+                };
+            }
+            'v' => {
+                self.mode = Mode::VisualBlock {
+                    anchor_row: row,
+                    anchor_col: self.cursor.1.min(vis_cols.saturating_sub(1)),
+                };
+            }
+            _ => {
+                self.mode = Mode::VisualLine { anchor: row };
+            }
+        }
+    }
+
+    fn reject_table_edit(&mut self, reason: &str) -> AppAction {
+        self.clear_prefixes();
+        // A failed change must not leave a destructive action armed for dot.
+        self.last_table_edit = None;
+        self.status_msg = Some(reason.into());
+        AppAction::Continue
     }
 
     fn handle_meta_banner_key(&mut self, key: KeyEvent) -> Option<AppAction> {
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('d' | '.' | 'x' | '-') if no_ctrl_alt => {
+            KeyCode::Char('v' | 'V') if ctrl_only => {
+                self.enter_visual_mode('C');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('v') if no_ctrl_alt => {
+                self.enter_visual_mode('v');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('V') if no_ctrl_alt => {
+                self.enter_visual_mode('V');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('d') if no_ctrl_alt => {
+                self.pending_key = Some('d');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('.' | 'x' | '-') if no_ctrl_alt => Some(
+                self.reject_table_edit("Use dd to delete metadata, or Enter to edit lines"),
+            ),
+            KeyCode::Esc if !self.count_buf.is_empty() => {
                 self.clear_prefixes();
-                self.status_msg = Some("Move to the table to edit".into());
+                self.status_msg = None;
                 Some(AppAction::Continue)
             }
             KeyCode::Enter | KeyCode::Char(' ') if no_ctrl_alt => {
@@ -1736,10 +2397,17 @@ impl App {
                 self.yank_file_meta_lines();
                 Some(AppAction::Continue)
             }
+            KeyCode::Char('g') if no_ctrl_alt => {
+                self.pending_key = Some('g');
+                Some(AppAction::Continue)
+            }
             KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
                 self.clear_prefixes();
                 Some(AppAction::Continue)
             }
+            _ if !self.count_buf.is_empty() => Some(
+                self.reject_table_edit("No count here · Enter to edit metadata lines"),
+            ),
             _ => {
                 self.table_focus = TableFocus::Data;
                 None
@@ -1751,17 +2419,33 @@ impl App {
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char(c @ '1'..='9') if no_ctrl_alt => {
-                if self.count_buf.len() < 9 {
-                    self.count_buf.push(c);
-                }
+            KeyCode::Char('v' | 'V') if ctrl_only => {
+                self.enter_visual_mode('C');
                 Some(AppAction::Continue)
             }
-            KeyCode::Char('0') if no_ctrl_alt && !self.count_buf.is_empty() => {
-                if self.count_buf.len() < 9 {
-                    self.count_buf.push('0');
-                }
+            KeyCode::Char('v') if no_ctrl_alt => {
+                self.enter_visual_mode('v');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('V') if no_ctrl_alt => {
+                self.enter_visual_mode('V');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('g') if no_ctrl_alt => {
+                self.pending_key = Some('g');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('m') if no_ctrl_alt => {
+                self.last_table_edit = None;
+                analysis::edit_command(self, true);
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char(' ') if no_ctrl_alt => {
+                self.clear_prefixes();
+                self.status_msg = Some("Use :pin to pin through this column · j then Space to mark a row".into());
                 Some(AppAction::Continue)
             }
             KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
@@ -1847,9 +2531,14 @@ impl App {
                 }
                 Some(AppAction::Continue)
             }
-            KeyCode::Char('y' | 'Y') if no_ctrl_alt => {
+            KeyCode::Char('y') if no_ctrl_alt => {
                 self.clear_prefixes();
                 self.yank_current_col_header();
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('Y') if no_ctrl_alt => {
+                self.clear_prefixes();
+                self.yank_visible_header_row();
                 Some(AppAction::Continue)
             }
             KeyCode::Char('s') if no_ctrl_alt => {
@@ -1862,15 +2551,20 @@ impl App {
                 self.toggle_smart_sort_cursor_col(true);
                 Some(AppAction::Continue)
             }
-            KeyCode::Char('-' | 'x') if no_ctrl_alt => {
-                let count = self.take_count().unwrap_or(1);
-                self.clear_prefixes();
-                self.apply_table_edit(TableEdit::RemoveColumns(count), self.cursor.1);
+            KeyCode::Char('-') if no_ctrl_alt => {
+                self.hide_current_column();
                 Some(AppAction::Continue)
             }
-            KeyCode::Char('d' | '.') if no_ctrl_alt => {
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace if no_ctrl_alt => {
+                Some(self.reject_table_edit("Use - to hide this column · _ restore"))
+            }
+            KeyCode::Char('d') if no_ctrl_alt => {
+                self.pending_key = Some('d');
+                Some(AppAction::Continue)
+            }
+            KeyCode::Char('.') if no_ctrl_alt => {
                 self.clear_prefixes();
-                self.status_msg = Some("Move to a data row for dd or .".into());
+                self.status_msg = Some("Move to a data row for .".into());
                 Some(AppAction::Continue)
             }
             KeyCode::Char('=' | 'F') if no_ctrl_alt => {
@@ -1905,25 +2599,44 @@ impl App {
         }
     }
 
+    // If the scrollable region began at the old boundary, the released
+    // columns should stay visible. Preserve a deliberately scrolled view.
+    fn adjust_unpinned_start(&self, before: usize, after: usize) {
+        if after < before && self.rendered_col_start.get() <= before {
+            self.rendered_col_start.set(after);
+        }
+    }
+
     fn traverse_history(&mut self, redo: bool) {
         self.clear_prefixes();
+        let old_pins = self.view().visible_pins(self.table.headers().is_some());
         let label = if redo { self.history.redo_label().unwrap_or("change") } else {
             self.history.current_label()
         }.to_owned();
         let old_layout = self.table.row_layout();
+        let old_front_matter = self.table.snapshot_front_matter();
         let visual = self.last_visual_export_scope().map(|scope| (scope, self.view().clone()));
         let old_storage = self.table.row_storage();
         let restored = if redo { self.history.redo(&mut self.table) } else {
             self.history.undo(&mut self.table)
         };
         if restored {
-            if old_layout != self.table.row_layout() || old_storage != self.table.row_storage() {
+            self.adjust_unpinned_start(old_pins, self.view().visible_pins(self.table.headers().is_some()));
+            if old_layout != self.table.row_layout()
+                || old_storage != self.table.row_storage()
+                || old_front_matter != self.table.snapshot_front_matter()
+            {
                 self.refresh_file_metadata();
-                self.table_focus = TableFocus::Data;
+                if old_layout != self.table.row_layout() || old_storage != self.table.row_storage() {
+                    self.table_focus = TableFocus::Data;
+                    self.last_table_edit = None;
+                    self.last_search_field = None;
+                }
             }
             let visual = visual.and_then(|(scope, view)| {
                 (old_layout == self.table.row_layout()
                     && old_storage == self.table.row_storage()
+                    && old_front_matter == self.table.snapshot_front_matter()
                     && self.same_visible_mapping(&view)).then_some(scope)
             });
             self.advance_edit_epoch(visual);
@@ -1939,20 +2652,101 @@ impl App {
         }
     }
 
-    fn handle_normal_key(&mut self, key: KeyEvent) -> AppAction {
-        if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
-            self.clear_prefixes();
-            if key.kind == KeyEventKind::Press {
-                match editor::check_buffer(self) {
-                    Ok(()) => return AppAction::EditInVim { scope: VimScope::View, line: None },
-                    Err(err) => self.status_msg = Some(err),
+    fn handle_vim_key(&mut self, key: KeyEvent) -> AppAction {
+        self.clear_prefixes();
+        if key.kind != KeyEventKind::Press {
+            return AppAction::Continue;
+        }
+        // Clear before validation or launching Vim: even a refused or cancelled
+        // edit must not leave the previous deletion armed.
+        self.last_table_edit = None;
+        if matches!(self.mode, Mode::Normal) {
+            return match editor::default_scope(self) {
+                Ok(scope) => AppAction::EditInVim { scope, line: None },
+                Err(err) => {
+                    self.status_msg = Some(err);
+                    AppAction::Continue
                 }
+            };
+        }
+        if self.visual_includes_front_matter() {
+            return self.reject_table_edit(
+                "Deselect header/metadata before launching external Vim on a selection",
+            );
+        }
+        match editor::check_buffer(self).and_then(|()| {
+            self.current_visual_export_scope().ok_or_else(|| "Select cells to edit".into())
+                .and_then(|scope| editor::selection_scope(self, scope))
+        }) {
+            Ok(scope) => AppAction::EditInVim { scope, line: None },
+            Err(err) => {
+                self.status_msg = Some(format!("Cannot edit Vim selection: {err}"));
+                AppAction::Continue
+            }
+        }
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) -> AppAction {
+        if key.code == KeyCode::F(5) && key.modifiers.is_empty() {
+            self.clear_prefixes();
+            if let Err(error) = self.refresh_view() {
+                self.status_msg = Some(error);
             }
             return AppAction::Continue;
         }
         if let Some(pending) = self.pending_key.take() {
-            self.table_focus = TableFocus::Data;
             return self.handle_pending_key(pending, key);
+        }
+        if key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::SHIFT
+            && self.table_focus != TableFocus::MetaBanner
+        {
+            if key.kind == KeyEventKind::Press {
+                ex::toggle_pin(self);
+            }
+            return AppAction::Continue;
+        }
+        if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            // Ex needs the original focus to distinguish a relative address
+            // from an explicit record number, including during live preview.
+            if key.code == KeyCode::Char(':') {
+                self.clear_prefixes();
+                self.ex_live_caches.borrow_mut().clear_io_caches();
+                self.mode = Mode::Command(CommandState::default());
+                return AppAction::Continue;
+            }
+            // Parse counts before a header or banner fallback can switch to Data.
+            if matches!(key.code, KeyCode::Char('1'..='9'))
+                || (key.code == KeyCode::Char('0') && !self.count_buf.is_empty())
+            {
+                return self.try_handle_motion_key(key).unwrap_or(AppAction::Continue);
+            }
+            if !self.count_buf.is_empty() && self.table_focus != TableFocus::Data
+                && matches!(key.code, KeyCode::Char('p' | 'P' | 'i' | 'I' | 'a' | 'o' | 'O' | '.'))
+            {
+                return self.reject_table_edit("No counted edits on header or metadata · move to data first");
+            }
+            match key.code {
+                KeyCode::Char(action @ ('i' | 'I' | 'a'))
+                    if self.table_focus == TableFocus::Header =>
+                {
+                    self.start_header_edit(action);
+                    return AppAction::Continue;
+                }
+                KeyCode::Char(action @ ('i' | 'I' | 'a' | 'o' | 'O')) => {
+                    self.start_record(action, false);
+                    return AppAction::Continue;
+                }
+                KeyCode::Char('c') => {
+                    self.pending_key = Some('c');
+                    return AppAction::Continue;
+                }
+                KeyCode::Char('p' | 'P') => {
+                    self.last_table_edit = None;
+                    self.put_grid_yank(key.code == KeyCode::Char('P'));
+                    return AppAction::Continue;
+                }
+                _ => {}
+            }
         }
         if let Some(forward) = jump_list::history_direction(key) {
             self.go_to_jump(forward);
@@ -1994,30 +2788,17 @@ impl App {
                 self.traverse_history(false);
             }
             KeyCode::Char('v' | 'V') if ctrl_only => {
-                self.clear_prefixes();
-                self.status_msg = None;
-                self.mode = Mode::VisualCol {
-                    anchor_col: self.cursor.1,
-                };
+                self.enter_visual_mode('C');
             }
             KeyCode::Char('v') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.status_msg = None;
-                self.mode = Mode::VisualBlock {
-                    anchor: self.cursor,
-                };
+                self.enter_visual_mode('v');
             }
             KeyCode::Char('V') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.status_msg = None;
-                self.mode = Mode::VisualLine {
-                    anchor_row: self.cursor.0,
-                };
+                self.enter_visual_mode('V');
             }
-            KeyCode::Char('-' | 'x') if no_ctrl_alt => {
-                let count = self.take_count().unwrap_or(1);
-                self.clear_prefixes();
-                self.apply_table_edit(TableEdit::RemoveColumns(count), self.cursor.1);
+            KeyCode::Char('-') if no_ctrl_alt => self.hide_current_column(),
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace if no_ctrl_alt => {
+                return self.reject_table_edit("dw clear cell · - hide column");
             }
             KeyCode::Char('.') if no_ctrl_alt => {
                 self.repeat_last_table_edit();
@@ -2060,11 +2841,6 @@ impl App {
             KeyCode::Char('N') if no_ctrl_alt => {
                 self.clear_prefixes();
                 self.repeat_last_search(true);
-            }
-            KeyCode::Char(':') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.ex_live_caches.borrow_mut().clear_io_caches();
-                self.mode = Mode::Command(CommandState::default());
             }
             KeyCode::Char('F') if no_ctrl_alt => {
                 self.clear_prefixes();
@@ -2114,13 +2890,8 @@ impl App {
                 self.clear_prefixes();
                 self.toggle_smart_sort_cursor_col(true);
             }
-            KeyCode::Char('y') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.yank_current_cell();
-            }
-            KeyCode::Char('Y') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.yank_current_row();
+            KeyCode::Char(prefix @ ('y' | 'Y')) if no_ctrl_alt => {
+                self.pending_key = Some(prefix);
             }
             KeyCode::Char(prefix @ ('[' | ']')) if no_ctrl_alt => {
                 self.pending_key = Some(prefix);
@@ -2145,27 +2916,35 @@ impl App {
         AppAction::Continue
     }
 
+    fn open_visual_command(&mut self, prefix: &str) {
+        let anchor = match self.mode {
+            Mode::VisualLine { anchor } => VisualAnchor::Line(anchor),
+            Mode::VisualBlock { anchor_row, anchor_col } => VisualAnchor::Block(anchor_row, anchor_col),
+            Mode::VisualCol { top, anchor_col } => VisualAnchor::Column(top, anchor_col),
+            _ => return,
+        };
+        self.ex_live_caches.borrow_mut().clear_io_caches();
+        self.save_last_visual_scope();
+        self.mode = Mode::Command(CommandState {
+            visual_origin: Some((self.view_epoch, anchor)),
+            cursor: prefix.len(),
+            input: prefix.to_owned(),
+            ..CommandState::default()
+        });
+    }
+
     fn handle_visual_key(&mut self, key: KeyEvent) -> AppAction {
-        if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
-            self.clear_prefixes();
-            if key.kind == KeyEventKind::Press {
-                match editor::check_buffer(self).and_then(|()| {
-                    self.current_visual_export_scope().ok_or_else(|| "Select cells to edit".into())
-                }) {
-                    Ok(scope) => return AppAction::EditInVim {
-                        scope: VimScope::Selection(scope),
-                        line: None,
-                    },
-                    Err(err) => self.status_msg = Some(format!("Cannot edit Vim selection: {err}")),
-                }
-            }
-            return AppAction::Continue;
-        }
         if let Some(pending) = self.pending_key.take() {
             return self.handle_pending_key(pending, key);
         }
 
+        let row = self.cursor.0;
         if let Some(action) = self.try_handle_motion_key(key) {
+            // Switching from a mixed V/v selection to column mode preserves
+            // its top until a vertical motion moves within the data.
+            if self.cursor.0 != row && self.table_focus == TableFocus::Data {
+                self.set_vertical_focus(TableFocus::Data);
+            }
             return action;
         }
 
@@ -2175,7 +2954,33 @@ impl App {
         let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
 
+        // A rejected visual change must not fall back to a prior dd when
+        // the user leaves the selection and tries to repeat the change.
+        if (no_ctrl_alt && matches!(key.code, KeyCode::Char('m' | 'i' | 'c' | 'd' | 'x' | '-' | 'p' | 'o')))
+            || (ctrl_only && matches!(key.code, KeyCode::Char('e' | 'E' | 'y' | 'Y')))
+        {
+            self.last_table_edit = None;
+        }
+
         match key.code {
+            KeyCode::Char('m') if no_ctrl_alt => {
+                if self.visual_includes_front_matter() {
+                    self.status_msg =
+                        Some("Deselect header/metadata before mutating cells".into());
+                } else {
+                    analysis::edit_command(self, false);
+                }
+            }
+            KeyCode::Char('i') if no_ctrl_alt && matches!(self.mode, Mode::VisualBlock { .. }) => {
+                if self.visual_includes_front_matter() {
+                    self.status_msg = Some(
+                        "Move selection to data rows to edit cells (or use i on header / Enter on metadata)"
+                            .into(),
+                    );
+                } else {
+                    self.start_record('i', false);
+                }
+            }
             KeyCode::Esc if no_ctrl_alt && !self.count_buf.is_empty() => {
                 self.count_buf.clear();
             }
@@ -2186,60 +2991,127 @@ impl App {
             }
             KeyCode::Char('v' | 'V') if ctrl_only => {
                 self.clear_prefixes();
+                self.status_msg = None;
+                if !matches!(self.mode, Mode::VisualCol { .. }) && self.visible_dims().1 == 0 {
+                    self.status_msg = Some("No columns to select".into());
+                    return AppAction::Continue;
+                }
+                let top = self
+                    .current_visual_selection()
+                    .map(|sel| {
+                        if sel.include_meta {
+                            VisualRow::Meta
+                        } else if sel.include_header {
+                            VisualRow::Header
+                        } else {
+                            VisualRow::Data(0)
+                        }
+                    })
+                    .unwrap_or(VisualRow::Data(0));
+                if !matches!(self.mode, Mode::VisualCol { .. })
+                    && self.visible_dims().0 == 0
+                    && top == VisualRow::Data(0)
+                {
+                    self.status_msg = Some("No rows to select".into());
+                    return AppAction::Continue;
+                }
                 self.mode = match self.mode {
                     Mode::VisualCol { .. } => {
                         self.save_last_visual_scope();
                         Mode::Normal
                     }
-                    Mode::VisualBlock { anchor } => Mode::VisualCol {
-                        anchor_col: anchor.1,
-                    },
+                    Mode::VisualBlock { anchor_col, .. } => Mode::VisualCol { anchor_col, top },
                     Mode::VisualLine { .. } => Mode::VisualCol {
                         anchor_col: self.cursor.1,
+                        top,
                     },
                     _ => Mode::Normal,
                 };
             }
             KeyCode::Char('v') if no_ctrl_alt => {
                 self.clear_prefixes();
+                self.status_msg = None;
                 self.mode = match self.mode {
                     Mode::VisualBlock { .. } => {
                         self.save_last_visual_scope();
                         Mode::Normal
                     }
-                    Mode::VisualLine { anchor_row } => Mode::VisualBlock {
-                        anchor: (anchor_row, self.cursor.1),
+                    Mode::VisualLine { anchor } => Mode::VisualBlock {
+                        anchor_row: anchor,
+                        anchor_col: self.cursor.1,
                     },
-                    Mode::VisualCol { anchor_col } => Mode::VisualBlock {
-                        anchor: (self.cursor.0, anchor_col),
+                    Mode::VisualCol { anchor_col, top } => Mode::VisualBlock {
+                        anchor_row: top,
+                        anchor_col,
                     },
                     _ => Mode::Normal,
                 };
             }
             KeyCode::Char('V') if no_ctrl_alt => {
                 self.clear_prefixes();
+                self.status_msg = None;
                 self.mode = match self.mode {
                     Mode::VisualLine { .. } => {
                         self.save_last_visual_scope();
                         Mode::Normal
                     }
-                    Mode::VisualBlock { anchor } => Mode::VisualLine {
-                        anchor_row: anchor.0,
-                    },
-                    Mode::VisualCol { .. } => Mode::VisualLine {
-                        anchor_row: self.cursor.0,
-                    },
+                    Mode::VisualBlock { anchor_row, .. } => Mode::VisualLine { anchor: anchor_row },
+                    Mode::VisualCol { top, .. } => Mode::VisualLine { anchor: top },
                     _ => Mode::Normal,
                 };
             }
             KeyCode::Char(c @ ('d' | 'x' | '-')) if no_ctrl_alt => {
                 self.remove_visual_selection(c);
             }
+            KeyCode::Char('p') if no_ctrl_alt && matches!(self.mode, Mode::VisualLine { .. } | Mode::VisualBlock { .. }) => {
+                if self.visual_includes_front_matter() {
+                    self.status_msg =
+                        Some("Deselect header/metadata before pasting into data cells".into());
+                } else {
+                    self.put_grid_yank(false);
+                }
+            }
+            KeyCode::Char('c') if no_ctrl_alt => {
+                if self.visual_includes_front_matter() {
+                    self.status_msg = Some(
+                        "Deselect header/metadata before filling cells (or use i/cw on header)"
+                            .into(),
+                    );
+                } else {
+                    self.change_visual_selection();
+                }
+            }
+            KeyCode::Char('y' | 'Y') if ctrl_only => {
+                if self.visual_includes_front_matter() {
+                    self.status_msg =
+                        Some("Deselect header/metadata before filling from adjacent rows".into());
+                } else {
+                    self.fill_visual_selection(true);
+                }
+            }
+            KeyCode::Char('e' | 'E') if ctrl_only => {
+                if self.visual_includes_front_matter() {
+                    self.status_msg =
+                        Some("Deselect header/metadata before filling from adjacent rows".into());
+                } else {
+                    self.fill_visual_selection(false);
+                }
+            }
             KeyCode::Char(' ') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.save_last_visual_scope();
-                self.toggle_visual_bookmarks();
-                self.mode = Mode::Normal;
+                if matches!(self.mode, Mode::VisualCol { .. }) {
+                    self.status_msg = Some("Use :pin for leading columns · V then Space to mark rows".into());
+                } else if self.view().transposed {
+                    self.clear_prefixes();
+                    self.status_msg = Some("Use Esc then :transpose to select and mark records".into());
+                } else if self.visual_includes_front_matter() {
+                    self.status_msg =
+                        Some("Deselect header/metadata before bookmarking data rows".into());
+                } else {
+                    self.clear_prefixes();
+                    self.save_last_visual_scope();
+                    self.toggle_visual_bookmarks();
+                    self.mode = Mode::Normal;
+                }
             }
             KeyCode::Char('y') if no_ctrl_alt => {
                 self.clear_prefixes();
@@ -2255,53 +3127,60 @@ impl App {
             }
             KeyCode::Char('o') if no_ctrl_alt && matches!(self.mode, Mode::VisualCol { .. }) => {
                 self.clear_prefixes();
+                if self.visual_includes_meta() {
+                    self.status_msg = Some("Deselect metadata (j) before keeping columns".into());
+                    return AppAction::Continue;
+                }
                 self.save_last_visual_scope();
                 self.keep_only_visual_cols();
-                self.mode = Mode::Normal;
             }
             KeyCode::Enter if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.save_last_visual_scope();
-                if matches!(self.mode, Mode::VisualLine { .. }) {
-                    if self.view().transposed {
-                        self.mode = Mode::Normal;
-                        self.open_row_detail();
-                    } else if let Some((r1, r2)) = self.visual_row_range() {
-                        let selected: Vec<(usize, u32)> = (r1..=r2)
-                            .filter_map(|vis_idx| {
-                                self.view()
-                                    .row_indices
-                                    .get(vis_idx)
-                                    .copied()
-                                    .map(|phys| (vis_idx, phys))
-                            })
-                            .take(6)
-                            .collect();
-                        if selected.len() >= 2 {
-                            self.open_row_compare_for(selected);
-                        } else {
+                if self.visual_includes_front_matter() {
+                    self.status_msg =
+                        Some("Deselect header/metadata before opening row comparison".into());
+                } else {
+                    self.clear_prefixes();
+                    if !self.view().transposed
+                        && matches!(self.mode, Mode::VisualLine { .. })
+                        && let Some((first, last)) = self.visual_row_range()
+                        && let Err(message) = Self::check_compare_limit(last - first + 1)
+                    {
+                        self.status_msg = Some(message);
+                        return AppAction::Continue;
+                    }
+                    self.save_last_visual_scope();
+                    if matches!(self.mode, Mode::VisualLine { .. }) {
+                        if self.view().transposed {
                             self.mode = Mode::Normal;
                             self.open_row_detail();
+                        } else if let Some((r1, r2)) = self.visual_row_range() {
+                            let selected: Vec<(usize, u32)> = (r1..=r2)
+                                .filter_map(|vis_idx| {
+                                    self.view()
+                                        .row_indices
+                                        .get(vis_idx)
+                                        .copied()
+                                        .map(|phys| (vis_idx, phys))
+                                })
+                                .collect();
+                            if selected.len() >= 2 {
+                                self.open_row_compare_for(selected);
+                            } else {
+                                self.mode = Mode::Normal;
+                                self.open_row_detail();
+                            }
+                        } else {
+                            self.mode = Mode::Normal;
                         }
                     } else {
                         self.mode = Mode::Normal;
+                        self.open_row_detail();
                     }
-                } else {
-                    self.mode = Mode::Normal;
-                    self.open_row_detail();
                 }
             }
             KeyCode::Char(':') if no_ctrl_alt => {
                 self.clear_prefixes();
-                self.ex_live_caches.borrow_mut().clear_io_caches();
-                self.save_last_visual_scope();
-                let prefix = "'<,'>".to_string();
-                let len = prefix.len();
-                self.mode = Mode::Command(CommandState {
-                    input: prefix,
-                    cursor: len,
-                    ..CommandState::default()
-                });
+                self.open_visual_command("'<,'>");
             }
             _ => {
                 self.clear_prefixes();
@@ -2309,6 +3188,60 @@ impl App {
         }
 
         AppAction::Continue
+    }
+
+    // ZZ closes the current table. Only a changed export revision requests a write.
+    fn save_if_changed_and_quit(&mut self) -> AppAction {
+        let changed = self.history.has_unsaved_export();
+        let Some(target) = self.save_target.as_deref() else {
+            if !changed {
+                return AppAction::Quit;
+            }
+            self.status_msg = Some(
+                "Unsaved changes: refusing to overwrite source — use :saveas <file>, :w! to overwrite, or ZQ to quit"
+                    .into(),
+            );
+            return AppAction::Continue;
+        };
+
+        if !changed {
+            // :w can save elsewhere without moving the default. A freshly
+            // opened VCF export inherits the default as its own source.
+            let saved = self.history.saved_edit_target().or_else(|| {
+                self.source_path.as_deref().filter(|_| self.save_target_is_full)
+            });
+            // Do not normalize a missing alias lexically: link/../file may
+            // refer to a different directory from the default copy.
+            let saved_here = saved.is_some_and(|path| {
+                path == target || matches!(
+                    (path.canonicalize(), target.canonicalize()),
+                    (Ok(last), Ok(default)) if last == default
+                )
+            });
+            let reason = if !target.is_file() {
+                "Default save file unavailable"
+            } else if saved_here {
+                return AppAction::Quit;
+            } else if self.save_target_is_full {
+                "Cannot confirm last save to default full copy"
+            } else {
+                "Cannot confirm last save to default file"
+            };
+            self.status_msg = Some(format!("{reason} · :saveas <file> or :q to close"));
+            return AppAction::Continue;
+        }
+
+        let target = target.to_path_buf();
+        match ex::write_target_with_policy(self, &target, ExportScope::AllVisible, false, "wq", None) {
+            Ok(msg) => {
+                self.status_msg = Some(msg);
+                AppAction::Quit
+            }
+            Err(err) => {
+                self.status_msg = Some(err);
+                AppAction::Continue
+            }
+        }
     }
 
     fn handle_pending_key(&mut self, pending: char, key: KeyEvent) -> AppAction {
@@ -2320,9 +3253,14 @@ impl App {
                 let count = self.take_count();
                 let (vis_rows, _) = self.visible_dims();
                 if vis_rows > 0 {
+                    self.set_vertical_focus(TableFocus::Data);
                     let target = count.map_or(0, |n| n.saturating_sub(1)).min(vis_rows - 1);
                     self.cursor.0 = target;
                     self.clamp_cursor_and_scroll();
+                } else if self.has_visible_meta_banner() {
+                    self.set_vertical_focus(TableFocus::MetaBanner);
+                } else if self.has_selectable_header() {
+                    self.set_vertical_focus(TableFocus::Header);
                 }
                 self.status_msg = None;
             }
@@ -2332,9 +3270,25 @@ impl App {
                 self.clear_prefixes();
                 self.open_row_detail();
             }
+            ('g', KeyCode::Char(' ')) if no_ctrl_alt && matches!(self.mode, Mode::Normal)
+                && self.table_focus != TableFocus::MetaBanner =>
+            {
+                ex::toggle_pin(self);
+            }
             ('g', KeyCode::Char('c')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
                 self.count_buf.clear();
                 self.open_col_jump_modal();
+            }
+            ('g', KeyCode::Char('m' | 'r')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
+                self.clear_prefixes();
+                let result = if key.code == KeyCode::Char('m') {
+                    self.open_marked_rows()
+                } else {
+                    self.refresh_view()
+                };
+                if let Err(error) = result {
+                    self.status_msg = Some(error);
+                }
             }
             ('g', KeyCode::Char('s')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
                 self.count_buf.clear();
@@ -2356,7 +3310,15 @@ impl App {
                 self.count_buf.clear();
                 self.apply_last_search_filter(true);
             }
-            ('g', KeyCode::Char('F' | 'f')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
+            ('g', KeyCode::Char('f')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
+                self.clear_prefixes();
+                self.open_cell_file();
+            }
+            ('g', KeyCode::Char('d')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
+                self.clear_prefixes();
+                self.go_to_definition();
+            }
+            ('g', KeyCode::Char('F')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
                 self.count_buf.clear();
                 self.escalate_last_search_to_filter();
             }
@@ -2383,9 +3345,45 @@ impl App {
                 self.count_buf.clear();
                 self.jump_bookmark(false);
             }
+            ('c', KeyCode::Char('w')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
+                if self.table_focus == TableFocus::MetaBanner {
+                    return self.reject_table_edit("Use Enter to edit metadata lines");
+                }
+                if !self.count_buf.is_empty() {
+                    return self.reject_table_edit("Select cells with v, then c to change");
+                }
+                if self.table_focus == TableFocus::Header {
+                    self.start_header_edit('c');
+                } else {
+                    self.start_record('c', false);
+                }
+            }
             ('d', KeyCode::Char('d')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
+                self.last_table_edit = None;
+                if !self.count_buf.is_empty() && self.table_focus != TableFocus::Data {
+                    return self.reject_table_edit("No count for dd on header or metadata · V to select rows");
+                }
                 let count = self.take_count().unwrap_or(1);
-                self.apply_table_edit(TableEdit::RemoveRows(count), self.cursor.0);
+                match self.table_focus {
+                    TableFocus::MetaBanner => self.delete_front_matter_and_rows(true, false, None),
+                    TableFocus::Header => {
+                        if self.table.headers().is_some() {
+                            self.delete_front_matter_and_rows(false, true, None);
+                        } else {
+                            self.status_msg = Some("No header row to delete".into());
+                        }
+                    }
+                    TableFocus::Data => self.remove_rows(self.cursor.0, count),
+                }
+            }
+            ('d', KeyCode::Char('w')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
+                self.clear_current_cell();
+            }
+            ('y', KeyCode::Char('g')) if no_ctrl_alt && self.count_buf.is_empty() => {
+                self.pending_key = Some('G');
+            }
+            ('y' | 'Y' | 'G', KeyCode::Char(motion)) if no_ctrl_alt => {
+                self.yank_motion(pending, motion);
             }
             ('Z', KeyCode::Char('Q')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
                 self.count_buf.clear();
@@ -2393,38 +3391,25 @@ impl App {
             }
             ('Z', KeyCode::Char('Z')) if no_ctrl_alt && matches!(self.mode, Mode::Normal) => {
                 self.count_buf.clear();
-                if let Some(target) = self.save_target.clone() {
-                    match ex::write_target_with_policy(
-                        self,
-                        &target,
-                        ExportScope::AllVisible,
-                        false,
-                        "wq",
-                        None,
-                    ) {
-                        Ok(msg) => {
-                            self.status_msg = Some(msg);
-                            return AppAction::Quit;
-                        }
-                        Err(err) => {
-                            self.status_msg = Some(err);
-                        }
-                    }
-                } else {
-                    if !self.history.has_unsaved_export() {
-                        return AppAction::Quit;
-                    }
-                    self.status_msg = Some(
-                        "Unsaved changes: refusing to overwrite source — use :saveas <file>, :w! to overwrite, or ZQ to quit"
-                            .to_string(),
-                    );
-                }
+                return self.save_if_changed_and_quit();
             }
             _ => {
                 self.count_buf.clear();
             }
         }
         AppAction::Continue
+    }
+
+    /// Column selections follow the destination band. Row and block anchors stay fixed.
+    fn set_vertical_focus(&mut self, focus: TableFocus) {
+        self.table_focus = focus;
+        if let Mode::VisualCol { top, .. } = &mut self.mode {
+            *top = match focus {
+                TableFocus::MetaBanner => VisualRow::Meta,
+                TableFocus::Header => VisualRow::Header,
+                TableFocus::Data => VisualRow::Data(0),
+            };
+        }
     }
 
     /// Handles count prefixes and pure-Vim motions shared across Normal and Visual modes.
@@ -2471,6 +3456,42 @@ impl App {
             }
             KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
                 let raw_count = self.take_count();
+                let (vis_rows, _) = self.visible_dims();
+                let in_visual = matches!(
+                    self.mode,
+                    Mode::VisualLine { .. } | Mode::VisualBlock { .. } | Mode::VisualCol { .. }
+                );
+                if in_visual {
+                    match self.table_focus {
+                        TableFocus::MetaBanner => {}
+                        TableFocus::Header => {
+                            if raw_count.is_none() && self.has_visible_meta_banner() {
+                                self.set_vertical_focus(TableFocus::MetaBanner);
+                            }
+                        }
+                        TableFocus::Data => {
+                            if raw_count.is_none()
+                                && (vis_rows == 0 || (self.cursor.0 == 0 && self.scroll_offset.0 == 0))
+                            {
+                                if self.has_selectable_header() {
+                                    self.set_vertical_focus(TableFocus::Header);
+                                    self.status_msg = None;
+                                    return Some(AppAction::Continue);
+                                }
+                                if self.has_visible_meta_banner() {
+                                    self.set_vertical_focus(TableFocus::MetaBanner);
+                                    self.status_msg = None;
+                                    return Some(AppAction::Continue);
+                                }
+                            }
+                            let count = raw_count.unwrap_or(1);
+                            self.cursor.0 = self.cursor.0.saturating_sub(count);
+                            self.clamp_cursor_and_scroll();
+                        }
+                    }
+                    self.status_msg = None;
+                    return Some(AppAction::Continue);
+                }
                 if matches!(self.mode, Mode::Normal)
                     && raw_count.is_none()
                     && self.cursor.0 == 0
@@ -2496,7 +3517,45 @@ impl App {
                 Some(AppAction::Continue)
             }
             KeyCode::Char('j') | KeyCode::Down if no_ctrl_alt => {
-                let count = self.take_count().unwrap_or(1);
+                let raw_count = self.take_count();
+                let (vis_rows, _) = self.visible_dims();
+                let in_visual = matches!(
+                    self.mode,
+                    Mode::VisualLine { .. } | Mode::VisualBlock { .. } | Mode::VisualCol { .. }
+                );
+                if in_visual {
+                    match self.table_focus {
+                        TableFocus::MetaBanner => {
+                            let count = raw_count.unwrap_or(1);
+                            if self.has_selectable_header() {
+                                if count == 1 || vis_rows == 0 {
+                                    self.set_vertical_focus(TableFocus::Header);
+                                } else {
+                                    self.set_vertical_focus(TableFocus::Data);
+                                    self.cursor.0 = (count - 2).min(vis_rows - 1);
+                                    self.clamp_cursor_and_scroll();
+                                }
+                            } else if vis_rows > 0 {
+                                self.set_vertical_focus(TableFocus::Data);
+                                self.cursor.0 = (count - 1).min(vis_rows - 1);
+                                self.clamp_cursor_and_scroll();
+                            }
+                            self.status_msg = None;
+                            return Some(AppAction::Continue);
+                        }
+                        TableFocus::Header => {
+                            if vis_rows > 0 {
+                                self.set_vertical_focus(TableFocus::Data);
+                                self.cursor.0 = raw_count.map_or(0, |n| n.saturating_sub(1));
+                                self.clamp_cursor_and_scroll();
+                            }
+                            self.status_msg = None;
+                            return Some(AppAction::Continue);
+                        }
+                        TableFocus::Data => self.set_vertical_focus(TableFocus::Data),
+                    }
+                }
+                let count = raw_count.unwrap_or(1);
                 self.cursor.0 = self.cursor.0.saturating_add(count);
                 self.clamp_cursor_and_scroll();
                 self.status_msg = None;
@@ -2537,9 +3596,14 @@ impl App {
                 let count = self.take_count();
                 let (vis_rows, _) = self.visible_dims();
                 if vis_rows > 0 {
+                    self.set_vertical_focus(TableFocus::Data);
                     let max_row = vis_rows - 1;
                     self.cursor.0 = count.map_or(max_row, |n| n.saturating_sub(1).min(max_row));
                     self.clamp_cursor_and_scroll();
+                } else if self.has_selectable_header() {
+                    self.set_vertical_focus(TableFocus::Header);
+                } else if self.has_visible_meta_banner() {
+                    self.set_vertical_focus(TableFocus::MetaBanner);
                 }
                 self.status_msg = None;
                 Some(AppAction::Continue)
@@ -2558,6 +3622,9 @@ impl App {
             }
             KeyCode::Char('d' | 'D') if ctrl => {
                 let count = self.take_count().unwrap_or(1);
+                if self.visible_dims().0 > 0 {
+                    self.set_vertical_focus(TableFocus::Data);
+                }
                 let step = (self.viewport_rows / 2).max(1).saturating_mul(count);
                 self.page_down(step);
                 self.status_msg = None;
@@ -2572,6 +3639,9 @@ impl App {
             }
             KeyCode::Char('f' | 'F') | KeyCode::PageDown if ctrl || key.code == KeyCode::PageDown => {
                 let count = self.take_count().unwrap_or(1);
+                if self.visible_dims().0 > 0 {
+                    self.set_vertical_focus(TableFocus::Data);
+                }
                 let step = self.viewport_rows.max(1).saturating_mul(count);
                 self.page_down(step);
                 self.status_msg = None;
@@ -2587,6 +3657,7 @@ impl App {
             KeyCode::Char('H') if no_ctrl_alt => {
                 let count = self.take_count().unwrap_or(1);
                 if let Some((top, bottom)) = self.viewport_row_bounds() {
+                    self.set_vertical_focus(TableFocus::Data);
                     self.cursor.0 = top.saturating_add(count.saturating_sub(1)).min(bottom);
                     self.clamp_cursor_and_scroll();
                 }
@@ -2596,6 +3667,7 @@ impl App {
             KeyCode::Char('M') if no_ctrl_alt => {
                 self.count_buf.clear();
                 if let Some((top, bottom)) = self.viewport_row_bounds() {
+                    self.set_vertical_focus(TableFocus::Data);
                     self.cursor.0 = top + (bottom - top) / 2;
                     self.clamp_cursor_and_scroll();
                 }
@@ -2605,6 +3677,7 @@ impl App {
             KeyCode::Char('L') if no_ctrl_alt => {
                 let count = self.take_count().unwrap_or(1);
                 if let Some((top, bottom)) = self.viewport_row_bounds() {
+                    self.set_vertical_focus(TableFocus::Data);
                     self.cursor.0 = bottom.saturating_sub(count.saturating_sub(1)).max(top);
                     self.clamp_cursor_and_scroll();
                 }
@@ -2632,37 +3705,46 @@ impl App {
         let Mode::Search(mut state) = std::mem::replace(&mut self.mode, Mode::Normal) else {
             return AppAction::Continue;
         };
+        self.status_msg = None;
         if self.handle_search_focus(&mut state, key) {
             self.mode = Mode::Search(state);
             return AppAction::Continue;
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('f' | 'F')) {
-            self.cursor = state.origin;
-            self.scroll_offset = state.origin_scroll;
+        if ctrl && matches!(key.code, KeyCode::Char('f' | 'F' | 's' | 'S' | 'x' | 'X')) {
+            let draft = matches!(key.code, KeyCode::Char('f' | 'F'));
             if state.query.is_empty() {
-                self.open_filter_modal(None);
-            } else {
-                let col_ref = self.resolve_search_col_ref(state.scope, None);
-                let draft = state.options.filter_expr(&state.query, &col_ref, false, false);
-                self.open_filter_modal_insert(draft);
-            }
-            return AppAction::Continue;
-        }
-        if ctrl && matches!(key.code, KeyCode::Char('s' | 'S' | 'x' | 'X')) {
-            if state.query.is_empty() {
-                self.mode = Mode::Search(state);
+                if draft {
+                    self.cursor = state.origin;
+                    self.scroll_offset = state.origin_scroll;
+                    self.open_filter_modal(None);
+                } else {
+                    self.mode = Mode::Search(state);
+                }
                 return AppAction::Continue;
             }
+            let field = self.search_field_at(state.scope, state.origin.1);
+            let col_ref = match self.resolve_search_col_ref(state.scope, field) {
+                Ok(reference) => reference,
+                Err(reason) => {
+                    self.status_msg = Some(reason.into());
+                    self.mode = Mode::Search(state);
+                    return AppAction::Continue;
+                }
+            };
+            let preview = (self.cursor, self.scroll_offset);
             self.cursor = state.origin;
             self.scroll_offset = state.origin_scroll;
             let exclude = matches!(key.code, KeyCode::Char('x' | 'X'));
-            self.record_search_history(&state.query);
-            let col_ref = self.resolve_search_col_ref(state.scope, None);
             let expr = state.options.filter_expr(&state.query, &col_ref, false, exclude);
+            if draft {
+                self.open_filter_modal_insert(expr);
+                return AppAction::Continue;
+            }
             match self.apply_filter_expr(expr.clone()) {
                 Ok(()) => {
+                    self.record_search_history(&state.query);
                     if let Some(ref mut ls) = self.last_search {
                         ls.highlight_active = false;
                     }
@@ -2673,6 +3755,8 @@ impl App {
                     ));
                 }
                 Err(err) => {
+                    (self.cursor, self.scroll_offset) = preview;
+                    self.mode = Mode::Search(state);
                     self.status_msg = Some(err);
                 }
             }
@@ -2697,6 +3781,7 @@ impl App {
             KeyCode::Esc => {
                 self.cursor = state.origin;
                 self.scroll_offset = state.origin_scroll;
+                self.table_focus = state.origin_focus;
             }
             KeyCode::Left => {
                 state.cursor = prev_char_boundary(&state.query, state.cursor);
@@ -2775,13 +3860,10 @@ impl App {
                 let preview_cursor = self.cursor;
                 self.cursor = state.origin;
                 self.scroll_offset = state.origin_scroll;
+                self.table_focus = state.origin_focus;
                 if !state.query.is_empty() {
                     self.record_search_history(&state.query);
-                    let phys_col = if state.scope == SearchScope::CurrentCol {
-                        self.current_phys_col()
-                    } else {
-                        None
-                    };
+                    let phys_col = self.capture_search_field(state.scope, state.origin.1);
                     let last = LastSearch {
                         query: state.query,
                         forward: state.forward,
@@ -2815,6 +3897,36 @@ impl App {
         }
 
         AppAction::Continue
+    }
+
+    fn open_context_help(&mut self, topic: &str) {
+        let help = HelpState {
+            query: topic.into(),
+            ..Default::default()
+        };
+        let old = std::mem::replace(&mut self.mode, Mode::Help(help));
+        self.help_return = Some((Box::new(old), self.pending_key.take()));
+        self.modal_list_rows.set(0);
+    }
+
+    fn command_palette_visible(&self) -> bool {
+        let height = self.last_term_h.get();
+        let bars = if height >= 5 && render::has_query_bar(self) {
+            3
+        } else {
+            2
+        };
+        self.last_term_w.get() >= 24 && height.saturating_sub(bars) >= 4
+    }
+
+    fn run_command(&mut self, cmd: &CommandState, input: &str) -> Result<AppAction, String> {
+        let from_structure = cmd.visual_origin.is_none() && self.table_focus != TableFocus::Data;
+        let action = ex::execute_ex_command(self, input)?;
+        if from_structure && !input.trim().is_empty() && self.mode == Mode::Normal {
+            self.table_focus = TableFocus::Data;
+        }
+        self.record_command_history(input);
+        Ok(action)
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) -> AppAction {
@@ -2890,11 +4002,36 @@ impl App {
             0
         };
 
+        if matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && let Some(seed) = cmd.arg_complete_prefix.take()
+        {
+            cmd.input = seed;
+            cmd.cursor = cmd.arg_complete_cursor.unwrap_or(cmd.input.len());
+            cmd.selected = cmd.arg_complete_idx;
+            cmd.palette_navigated = true;
+        }
+
         match key.code {
+            KeyCode::Esc if cmd.palette_navigated => {
+                cmd.palette_navigated = false;
+                cmd.selected = 0;
+                self.mode = Mode::Command(cmd);
+            }
             KeyCode::Esc => {
-                // Stay in Normal
+                if let Some((epoch, anchor)) = cmd.visual_origin
+                    && epoch == self.view_epoch
+                {
+                    self.mode = anchor.mode();
+                    self.status_msg = None;
+                }
             }
             KeyCode::Enter => {
+                if cmd.palette_navigated && !self.command_palette_visible() {
+                    cmd.palette_navigated = false;
+                    cmd.selected = 0;
+                    self.mode = Mode::Command(cmd);
+                    return AppAction::Continue;
+                }
                 // If user navigated to a Recent history entry in the empty palette, fill it into
                 // the command line first (never immediately execute — user presses Enter again to run).
                 if recent_count > 0 && cmd.palette_navigated && cmd.selected < recent_count {
@@ -2913,13 +4050,20 @@ impl App {
 
                 // If user explicitly navigated the live Argument Drawer with ↑/↓, insert that candidate
                 // into the command bar (Enter once more executes).
-                if cmd.palette_navigated
-                    && let Some(arg_pal) = ex::build_ex_arg_palette(self, &cmd.input, cmd.cursor)
-                    && !arg_pal.candidates.is_empty()
-                {
-                    let idx = cmd.selected.min(arg_pal.candidates.len() - 1);
-                    cmd.input = arg_pal.candidates[idx].full_input.clone();
-                    cmd.cursor = arg_pal.candidates[idx].cursor_pos;
+                if cmd.palette_navigated {
+                    if let Some(pal) = ex::live_palette(self, &cmd.input, cmd.cursor) {
+                        if let Some(candidate) = pal.candidates.get(cmd.selected) {
+                            cmd.input = candidate.full_input.clone();
+                            cmd.cursor = candidate.cursor_pos;
+                        }
+                    } else if let Some(spec) = ex::match_commands_for_input(&cmd.input)
+                        .get(cmd.selected.saturating_sub(recent_count))
+                    {
+                        let (range, _) = ex::split_input_range_prefix(&cmd.input);
+                        cmd.input =
+                            format!("{range}{}", ex::format_palette_command_insert(spec.name));
+                        cmd.cursor = cmd.input.len();
+                    }
                     cmd.selected = 0;
                     cmd.palette_navigated = false;
                     cmd.last_error = None;
@@ -2941,20 +4085,12 @@ impl App {
                         .name
                         .to_lowercase()
                         .starts_with(&after_range.to_lowercase());
-                if !hits.is_empty() && (cmd.palette_navigated || is_unique_strict_prefix) {
-                    let hit_idx = if cmd.palette_navigated {
-                        cmd.selected.saturating_sub(recent_count).min(hits.len() - 1)
-                    } else {
-                        0
-                    };
-                    let chosen = hits[hit_idx];
+                if is_unique_strict_prefix {
+                    let chosen = hits[0];
                     if ex::is_zero_arg_command(chosen.name) {
                         let full = format!("{range_prefix}{}", chosen.name);
-                        match ex::execute_ex_command(self, &full) {
-                            Ok(action) => {
-                                self.record_command_history(&full);
-                                return action;
-                            }
+                        match self.run_command(&cmd, &full) {
+                            Ok(action) => return action,
                             Err(err) => {
                                 cmd.last_error = Some(err.clone());
                                 self.status_msg = Some(err);
@@ -2975,11 +4111,8 @@ impl App {
                     return AppAction::Continue;
                 }
                 let raw_cmd = cmd.input.clone();
-                match ex::execute_ex_command(self, &raw_cmd) {
-                    Ok(action) => {
-                        self.record_command_history(&raw_cmd);
-                        return action;
-                    }
+                match self.run_command(&cmd, &raw_cmd) {
+                    Ok(action) => return action,
                     Err(err) => {
                         cmd.last_error = Some(err.clone());
                         self.status_msg = Some(err);
@@ -3005,6 +4138,7 @@ impl App {
 
                 // Forward Tab accepts a Fish-style History ghost suggestion cleanly in one stroke.
                 if key.code == KeyCode::Tab
+                    && !cmd.palette_navigated
                     && let Some(ghost) = ex::compute_ghost_suggestion_for_app(self, &cmd)
                     && ghost.source == ex::GhostSource::History
                 {
@@ -3031,7 +4165,7 @@ impl App {
             }
             KeyCode::Up => {
                 cmd.clear_arg_complete();
-                if let Some(arg_pal) = ex::build_ex_arg_palette(self, &cmd.input, cmd.cursor) {
+                if let Some(arg_pal) = ex::live_palette(self, &cmd.input, cmd.cursor) {
                     let total = arg_pal.candidates.len();
                     if total > 0 {
                         cmd.selected = if !cmd.palette_navigated || cmd.selected == 0 {
@@ -3057,7 +4191,7 @@ impl App {
             }
             KeyCode::Down => {
                 cmd.clear_arg_complete();
-                if let Some(arg_pal) = ex::build_ex_arg_palette(self, &cmd.input, cmd.cursor) {
+                if let Some(arg_pal) = ex::live_palette(self, &cmd.input, cmd.cursor) {
                     let total = arg_pal.candidates.len();
                     if total > 0 {
                         cmd.selected = if !cmd.palette_navigated {
@@ -3431,10 +4565,11 @@ impl App {
         let record = self.table.row_layout().data_start + detail.phys_row as usize;
         if no_ctrl_alt && !detail.search_active
             && let Some(control) = detail.row_role_control.as_mut()
-            && let Some(applied) = control.handle(key, &mut detail.status_msg, |role| {
-                self.apply_row_role(record, role)
-            })
+            && let Some(applied) = control.handle_record(key, &mut detail.status_msg, self, record)
         {
+            // Tab/Enter handled by the role picker ends any unfinished detail command.
+            self.clear_prefixes();
+            detail.pending_g = false;
             if !applied {
                 self.mode = Mode::RowDetail(detail);
             }
@@ -3533,8 +4668,64 @@ impl App {
 
         let display_rows = detail.display_rows();
         let max_idx = display_rows.len().saturating_sub(1);
+        if !no_ctrl_alt {
+            self.pending_key = None;
+        }
+        if no_ctrl_alt && !detail.pending_g {
+            let change = self.pending_key.take() == Some('c');
+            if !change && key.code == KeyCode::Char('c') {
+                self.pending_key = Some('c');
+                detail.status_msg = Some("cw change field".into());
+                self.mode = Mode::RowDetail(detail);
+                return AppAction::Continue;
+            }
+            let action = match key.code {
+                KeyCode::Char('w') if change => Some('c'),
+                KeyCode::Char(ch @ ('i' | 'o')) if !change => Some(ch),
+                _ => None,
+            };
+            if let Some(ch) = action {
+                self.last_table_edit = None;
+                let Some(field) = display_rows.get(detail.cursor) else {
+                    detail.status_msg = Some("No field shown · H to show NA fields".into());
+                    self.mode = Mode::RowDetail(detail);
+                    return AppAction::Continue;
+                };
+                if self.view().transposed {
+                    detail.status_msg = Some(
+                        "Return to the original orientation with :transpose before editing".into(),
+                    );
+                    self.mode = Mode::RowDetail(detail);
+                    return AppAction::Continue;
+                }
+                let target = self.view().col_order.iter().position(|&c| c == field.col_idx);
+                if let Some(c) = target {
+                    let prev_col = self.cursor.1;
+                    self.cursor.1 = c;
+                    self.start_record(ch, true);
+                    if matches!(self.mode, Mode::CellEdit(_)) {
+                        return AppAction::Continue;
+                    }
+                    self.cursor.1 = prev_col;
+                    detail.status_msg = self.status_msg.take();
+                } else {
+                    detail.status_msg = Some("Hidden field · restore it with _ first".into());
+                }
+                self.mode = Mode::RowDetail(detail);
+                return AppAction::Continue;
+            }
+            if change {
+                self.mode = Mode::RowDetail(detail);
+                return AppAction::Continue;
+            }
+        }
         if detail.pending_g {
             detail.pending_g = false;
+            if key.code == KeyCode::Char('d') && no_ctrl_alt {
+                self.mode = Mode::RowDetail(detail);
+                self.go_to_definition();
+                return AppAction::Continue;
+            }
             if key.code == KeyCode::Char('g') && no_ctrl_alt {
                 detail.cursor = 0;
                 detail.value_scroll = 0;
@@ -3726,8 +4917,7 @@ impl App {
                     } else {
                         row.value.clone()
                     };
-                    let clip_res = ex::copy_to_clipboard(&val);
-                    self.last_yanked = Some(val);
+                    let clip_res = self.copy_text_only(val);
                     let msg = ex::format_clipboard_status(clip_res, &row.label);
                     detail.status_msg = Some(msg.clone());
                     self.status_msg = Some(msg);
@@ -3746,8 +4936,7 @@ impl App {
                             .unwrap_or(row.value.as_str());
                         format!("{}={raw_val}", row.label)
                     };
-                    let clip_res = ex::copy_to_clipboard(&kv_str);
-                    self.last_yanked = Some(kv_str);
+                    let clip_res = self.copy_text_only(kv_str);
                     let msg =
                         ex::format_clipboard_status(clip_res, format!("{}=...", row.label));
                     detail.status_msg = Some(msg.clone());
@@ -3789,18 +4978,9 @@ impl App {
                         }
                     };
 
-                    let mut next = self.view().clone();
-                    match next.push_drilldown(&self.table, expr.clone()) {
-                        Ok(()) => {
-                            let rows_cnt = next.row_indices.len();
-                            self.push_view(next);
-                            let verb = if exclude { "Excluded" } else { "Filtered" };
-                            self.status_msg =
-                                Some(format!("{verb}: {expr} ({rows_cnt} rows, Esc/q to pop)"));
-                            return AppAction::Continue;
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
+                    match self.apply_quick_filter(expr, exclude) {
+                        Ok(()) => return AppAction::Continue,
+                        Err(msg) => {
                             detail.status_msg = Some(msg.clone());
                             self.status_msg = Some(msg);
                         }
@@ -4008,8 +5188,7 @@ impl App {
                         tsv.push('\t');
                         tsv.push_str(&crate::sanitize_tsv_clipboard_cell(v));
                     }
-                    let clip_res = ex::copy_to_clipboard(&tsv);
-                    self.last_yanked = Some(tsv);
+                    let clip_res = self.copy_text_only(tsv);
                     let msg =
                         ex::format_clipboard_status(clip_res, format!("{clean_name} (TSV)"));
                     cmp.status_msg = Some(msg.clone());
@@ -4036,8 +5215,7 @@ impl App {
                     }
                     md.push_str(" |\n");
                 }
-                let clip_res = ex::copy_to_clipboard(&md);
-                self.last_yanked = Some(md);
+                let clip_res = self.copy_text_only(md);
                 let msg = ex::format_clipboard_status(
                     clip_res,
                     format!("{} fields (Markdown)", fields.len()),
@@ -4111,18 +5289,9 @@ impl App {
                             format!("{col_expr_ref} {op} \"{}\"", escape_filter_str(&raw_val))
                         }
                     };
-                    let mut next = self.view().clone();
-                    match next.push_drilldown(&self.table, expr.clone()) {
-                        Ok(()) => {
-                            let rows_cnt = next.row_indices.len();
-                            self.push_view(next);
-                            let verb = if exclude { "Excluded" } else { "Filtered" };
-                            self.status_msg =
-                                Some(format!("{verb}: {expr} ({rows_cnt} rows, Esc/q to pop)"));
-                            return AppAction::Continue;
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
+                    match self.apply_quick_filter(expr, exclude) {
+                        Ok(()) => return AppAction::Continue,
+                        Err(msg) => {
                             cmp.status_msg = Some(msg.clone());
                             self.status_msg = Some(msg);
                         }
@@ -4399,7 +5568,11 @@ impl App {
 
         match self.table_focus {
             TableFocus::MetaBanner if self.cursor.0 != 0 || !self.has_visible_meta_banner() => {
-                self.table_focus = TableFocus::Data;
+                self.table_focus = if vis_rows == 0 && self.has_focusable_header() {
+                    TableFocus::Header
+                } else {
+                    TableFocus::Data
+                };
             }
             TableFocus::Header if !self.has_focusable_header() => {
                 self.table_focus = TableFocus::Data;
@@ -4490,6 +5663,72 @@ impl App {
         self.clamp_cursor_and_scroll();
     }
 
+    pub(super) fn open_marked_rows(&mut self) -> Result<(), String> {
+        if self.view().marked_parent.is_some() {
+            return self.refresh_view();
+        }
+        if self.view().transposed {
+            return Err("Return to the original orientation with :transpose first".into());
+        }
+        let marks = self.bookmark_counts();
+        if marks.available == 0 {
+            return Err(format!("No marked rows available{} · Space to mark", marks.exclusions()));
+        }
+        let mut next = self.view().clone();
+        next.marked_parent = Some(Arc::new(crate::ops::MarkedParent {
+            view: self.view().clone(),
+            record: self.current_phys_row(),
+            cursor: self.cursor,
+            parent_id: self.history.current_parent_id(),
+            drilldown_origin: self.history.drilldown_origin(),
+        }));
+        next.clear_filter_rules();
+        next.base_row_indices = next.base_row_indices.iter().copied()
+            .filter(|row| next.bookmarked_rows.contains(row))
+            .collect();
+        next.recompute(&self.table).map_err(|e| e.to_string())?;
+        // Freeze the displayed order too: editing a sort key must not move
+        // the record through the pending review list.
+        next.base_row_indices = next.row_indices.clone();
+        next.sort_spec = None;
+        let total = next.row_indices.len();
+        self.push_view_with_label(next, Some("Marked rows".into()));
+        self.table_focus = TableFocus::Data;
+        self.cursor.0 = 0;
+        self.clamp_cursor_and_scroll();
+        self.status_msg = Some(format!(
+            "MARKED · {total} rows ({} previously visible{}) · gr refresh · q back",
+            marks.visible, marks.exclusions()
+        ));
+        Ok(())
+    }
+
+    pub(super) fn refresh_view(&mut self) -> Result<(), String> {
+        let record = self.current_phys_row();
+        let mut next = self.view().clone();
+        if next.marked_parent.is_some() {
+            next.base_row_indices = next.base_row_indices.iter().copied()
+                .filter(|row| next.bookmarked_rows.contains(row))
+                .collect();
+        }
+        next.recompute(&self.table).map_err(|error| error.to_string())?;
+        if next != *self.view() {
+            self.push_view_with_label(next, Some("Refresh view".into()));
+            if let Some(r) = record.and_then(|id| self.view().row_indices.iter().position(|&row| row == id)) {
+                if self.view().transposed {
+                    self.cursor.1 = r + usize::from(self.table.headers().is_some());
+                } else {
+                    self.cursor.0 = r;
+                }
+            }
+            self.clamp_cursor_and_scroll();
+        } else {
+            self.advance_edit_epoch(self.last_visual_export_scope());
+        }
+        self.status_msg = Some(format!("Refreshed · {} rows", self.view().row_indices.len()));
+        Ok(())
+    }
+
     fn toggle_current_row_bookmark(&mut self) {
         let Some(phys_row) = self.current_phys_row() else {
             return;
@@ -4535,12 +5774,17 @@ impl App {
 
     fn jump_bookmark(&mut self, forward: bool) {
         let view = self.view();
-        if view.transposed || view.row_indices.is_empty() {
-            self.status_msg = Some("No bookmarked rows".to_string());
+        if view.transposed {
+            self.status_msg = Some("Return to the original orientation with :transpose first".into());
             return;
         }
-        if view.bookmarked_rows.is_empty() {
+        let marks = self.bookmark_counts();
+        if marks.total == 0 {
             self.status_msg = Some("No bookmarked rows (Space to mark)".to_string());
+            return;
+        }
+        if marks.visible == 0 {
+            self.status_msg = Some(format!("No visible marked rows{}", marks.exclusions()));
             return;
         }
         let n = view.row_indices.len();
@@ -4653,23 +5897,39 @@ impl App {
         let name = self.visible_col_header_name(c);
         let clip_res = ex::copy_to_clipboard(&name);
         self.last_yanked = Some(name.clone());
+        self.copy_grid_yank(cell_input::GridYank::block(vec![vec![name.clone()]]));
         self.status_msg = Some(ex::format_clipboard_status(
             clip_res,
             format!("column name: {name}"),
         ));
     }
 
+    fn yank_visible_header_row(&mut self) {
+        let (_, vis_cols) = self.visible_dims();
+        if vis_cols == 0 {
+            return;
+        }
+        let hdrs: Vec<String> = (0..vis_cols)
+            .map(|c| self.visible_col_header_name(c))
+            .collect();
+        let out = cell_input::clipboard_grid_tsv(Some(&hdrs), &[]);
+        let clip_res = self.copy_text_only(out);
+        self.status_msg = Some(ex::format_clipboard_status(
+            clip_res,
+            format!("header row ({vis_cols} cols) · external paste only"),
+        ));
+    }
+
     fn yank_file_meta_lines(&mut self) {
-        let lines = self.table.meta_lines();
+        let lines = self.table.copyable_meta_lines();
         if lines.is_empty() {
             return;
         }
         let joined = lines.join("\n");
-        let clip_res = ex::copy_to_clipboard(&joined);
-        self.last_yanked = Some(joined);
+        let clip_res = self.copy_text_only(joined);
         self.status_msg = Some(ex::format_clipboard_status(
             clip_res,
-            format!("{} metadata line(s)", lines.len()),
+            format!("{} metadata line(s) · external paste only", self.table.meta_lines().len()),
         ));
     }
 
@@ -4685,6 +5945,7 @@ impl App {
         let clip_res = ex::copy_to_clipboard(&val);
         self.flash_yank(clip_res, (r, r, c, c));
         self.last_yanked = Some(val.clone());
+        self.copy_grid_yank(cell_input::GridYank::block(vec![vec![val.clone()]]));
         let clean = val.replace(['\r', '\n', '\t'], " ");
         let preview = if clean.chars().count() > 40 {
             let mut s: String = clean.chars().take(39).collect();
@@ -4699,77 +5960,148 @@ impl App {
         ));
     }
 
-    fn yank_current_row(&mut self) {
-        let (vis_rows, vis_cols) = self.visible_dims();
-        if vis_rows == 0 || vis_cols == 0 {
+    fn yank_motion(&mut self, prefix: char, motion: char) {
+        let requested = self.take_count();
+        let (rows, cols) = self.visible_dims();
+        let (r, c) = self.cursor;
+        if r >= rows || c >= cols {
+            self.status_msg = Some("No visible data to copy".into());
             return;
         }
-        let r = self.cursor.0.min(vis_rows - 1);
-        let mut out = String::new();
-        for c in 0..vis_cols {
-            if c > 0 {
-                out.push('\t');
+        let offset = requested.unwrap_or(1) - 1;
+        let row_end = r.saturating_add(offset).min(rows - 1);
+        let col_end = c.saturating_add(offset).min(cols - 1);
+        let (bounds, whole_rows) = match (prefix, motion) {
+            ('y', 'w' | 'l') if c == col_end => {
+                self.yank_current_cell();
+                return;
             }
-            out.push_str(&self.visible_cell(r, c));
-        }
-        let clip_res = ex::copy_to_clipboard(&out);
-        self.flash_yank(clip_res, (r, r, 0, vis_cols - 1));
-        self.last_yanked = Some(out);
-        self.status_msg = Some(ex::format_clipboard_status(
-            clip_res,
-            format!("row #{} ({vis_cols} cols)", r + 1),
-        ));
+            ('y', 'w' | 'l') => ((r, r, c, col_end), false),
+            ('y', 'y') => ((r, row_end, 0, cols - 1), true),
+            ('Y', 'Y') => ((0, rows - 1, c, col_end), false),
+            ('y', '0') if requested.is_none() => ((r, r, 0, c), false),
+            ('y', '$') if requested.is_none() => ((r, r, c, cols - 1), false),
+            ('G', 'g') => ((0, r, 0, cols - 1), true),
+            ('y', 'G') if requested.is_none() => ((r, rows - 1, 0, cols - 1), true),
+            _ => {
+                self.status_msg = Some("yw copy cell · yy row · YY column".into());
+                return;
+            }
+        };
+        self.yank_range(bounds, whole_rows, false);
     }
 
-    fn yank_visual_selection(&mut self, include_headers: bool) {
-        let (vis_rows, vis_cols) = self.visible_dims();
-        if vis_rows == 0 || vis_cols == 0 {
+    fn yank_visual_selection(&mut self, include_headers_shortcut: bool) {
+        let Some(sel) = self.current_visual_selection() else {
+            return;
+        };
+        let include_meta = sel.include_meta;
+        let include_header =
+            sel.include_header || (include_headers_shortcut && self.has_selectable_header());
+        let (c1, c2) = sel.cols;
+        let (_, vis_cols) = self.visible_dims();
+        let headers = (include_header && vis_cols > 0).then(|| {
+            (c1..=c2.min(vis_cols - 1))
+                .map(|c| self.visible_col_header_name(c))
+                .collect::<Vec<_>>()
+        });
+        let mut parts: Vec<String> = Vec::new();
+        let meta_count = if include_meta {
+            let meta = self.table.copyable_meta_lines();
+            if !meta.is_empty() {
+                parts.push(meta.join("\n"));
+            }
+            self.table.meta_lines().len()
+        } else {
+            0
+        };
+        let (row_count, hidden, bounds) = if let Some((r1, r2)) = sel.data_rows {
+            let bounds = (r1, r2, c1, c2);
+            let clip = self.capture_grid(bounds, sel.whole_rows);
+            let hidden = clip.hidden_count();
+            parts.push(cell_input::clipboard_grid_tsv(headers.as_deref(), &clip.rows));
+            self.copy_grid_yank(clip);
+            (r2 - r1 + 1, hidden, Some(bounds))
+        } else {
+            if let Some(hdrs) = headers.as_deref() {
+                parts.push(cell_input::clipboard_grid_tsv(Some(hdrs), &[]));
+            }
+            self.clear_grid_yank();
+            (0, 0, None)
+        };
+        if parts.is_empty() {
             return;
         }
-        let (r1, r2, c1, c2) = match self.mode {
-            Mode::VisualBlock { .. } => self.visual_block_bounds().unwrap(),
-            Mode::VisualLine { .. } => {
-                let (r1, r2) = self.visual_row_range().unwrap();
-                (r1, r2, 0, vis_cols - 1)
+        let out = parts.join("\n");
+        let clip_res = ex::copy_to_clipboard(&out);
+        if let Some(b) = bounds {
+            self.flash_yank(clip_res, b);
+        }
+        self.last_yanked = Some(out);
+        let col_count = if vis_cols > 0 { c2 - c1 + 1 } else { 0 };
+        let mut desc = if row_count > 0 {
+            let mut s = format!(
+                "{row_count} row{} × {col_count} cols",
+                if row_count == 1 { "" } else { "s" }
+            );
+            if include_meta {
+                s.push_str(" (+meta)");
             }
-            Mode::VisualCol { .. } => {
-                let (c1, c2) = self.visual_col_range().unwrap();
-                (0, vis_rows - 1, c1, c2)
+            if include_header {
+                s.push_str(" (+header)");
             }
-            _ => return,
+            s
+        } else {
+            let mut labels = Vec::new();
+            if meta_count > 0 {
+                labels.push(format!("{meta_count} meta line(s)"));
+            }
+            if include_header {
+                labels.push(format!("header ({col_count} cols)"));
+            }
+            format!("{} · external paste only", labels.join(" + "))
         };
-        let mut out = String::new();
-        if include_headers {
-            for c in c1..=c2 {
-                if c > c1 {
-                    out.push('\t');
-                }
-                out.push_str(&self.visible_col_header_name(c));
-            }
-            out.push('\n');
+        if row_count > 0 && (include_meta || include_header) {
+            desc.push_str(" · p: data only");
         }
-        for r in r1..=r2 {
-            if r > r1 {
-                out.push('\n');
-            }
-            for c in c1..=c2 {
-                if c > c1 {
-                    out.push('\t');
-                }
-                out.push_str(&self.visible_cell(r, c));
-            }
+        if hidden > 0 {
+            desc.push_str(&format!(" · same table +{hidden} hidden"));
         }
+        self.status_msg = Some(match clip_res {
+            ex::ClipboardResult::NativeCopied => format!("Yanked {desc}"),
+            _ => ex::format_clipboard_status(clip_res, desc),
+        });
+    }
+
+    fn yank_range(
+        &mut self,
+        bounds: (usize, usize, usize, usize),
+        whole_rows: bool,
+        include_headers: bool,
+    ) {
+        let (r1, r2, c1, c2) = bounds;
+        let headers = include_headers.then(|| {
+            (c1..=c2).map(|c| self.visible_col_header_name(c)).collect::<Vec<_>>()
+        });
+        let clip = self.capture_grid(bounds, whole_rows);
+        let out = cell_input::clipboard_grid_tsv(headers.as_deref(), &clip.rows);
         let row_count = r2 - r1 + 1;
         let clip_res = ex::copy_to_clipboard(&out);
-        self.flash_yank(clip_res, (r1, r2, c1, c2));
+        self.flash_yank(clip_res, bounds);
         self.last_yanked = Some(out);
+        let hidden = clip.hidden_count();
+        self.copy_grid_yank(clip);
         let hdr_suffix = if include_headers { " (+header)" } else { "" };
-        let desc = format!(
-            "{} row{}{}",
+        let mut desc = format!(
+            "{} row{} × {} cols{}",
             row_count,
             if row_count == 1 { "" } else { "s" },
+            c2 - c1 + 1,
             hdr_suffix
         );
+        if hidden > 0 {
+            desc.push_str(&format!(" · same table +{hidden} hidden"));
+        }
         self.status_msg = Some(match clip_res {
             ex::ClipboardResult::NativeCopied => format!("Yanked {desc}"),
             _ => ex::format_clipboard_status(clip_res, desc),
@@ -4817,6 +6149,7 @@ impl App {
                 self.push_view(next_view);
                 self.cursor.1 = 0;
                 self.clamp_cursor_and_scroll();
+                self.mode = Mode::Normal;
                 self.status_msg = Some(format!("Kept {kept_count} column(s) (u to undo)"));
             }
             Err(err) => {
@@ -4838,30 +6171,42 @@ impl App {
         });
     }
 
+    fn check_compare_limit(count: usize) -> Result<(), String> {
+        if count > MAX_COMPARE_ROWS {
+            return Err(format!("Cannot compare {count} rows · select at most {MAX_COMPARE_ROWS}"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_compare_bookmarked(&mut self) -> Result<(), String> {
         let view = self.view();
         if view.transposed {
             return Err("Row compare unavailable in transposed view".to_string());
         }
+        let marks = self.bookmark_counts();
+        let visible = marks.visible;
+        Self::check_compare_limit(visible).map_err(|error| format!("{error}{}", marks.exclusions()))?;
         let selected: Vec<(usize, u32)> = view
             .row_indices
             .iter()
             .enumerate()
             .filter(|(_, phys)| view.bookmarked_rows.contains(phys))
             .map(|(vis_idx, &phys)| (vis_idx, phys))
-            .take(6)
+            .take(visible)
             .collect();
         if selected.len() < 2 {
-            let total_bm = view.bookmarked_rows.len();
-            if total_bm >= 2 {
+            if marks.total != visible {
                 return Err(format!(
-                    "Only {} of {total_bm} bookmarked rows visible under current filter — need 2–6 visible rows to compare",
-                    selected.len()
+                    "Only {visible} of {} marked rows visible{} · need 2–6 to compare",
+                    marks.total, marks.exclusions()
                 ));
             }
             return Err("Bookmark 2-6 rows with Space first (or use V+Enter)".to_string());
         }
         self.open_row_compare_for(selected);
+        if visible < marks.total && let Mode::RowCompare(cmp) = &mut self.mode {
+            cmp.status_msg = Some(format!("Comparing {visible} of {} marked rows{}", marks.total, marks.exclusions()));
+        }
         Ok(())
     }
 
@@ -5109,11 +6454,106 @@ impl App {
         }
         let entries =
             crate::meta::parse_meta_entries(self.table.meta_lines(), self.table.bio_format());
+        self.show_meta_entries(entries);
+        true
+    }
+
+    fn start_header_edit(&mut self, action: char) {
+        self.clear_prefixes();
+        self.last_table_edit = None;
+        if let Err(err) = self.check_front_matter_editable() {
+            self.status_msg = Some(err);
+            return;
+        }
+        if self.table.headers().is_none() {
+            self.status_msg =
+                Some("No header row — press Enter on row 1 → [Use as header] first".into());
+            return;
+        }
+        let (_, vis_cols) = self.visible_dims();
+        if vis_cols == 0 {
+            return;
+        }
+        let vis_col = self.cursor.1.min(vis_cols - 1);
+        let Some(&phys_col) = self.view().col_order.get(vis_col) else {
+            return;
+        };
+        let original = self.table.col_name(phys_col).unwrap_or("").to_string();
+        let (text, cursor) = match action {
+            'c' => (String::new(), 0),
+            'I' => (original.clone(), 0),
+            _ => {
+                let len = original.len();
+                (original.clone(), len)
+            }
+        };
+        self.status_msg = None;
+        self.table_focus = TableFocus::Header;
+        self.mode = Mode::HeaderEdit(HeaderEditState {
+            pristine_change: action == 'c',
+            vis_col,
+            phys_col,
+            original,
+            text,
+            cursor,
+        });
+    }
+
+    fn handle_header_edit_key(&mut self, key: KeyEvent) -> AppAction {
+        let Mode::HeaderEdit(mut edit) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+            return AppAction::Continue;
+        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let next_col = match key.code {
+            KeyCode::Esc | KeyCode::Enter => None,
+            KeyCode::Tab | KeyCode::BackTab if plain => {
+                let back = key.code == KeyCode::BackTab
+                    || key.modifiers.contains(KeyModifiers::SHIFT);
+                // A failed motion must not commit an otherwise valid rename.
+                let Some(next) = edit.vis_col.checked_add_signed(if back { -1 } else { 1 })
+                    .filter(|&col| col < self.view().col_order.len())
+                else {
+                    self.status_msg = Some(if back { "First column" } else { "Last column" }.into());
+                    self.mode = Mode::HeaderEdit(edit);
+                    return AppAction::Continue;
+                };
+                Some(next)
+            }
+            _ => {
+                self.status_msg = None;
+                edit_single_line_key(&mut edit.text, &mut edit.cursor, key);
+                edit.pristine_change &= edit.text.is_empty();
+                self.mode = Mode::HeaderEdit(edit);
+                return AppAction::Continue;
+            }
+        };
+        self.status_msg = None;
+        if edit.text != edit.original && (!edit.pristine_change || key.code == KeyCode::Enter)
+            && let Err(err) = self.commit_header_rename(edit.phys_col, edit.text.clone())
+        {
+            self.status_msg = Some(err);
+            self.mode = Mode::HeaderEdit(edit);
+            return AppAction::Continue;
+        }
+        self.table_focus = TableFocus::Header;
+        if let Some(next) = next_col {
+            self.cursor.1 = next;
+            self.clamp_cursor_and_scroll();
+            self.start_header_edit('a');
+        }
+        AppAction::Continue
+    }
+
+    fn show_meta_entries(&mut self, entries: Vec<crate::meta::MetaEntry>) {
+        let raw_indices = self.table.displayed_meta_raw_indices();
         let state = MetaDetailState {
             row_role_control: self.offers_row_roles().then(|| {
                 row_roles::RowRoleControl::new(row_roles::RowRole::Metadata)
             }),
             entries,
+            raw_indices,
             bio_format: self.table.bio_format(),
             raw_mode: false,
             cursor: 0,
@@ -5126,9 +6566,57 @@ impl App {
             pre_search_cursor: None,
             status_msg: None,
             pending_g: false,
+            pending_d: false,
+            pending_c: false,
+            edit: None,
         };
         self.mode = Mode::MetaDetail(state);
-        true
+    }
+
+    fn refresh_meta_detail_state(&self, meta: &mut MetaDetailState, preferred_cursor: usize) {
+        meta.entries =
+            crate::meta::parse_meta_entries(self.table.meta_lines(), self.table.bio_format());
+        meta.raw_indices = self.table.displayed_meta_raw_indices();
+        meta.row_role_control = self
+            .offers_row_roles()
+            .then(|| row_roles::RowRoleControl::new(row_roles::RowRole::Metadata));
+        let n = meta.entries.len();
+        meta.cursor = preferred_cursor.min(n.saturating_sub(1));
+        meta.value_scroll = 0;
+        meta.last_max_value_scroll.set(None);
+        let len = meta.entries.len();
+        clamp_cursor_scroll(
+            &mut meta.cursor,
+            &mut meta.scroll_offset,
+            len,
+            self.list_viewport_rows(),
+        );
+    }
+
+    fn begin_meta_line_edit(&mut self) -> Result<(), String> {
+        self.last_table_edit = None;
+        if self.table.bio_format() != BioFormat::Standard {
+            return Err("Format metadata is read-only here · use :saveas copy.tsv to edit".into());
+        }
+        self.check_front_matter_editable()?;
+        if self.table.is_meta_truncated() {
+            return Err(
+                "Metadata exceeds editable limit (50,000 lines) — delete all with dd on banner or edit externally"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn begin_meta_line_insert(&mut self) -> Result<(), String> {
+        self.begin_meta_line_edit()?;
+        if self.table.is_meta_at_edit_limit() {
+            return Err(
+                "Metadata reached editable limit (50,000 lines) — edit or delete existing lines, or edit externally"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn handle_meta_detail_key(&mut self, key: KeyEvent) -> AppAction {
@@ -5144,7 +6632,95 @@ impl App {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        if no_ctrl_alt && !meta.search_active && !meta.pending_g
+        if let Some(mut edit) = meta.edit.take() {
+            match key.code {
+                KeyCode::Esc if edit.pristine_change => {
+                    meta.status_msg = None;
+                    self.mode = Mode::MetaDetail(meta);
+                    return AppAction::Continue;
+                }
+                KeyCode::Esc | KeyCode::Enter => {
+                    let committed = match edit.kind {
+                        MetaLineEditKind::Replace(entry_idx) => {
+                            if edit.text == edit.original {
+                                Ok(None)
+                            } else if edit.text.trim().is_empty() {
+                                Err("Metadata line cannot be blank · use dd/x to delete".into())
+                            } else if let Some(&raw_idx) = meta.raw_indices.get(entry_idx) {
+                                let mut raw = self.table.all_standard_metadata_records_vec();
+                                if raw_idx < raw.len() {
+                                    let normalized = if edit.text.starts_with('#') {
+                                        edit.text.clone()
+                                    } else {
+                                        format!("## {}", edit.text)
+                                    };
+                                    raw[raw_idx] = normalized;
+                                    self.apply_meta_lines_change(raw, "edit metadata line".into())
+                                        .map(|()| Some((entry_idx, "Updated metadata line (u to undo)".to_string())))
+                                } else {
+                                    Err("Metadata line is no longer available".into())
+                                }
+                            } else {
+                                Err("Metadata line is no longer available".into())
+                            }
+                        }
+                        MetaLineEditKind::InsertAt(raw_insert_idx) => {
+                            let trimmed = edit.text.trim();
+                            if trimmed.is_empty() || (edit.text == edit.original && trimmed == "##")
+                            {
+                                Ok(None)
+                            } else if let Err(err) = self.begin_meta_line_insert() {
+                                Err(err)
+                            } else {
+                                let mut raw = self.table.all_standard_metadata_records_vec();
+                                let pos = raw_insert_idx.min(raw.len());
+                                let normalized = if edit.text.starts_with('#') {
+                                    edit.text.clone()
+                                } else {
+                                    format!("## {}", edit.text)
+                                };
+                                raw.insert(pos, normalized);
+                                self.apply_meta_lines_change(raw, "insert metadata line".into())
+                                    .map(|()| {
+                                        let new_indices = self.table.displayed_meta_raw_indices();
+                                        let next_cur = new_indices
+                                            .iter()
+                                            .position(|&i| i == pos)
+                                            .unwrap_or(meta.cursor);
+                                        Some((next_cur, "Inserted metadata line (u to undo)".to_string()))
+                                    })
+                            }
+                        }
+                    };
+                    match committed {
+                        Ok(Some((next_cur, msg))) => {
+                            self.refresh_meta_detail_state(&mut meta, next_cur);
+                            meta.status_msg = Some(msg.clone());
+                            self.status_msg = Some(msg);
+                        }
+                        Ok(None) => {
+                            meta.status_msg = None;
+                        }
+                        Err(err) => {
+                            meta.status_msg = Some(err);
+                            meta.edit = Some(edit);
+                        }
+                    }
+                    self.mode = Mode::MetaDetail(meta);
+                    return AppAction::Continue;
+                }
+                _ => {
+                    meta.status_msg = None;
+                    edit_single_line_key(&mut edit.text, &mut edit.cursor, key);
+                    edit.pristine_change &= edit.text.is_empty();
+                    meta.edit = Some(edit);
+                    self.mode = Mode::MetaDetail(meta);
+                    return AppAction::Continue;
+                }
+            }
+        }
+
+        if no_ctrl_alt && !meta.search_active && !meta.pending_g && !meta.pending_d && !meta.pending_c
             && let Some(control) = meta.row_role_control.as_mut()
         {
             let cursor = meta.cursor;
@@ -5163,6 +6739,11 @@ impl App {
 
         if meta.search_active {
             match key.code {
+                KeyCode::Tab | KeyCode::Right if no_ctrl_alt => {
+                    if let Some((full, _)) = meta_search_ghost(&meta) {
+                        meta.search_query = full;
+                    }
+                }
                 KeyCode::Esc => {
                     meta.search_active = false;
                     meta.search_query.clear();
@@ -5284,6 +6865,75 @@ impl App {
             }
             self.mode = Mode::MetaDetail(meta);
             return AppAction::Continue;
+        }
+
+        if meta.pending_d {
+            meta.pending_d = false;
+            if key.code == KeyCode::Char('d') && no_ctrl_alt {
+                if let Err(err) = self.begin_meta_line_edit() {
+                    meta.status_msg = Some(err);
+                    self.mode = Mode::MetaDetail(meta);
+                    return AppAction::Continue;
+                }
+                if let Some(&raw_idx) = meta.raw_indices.get(meta.cursor) {
+                    let mut raw = self.table.all_standard_metadata_records_vec();
+                    if raw_idx < raw.len() {
+                        raw.remove(raw_idx);
+                        match self.apply_meta_lines_change(raw, "delete metadata line".into()) {
+                            Ok(()) => {
+                                let cur = meta.cursor;
+                self.refresh_meta_detail_state(&mut meta, cur);
+                                if meta.entries.is_empty() {
+                                    self.table_focus = if self.visible_dims().0 == 0
+                                        && self.has_selectable_header()
+                                    {
+                                        TableFocus::Header
+                                    } else {
+                                        TableFocus::Data
+                                    };
+                                    self.clamp_cursor_and_scroll();
+                                    self.status_msg =
+                                        Some("Removed last metadata line (u to undo)".into());
+                                    return AppAction::Continue;
+                                }
+                                let msg = "Deleted metadata line (u to undo)".to_string();
+                                meta.status_msg = Some(msg.clone());
+                                self.status_msg = Some(msg);
+                            }
+                            Err(err) => meta.status_msg = Some(err),
+                        }
+                    }
+                }
+                self.mode = Mode::MetaDetail(meta);
+                return AppAction::Continue;
+            }
+            if key.code == KeyCode::Esc && no_ctrl_alt {
+                self.mode = Mode::MetaDetail(meta);
+                return AppAction::Continue;
+            }
+        }
+
+        if meta.pending_c {
+            meta.pending_c = false;
+            if key.code == KeyCode::Char('w') && no_ctrl_alt {
+                if let Err(err) = self.begin_meta_line_edit() {
+                    meta.status_msg = Some(err);
+                } else if let Some(entry) = meta.entries.get(meta.cursor) {
+                    meta.edit = Some(MetaLineEdit {
+                        kind: MetaLineEditKind::Replace(meta.cursor),
+                        original: entry.raw.clone(),
+                        pristine_change: true,
+                        text: String::new(),
+                        cursor: 0,
+                    });
+                }
+                self.mode = Mode::MetaDetail(meta);
+                return AppAction::Continue;
+            }
+            if key.code == KeyCode::Esc && no_ctrl_alt {
+                self.mode = Mode::MetaDetail(meta);
+                return AppAction::Continue;
+            }
         }
 
         if meta.pending_g {
@@ -5434,20 +7084,113 @@ impl App {
                     } else {
                         entry.value.clone()
                     };
-                    let clip_res = ex::copy_to_clipboard(&text);
-                    self.last_yanked = Some(text);
-                    let msg = ex::format_clipboard_status(clip_res, &entry.key);
+                    let clip_res = self.copy_text_only(text);
+                    let msg = ex::format_clipboard_status(clip_res, format!("{} · external paste only", entry.key));
                     meta.status_msg = Some(msg.clone());
                     self.status_msg = Some(msg);
                 }
             }
             KeyCode::Char('Y') if no_ctrl_alt => {
-                let all_raw = self.table.meta_lines().join("\n");
-                let clip_res = ex::copy_to_clipboard(&all_raw);
-                self.last_yanked = Some(all_raw);
-                let msg = ex::format_clipboard_status(clip_res, format!("{n} metadata lines"));
+                let all_raw = self.table.copyable_meta_lines().join("\n");
+                let clip_res = self.copy_text_only(all_raw);
+                let msg = ex::format_clipboard_status(clip_res, format!("{n} metadata lines · external paste only"));
                 meta.status_msg = Some(msg.clone());
                 self.status_msg = Some(msg);
+            }
+            KeyCode::Char(action @ ('i' | 'I' | 'a')) if no_ctrl_alt => {
+                if let Err(err) = self.begin_meta_line_edit() {
+                    meta.status_msg = Some(err);
+                } else if let Some(entry) = meta.entries.get(meta.cursor) {
+                    let cursor = if action == 'I' { 0 } else { entry.raw.len() };
+                    meta.edit = Some(MetaLineEdit {
+                        kind: MetaLineEditKind::Replace(meta.cursor),
+                        original: entry.raw.clone(),
+                        pristine_change: false,
+                        text: entry.raw.clone(),
+                        cursor,
+                    });
+                }
+            }
+            KeyCode::Char('c') if no_ctrl_alt => {
+                meta.pending_c = true;
+            }
+            KeyCode::Char(action @ ('o' | 'O')) if no_ctrl_alt => {
+                if let Err(err) = self.begin_meta_line_insert() {
+                    meta.status_msg = Some(err);
+                } else if let Some(&raw_idx) = meta.raw_indices.get(meta.cursor) {
+                    let insert_idx = if action == 'o' { raw_idx + 1 } else { raw_idx };
+                    let seed = "## ".to_string();
+                    meta.edit = Some(MetaLineEdit {
+                        kind: MetaLineEditKind::InsertAt(insert_idx),
+                        original: seed.clone(),
+                        cursor: seed.len(),
+                        pristine_change: false,
+                        text: seed,
+                    });
+                }
+            }
+            KeyCode::Char('d') if no_ctrl_alt => {
+                meta.pending_d = true;
+            }
+            KeyCode::Char('x') if no_ctrl_alt => {
+                if let Err(err) = self.begin_meta_line_edit() {
+                    meta.status_msg = Some(err);
+                } else if let Some(&raw_idx) = meta.raw_indices.get(meta.cursor) {
+                    let mut raw = self.table.all_standard_metadata_records_vec();
+                    if raw_idx < raw.len() {
+                        raw.remove(raw_idx);
+                        match self.apply_meta_lines_change(raw, "delete metadata line".into()) {
+                            Ok(()) => {
+                                let cur = meta.cursor;
+                self.refresh_meta_detail_state(&mut meta, cur);
+                                if meta.entries.is_empty() {
+                                    self.table_focus = if self.visible_dims().0 == 0
+                                        && self.has_selectable_header()
+                                    {
+                                        TableFocus::Header
+                                    } else {
+                                        TableFocus::Data
+                                    };
+                                    self.clamp_cursor_and_scroll();
+                                    self.status_msg =
+                                        Some("Removed last metadata line (u to undo)".into());
+                                    return AppAction::Continue;
+                                }
+                                let msg = "Deleted metadata line (u to undo)".to_string();
+                                meta.status_msg = Some(msg.clone());
+                                self.status_msg = Some(msg);
+                            }
+                            Err(err) => meta.status_msg = Some(err),
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('u') if no_ctrl_alt => {
+                self.traverse_history(false);
+                let cur = meta.cursor;
+                self.refresh_meta_detail_state(&mut meta, cur);
+                if meta.entries.is_empty() {
+                    return AppAction::Continue;
+                }
+                meta.status_msg.clone_from(&self.status_msg);
+            }
+            KeyCode::Char('U') if no_ctrl_alt => {
+                self.traverse_history(true);
+                let cur = meta.cursor;
+                self.refresh_meta_detail_state(&mut meta, cur);
+                if meta.entries.is_empty() {
+                    return AppAction::Continue;
+                }
+                meta.status_msg.clone_from(&self.status_msg);
+            }
+            KeyCode::Char('r' | 'R') if ctrl => {
+                self.traverse_history(true);
+                let cur = meta.cursor;
+                self.refresh_meta_detail_state(&mut meta, cur);
+                if meta.entries.is_empty() {
+                    return AppAction::Continue;
+                }
+                meta.status_msg.clone_from(&self.status_msg);
             }
             _ => {}
         }
@@ -5458,10 +7201,11 @@ impl App {
                 control.clear_focus();
             }
         }
+        let len = meta.entries.len();
         clamp_cursor_scroll(
             &mut meta.cursor,
             &mut meta.scroll_offset,
-            n,
+            len,
             self.list_viewport_rows(),
         );
         self.mode = Mode::MetaDetail(meta);
@@ -5559,18 +7303,25 @@ impl App {
                 format!("{col_ref} == \"{escaped}\"")
             }
         };
-        let mut next = self.view().clone();
-        match next.push_drilldown(&self.table, expr.clone()) {
-            Ok(()) => {
-                let rows = next.row_indices.len();
-                self.push_view(next);
-                let verb = if negate { "Excluded" } else { "Filtered" };
-                self.status_msg = Some(format!("{verb}: {expr} ({rows} rows, Esc/q to pop)"));
-            }
-            Err(err) => {
-                self.status_msg = Some(err.to_string());
-            }
+        if let Err(error) = self.apply_quick_filter(expr, negate) {
+            self.status_msg = Some(error);
         }
+    }
+
+    /// Repeated shortcuts must not add a layer or discard redo history.
+    /// Keep explicit filter editing and report drill-downs independent.
+    fn apply_quick_filter(&mut self, expr: String, exclude: bool) -> Result<(), String> {
+        if self.view().filter_rules.iter().any(|rule| rule.enabled && rule.expr.trim() == expr) {
+            self.status_msg = Some(format!("Filter already active: {expr}"));
+            return Ok(());
+        }
+        let mut next = self.view().clone();
+        next.push_drilldown(&self.table, expr.clone()).map_err(|err| err.to_string())?;
+        let rows = next.row_indices.len();
+        self.push_view(next);
+        let verb = if exclude { "Excluded" } else { "Filtered" };
+        self.status_msg = Some(format!("{verb}: {expr} ({rows} rows, Esc/q to pop)"));
+        Ok(())
     }
 
     fn open_cursor_cmp_filter(&mut self, op: &str) {
@@ -5588,11 +7339,39 @@ impl App {
         }
     }
 
-    /// If `search` targets a specific non-transposed column that has since been hidden,
-    /// returns that column's display name so navigation (`n`/`N`) and filter escalation (`g=`/`g!`)
-    /// stay strictly consistent instead of silently diverging.
+    fn search_field_at(&self, scope: SearchScope, display_col: usize) -> Option<usize> {
+        if scope == SearchScope::CurrentCol && !self.view().transposed {
+            self.view().col_order.get(display_col).copied()
+        } else {
+            None
+        }
+    }
+
+    fn capture_search_field(&mut self, scope: SearchScope, display_col: usize) -> Option<usize> {
+        let field = self.search_field_at(scope, display_col);
+        self.last_search_field = field.map(|col| crate::table::ColumnIdentity::capture(&self.table, col));
+        field
+    }
+
+    // A recreated extra column may have exactly the same name and index.
+    fn search_target_unavailable(&self, search: &LastSearch) -> bool {
+        search.scope == SearchScope::CurrentCol && match search.phys_col {
+            Some(col) => self.last_search_field.as_ref()
+                .is_none_or(|field| !field.matches_physical(&self.table, col)),
+            None => !self.view().transposed,
+        }
+    }
+
+    fn hidden_search_hint(&self, search: &LastSearch, name: &str) -> String {
+        if search.phys_col.is_some_and(|col| col < self.table.num_cols()) {
+            format!("Search column '{name}' is hidden · _ restore column · / new search")
+        } else {
+            "Search column no longer available · / new search".into()
+        }
+    }
+
     pub(crate) fn hidden_search_col_name(&self, search: &LastSearch) -> Option<String> {
-        if search.scope != SearchScope::CurrentCol || self.view().transposed {
+        if search.scope != SearchScope::CurrentCol {
             return None;
         }
         let phys = search.phys_col?;
@@ -5608,38 +7387,46 @@ impl App {
         )
     }
 
-    fn resolve_search_col_ref(&self, scope: SearchScope, phys_col: Option<usize>) -> String {
-        if scope == SearchScope::WholeRow {
-            return "$*".to_string();
+    fn resolve_search_col_ref(&self, scope: SearchScope, field: Option<usize>) -> Result<String, &'static str> {
+        match scope {
+            SearchScope::WholeRow => Ok("$*".into()),
+            SearchScope::AllVisibleCols => Ok("$0".into()),
+            SearchScope::CurrentCol if field.is_none() && self.view().transposed =>
+                Err("A transposed column spans fields · :transpose then search a field"),
+            SearchScope::CurrentCol => field
+                .filter(|p| self.view().col_order.contains(p))
+                .and_then(|p| format_col_expr_ref(p, &self.table, &self.view().col_order))
+                .ok_or("Search column no longer available · / new search"),
         }
-        if scope == SearchScope::AllVisibleCols || self.view().transposed {
-            return "$0".to_string();
+    }
+
+    fn filterable_search(&mut self, exclude: bool) -> Option<String> {
+        let Some(last) = self.last_search.as_ref().filter(|s| s.exact_cell || !s.query.is_empty()) else {
+            self.status_msg = Some("No previous search".into());
+            return None;
+        };
+        if self.search_target_unavailable(last) {
+            self.status_msg = Some("Original search column unavailable · / new search".into());
+            return None;
         }
-        phys_col
-            .or_else(|| self.current_phys_col())
-            .and_then(|p| format_col_expr_ref(p, &self.table, &self.view().col_order))
-            .unwrap_or_else(|| "$0".to_string())
+        if let Some(name) = self.hidden_search_col_name(last) {
+            self.status_msg = Some(self.hidden_search_hint(last, &name));
+            return None;
+        }
+        match self.resolve_search_col_ref(last.scope, last.phys_col) {
+            Ok(reference) => Some(last.options.filter_expr(&last.query, &reference, last.exact_cell, exclude)),
+            Err(reason) => {
+                self.status_msg = Some(reason.into());
+                None
+            }
+        }
     }
 
     fn apply_last_search_filter(&mut self, exclude: bool) {
-        let Some(last) = self.last_search.clone() else {
-            self.status_msg = Some("No previous search".to_string());
-            return;
-        };
-        if !last.exact_cell && last.query.is_empty() {
-            self.status_msg = Some("No previous search".to_string());
-            return;
-        }
-        if let Some(hidden_name) = self.hidden_search_col_name(&last) {
-            self.status_msg = Some(format!(
-                "Search column '{hidden_name}' is hidden — press '/' to re-search or 'u' to unhide"
-            ));
-            return;
-        }
-        let col_ref = self.resolve_search_col_ref(last.scope, last.phys_col);
-        let expr = last.options.filter_expr(&last.query, &col_ref, last.exact_cell, exclude);
+        let Some(expr) = self.filterable_search(exclude) else { return };
         match self.apply_filter_expr(expr.clone()) {
             Ok(()) => {
+                self.table_focus = TableFocus::Data;
                 if let Some(ref mut ls) = self.last_search {
                     ls.highlight_active = false;
                 }
@@ -5656,16 +7443,8 @@ impl App {
     }
 
     fn escalate_last_search_to_filter(&mut self) {
-        let Some(last) = self.last_search.clone() else {
-            self.status_msg = Some("No previous search".to_string());
-            return;
-        };
-        if !last.exact_cell && last.query.is_empty() {
-            self.status_msg = Some("No previous search".to_string());
-            return;
-        }
-        let col_ref = self.resolve_search_col_ref(last.scope, last.phys_col);
-        let expr = last.options.filter_expr(&last.query, &col_ref, last.exact_cell, false);
+        let Some(expr) = self.filterable_search(false) else { return };
+        self.table_focus = TableFocus::Data;
         if let Some(ref mut ls) = self.last_search {
             ls.highlight_active = false;
         }
@@ -5673,6 +7452,7 @@ impl App {
     }
 
     fn enter_search(&mut self, forward: bool, scope: SearchScope) {
+        self.status_msg = None;
         self.mode = Mode::Search(SearchState {
             forward,
             scope,
@@ -5686,9 +7466,11 @@ impl App {
             options: SearchOptions::default(),
             origin: self.cursor,
             origin_scroll: self.scroll_offset,
+            origin_focus: self.table_focus,
             history: self.search_history.clone(),
             focus: search_prompt::Focus::Input,
         });
+        self.table_focus = TableFocus::Data;
     }
 
     fn search_current_cell(&mut self, forward: bool) {
@@ -5702,7 +7484,7 @@ impl App {
             forward,
             scope: SearchScope::CurrentCol,
             exact_cell: true,
-            phys_col: self.current_phys_col(),
+            phys_col: self.capture_search_field(SearchScope::CurrentCol, self.cursor.1),
             highlight_active: true,
             options: SearchOptions::default(),
         };
@@ -5745,10 +7527,12 @@ impl App {
     }
 
     fn execute_search(&mut self, search: &LastSearch, forward: bool) {
+        if self.search_target_unavailable(search) {
+            self.status_msg = Some("Original search column unavailable · / new search".into());
+            return;
+        }
         if let Some(hidden_name) = self.hidden_search_col_name(search) {
-            self.status_msg = Some(format!(
-                "Search column '{hidden_name}' is hidden — press '/' to re-search or 'u' to unhide"
-            ));
+            self.status_msg = Some(self.hidden_search_hint(search, &hidden_name));
             return;
         }
         let hit = self.find_next_match(search, forward, self.cursor);
@@ -5762,7 +7546,10 @@ impl App {
         hit: Option<(usize, usize)>,
     ) {
         if let Some(pos) = hit {
-            let wrapped = if search.scope == SearchScope::WholeRow {
+            self.table_focus = TableFocus::Data;
+            let wrapped = if search.scope == SearchScope::WholeRow
+                || (self.view().transposed && search.phys_col.is_some())
+            {
                 let axis = |position: (usize, usize)| if self.view().transposed { position.1 } else { position.0 };
                 if forward { axis(pos) <= axis(self.cursor) } else { axis(pos) >= axis(self.cursor) }
             } else if forward {
@@ -5842,11 +7629,25 @@ impl App {
         if (!search.exact_cell && search.query.is_empty()) || self.hidden_search_col_name(search).is_some() {
             return None;
         }
+        let matcher = SearchMatcher::with_options(&search.query, search.exact_cell, search.options);
+        // A field search started in the ordinary grid now runs horizontally.
+        // The optional first screen column contains labels, never data.
+        if self.view().transposed && let Some(field) = search.phys_col {
+            let row = self.view().col_order.iter().position(|&col| col == field)?;
+            let records = &self.view().row_indices;
+            let labels = usize::from(self.table.headers().is_some());
+            let start = start.1.checked_sub(labels)
+                .unwrap_or_else(|| if forward { records.len().saturating_sub(1) } else { 0 });
+            return (1..=records.len()).find_map(|offset| {
+                let col = search_step(start, offset, records.len(), forward);
+                matcher.matches(&self.table.cell(records[col] as usize, field)).then_some((row, col + labels))
+            });
+        }
         let start = (start.0, self.search_display_col(search, start.1));
         next_match(
             &self.table, self.view(), self.visible_dims(),
             SearchMotion { scope: search.scope, start, forward },
-            &SearchMatcher::with_options(&search.query, search.exact_cell, search.options), || false,
+            &matcher, || false,
         )
     }
     fn search_display_col(&self, search: &LastSearch, fallback: usize) -> usize {
@@ -5868,6 +7669,10 @@ struct SearchMotion {
     forward: bool,
 }
 
+fn search_step(start: usize, offset: usize, len: usize, forward: bool) -> usize {
+    if forward { (start + offset) % len } else { (start + len - offset % len) % len }
+}
+
 fn next_match(
     table: &DataTable,
     view: &TableView,
@@ -5884,9 +7689,7 @@ fn next_match(
     }
     let start_row = start.0.min(rows - 1);
     let start_col = start.1.min(cols - 1);
-    let step = |start: usize, offset: usize, len: usize| {
-        if forward { (start + offset) % len } else { (start + len - offset % len) % len }
-    };
+    let step = |start, offset, len| search_step(start, offset, len, forward);
     if scope == SearchScope::CurrentCol || cols == 1 {
         for offset in 1..=rows {
             if stale() {
@@ -6266,6 +8069,70 @@ pub(crate) fn is_delete_prev_word_key(key: KeyEvent) -> bool {
 ///
 /// Matches Vim's `c_CTRL-W` and ViTab's modal inputs (`prev_word_start`): skips trailing
 /// whitespace, then deletes one contiguous run of either word characters or punctuation.
+fn edit_single_line_key(text: &mut String, cursor: &mut usize, key: KeyEvent) {
+    let mut cur = (*cursor).min(text.len());
+    while cur > 0 && !text.is_char_boundary(cur) {
+        cur -= 1;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Left if plain => {
+            if cur > 0 {
+                cur = text[..cur]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(idx, _)| idx);
+            }
+        }
+        KeyCode::Right if plain => {
+            if cur < text.len()
+                && let Some(ch) = text[cur..].chars().next()
+            {
+                cur += ch.len_utf8();
+            }
+        }
+        KeyCode::Home => cur = 0,
+        KeyCode::End => cur = text.len(),
+        KeyCode::Char('a' | 'A') if ctrl => cur = 0,
+        KeyCode::Char('e' | 'E') if ctrl => cur = text.len(),
+        KeyCode::Char('u' | 'U') if ctrl => {
+            text.drain(..cur);
+            cur = 0;
+        }
+        _ if is_delete_prev_word_key(key) => {
+            let start = prev_word_boundary(text, cur);
+            text.drain(start..cur);
+            cur = start;
+        }
+        KeyCode::Backspace => {
+            if cur > 0 {
+                let prev = text[..cur]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(idx, _)| idx);
+                text.drain(prev..cur);
+                cur = prev;
+            }
+        }
+        KeyCode::Delete => {
+            if cur < text.len()
+                && let Some(ch) = text[cur..].chars().next()
+            {
+                text.drain(cur..cur + ch.len_utf8());
+            }
+        }
+        KeyCode::Char(ch) if plain && !matches!(ch, '\r' | '\n') => {
+            text.insert(cur, ch);
+            cur += ch.len_utf8();
+        }
+        _ => {}
+    }
+    *cursor = cur;
+}
+
 fn prev_word_boundary(s: &str, cursor: usize) -> usize {
     let mut pos = cursor.min(s.len());
     while pos > 0 && !s.is_char_boundary(pos) {
@@ -6322,16 +8189,16 @@ pub(crate) fn detail_search_ghost(
     cursor: usize,
     query: &str,
 ) -> Option<(String, String)> {
-    if query.is_empty() || rows.is_empty() {
+    if rows.is_empty() {
         return None;
     }
     let n = rows.len();
     for step in 0..n {
         let r = &rows[(cursor + step) % n];
-        if let Some(res) = modals::prefix_ghost_suffix(query, &r.label) {
+        if let Some(res) = modals::literal_search_ghost(query, &r.label) {
             return Some(res);
         }
-        if let Some(res) = modals::prefix_ghost_suffix(query, &r.value) {
+        if let Some(res) = modals::literal_search_ghost(query, &r.value) {
             return Some(res);
         }
     }
@@ -6344,17 +8211,17 @@ pub(crate) fn compare_search_ghost(
     cursor: usize,
     query: &str,
 ) -> Option<(String, String)> {
-    if query.is_empty() || fields.is_empty() {
+    if fields.is_empty() {
         return None;
     }
     let n = fields.len();
     for step in 0..n {
         let f = &fields[(cursor + step) % n];
-        if let Some(res) = modals::prefix_ghost_suffix(query, strip_tree_prefix(&f.name)) {
+        if let Some(res) = modals::literal_search_ghost(query, strip_tree_prefix(&f.name)) {
             return Some(res);
         }
         for v in &f.values {
-            if let Some(res) = modals::prefix_ghost_suffix(query, v) {
+            if let Some(res) = modals::literal_search_ghost(query, v) {
                 return Some(res);
             }
         }
@@ -6380,6 +8247,18 @@ fn jump_detail_row(
             matcher.matches(&r.label) || matcher.matches(&r.value)
         },
     )
+}
+
+pub(crate) fn meta_search_ghost(meta: &MetaDetailState) -> Option<(String, String)> {
+    let entry = meta.entries.get(meta.cursor)?;
+    let query = &meta.search_query;
+    let mut fields = [&entry.key, &entry.value, &entry.raw].into_iter();
+    fields.find_map(|field| {
+        if meta.raw_mode && field != &entry.raw {
+            return None;
+        }
+        modals::literal_search_ghost(query, field)
+    })
 }
 
 fn find_meta_match(
@@ -6538,20 +8417,33 @@ impl TtyOutput {
 
 impl io::Write for TtyOutput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
+        let result = match self {
             Self::Stdout(out) => out.write(buf),
             #[cfg(unix)]
             Self::DevTty(file) => file.write(buf),
-        }
+        };
+        finish_terminal_output(result, buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
+        let result = match self {
             Self::Stdout(out) => out.flush(),
             #[cfg(unix)]
             Self::DevTty(file) => file.flush(),
-        }
+        };
+        finish_terminal_output(result, ())
     }
+}
+
+// Ratatui retries showing a hidden cursor in Drop and prints any error to stderr.
+// Once the PTY is gone, stderr can be gone too. Discard only presentation bytes
+// on a confirmed hangup, and surface ordinary I/O failures to the caller.
+fn finish_terminal_output<T>(result: io::Result<T>, _discarded: T) -> io::Result<T> {
+    #[cfg(unix)]
+    if result.is_err() && terminal_disconnected().unwrap_or(false) {
+        return Ok(_discarded);
+    }
+    result
 }
 
 struct TerminalOutput {
@@ -6583,18 +8475,53 @@ struct TerminalSession {
     terminal: Terminal<CrosstermBackend<TerminalOutput>>,
 }
 
+/// A detached PTY can still report itself as a terminal and return EOF forever.
+/// Check the kernel's hangup flag without consuming any of crossterm's input.
+#[cfg(unix)]
+fn terminal_disconnected() -> io::Result<bool> {
+    let mut input = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: input is one initialized, writable pollfd and the timeout is zero.
+    if unsafe { libc::poll(&mut input, 1, 0) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
+}
+
 thread_local! {
     static TUI_OWNS_TERMINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn enter_screen(mut output: impl io::Write) -> io::Result<()> {
+    crossterm::execute!(output, EnterAlternateScreen, EnableBracketedPaste)?;
+    // Request distinct Shift+Enter and Shift+Space events from capable terminals.
+    #[cfg(unix)]
+    crossterm::execute!(
+        output,
+        event::PushKeyboardEnhancementFlags(event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )?;
+    Ok(())
+}
+
+fn leave_screen(mut output: impl io::Write) -> io::Result<()> {
+    #[cfg(unix)]
+    crossterm::queue!(output, event::PopKeyboardEnhancementFlags)?;
+    crossterm::execute!(output, DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show)
 }
 
 impl TerminalSession {
     fn enter() -> io::Result<Self> {
         let out = TtyOutput::open()?;
         // When stdin was piped (and already read to EOF by main), reattach fd 0 to the
-        // controlling PTY on Unix so crossterm's raw mode and mio/kqueue event reader receive
+        // controlling PTY on Unix so crossterm's raw mode and event reader receive
         // keyboard input. Prefer duplicating an already-open readable TTY fd (stdout/stderr)
-        // because macOS kqueue rejects EVFILT_READ on `/dev/tty` with EINVAL, whereas the
-        // actual PTY slave fd (`/dev/ttysXXX`) works identically to normal interactive launch.
+        // so input and hangup detection use the same PTY as normal interactive launch.
         #[cfg(unix)]
         if !io::stdin().is_terminal() {
             use std::os::fd::AsRawFd;
@@ -6652,21 +8579,18 @@ impl TerminalSession {
             }
         };
         let mut session = Self { terminal };
-        crossterm::execute!(session.terminal.backend_mut(), EnterAlternateScreen)?;
+        enter_screen(session.terminal.backend_mut())?;
         Ok(session)
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = crossterm::execute!(
-            self.terminal.backend_mut(),
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
+        if TUI_OWNS_TERMINAL.replace(false) {
+            let _ = disable_raw_mode();
+            let _ = leave_screen(self.terminal.backend_mut());
+        }
         let _ = self.terminal.show_cursor();
-        TUI_OWNS_TERMINAL.set(false);
     }
 }
 
@@ -6700,10 +8624,10 @@ fn install_tui_panic_hook() {
         std::panic::set_hook(Box::new(move |info| {
             // Only the UI thread owns the active terminal. A failed background
             // preview must not change raw mode or close its alternate screen.
-            if TUI_OWNS_TERMINAL.try_with(std::cell::Cell::get).unwrap_or(false) {
+            if TUI_OWNS_TERMINAL.try_with(|owned| owned.replace(false)).unwrap_or(false) {
                 let _ = disable_raw_mode();
                 if let Ok(mut tty) = TtyOutput::open() {
-                    let _ = crossterm::execute!(tty, LeaveAlternateScreen, crossterm::cursor::Show);
+                    let _ = leave_screen(&mut tty);
                 }
             }
             prev(info);
@@ -6733,6 +8657,7 @@ pub fn run_tui(mut app: App) -> io::Result<()> {
         diff.right.background_previews = worker.is_some();
     }
     let mut redraw = true;
+    let mut drawn_size = None;
     let mut preview_right = false;
     let mut preview_comparison = false;
     loop {
@@ -6746,8 +8671,11 @@ pub fn run_tui(mut app: App) -> io::Result<()> {
         let mut term_h = size.height;
         sync_viewport(&mut app, term_w, term_h);
 
-        if redraw {
+        // A resize can precede crossterm's first SIGWINCH subscription, and a
+        // PTY without a controlling session may never send the signal at all.
+        if redraw || drawn_size != Some(size) {
             session.terminal.draw(|frame| render::draw(frame, &app))?;
+            drawn_size = Some(size);
             app.active_table_mut().search_frame_drawn();
         }
         let right = app.active_right();
@@ -6770,9 +8698,20 @@ pub fn run_tui(mut app: App) -> io::Result<()> {
         } else {
             flash_wait
         };
-        if let Some(timeout) = poll_for && !event::poll(timeout)? {
-            redraw = false;
-            continue;
+        // EOF is readable but produces no key. Use a bounded wait on Unix so a
+        // detached terminal always returns to the hangup check, even when idle.
+        #[cfg(unix)]
+        let poll_for = Some(poll_for.unwrap_or(Duration::MAX).min(Duration::from_millis(100)));
+        if let Some(timeout) = poll_for {
+            let ready = event::poll(timeout);
+            #[cfg(unix)]
+            if terminal_disconnected()? {
+                break;
+            }
+            if !ready? {
+                redraw = false;
+                continue;
+            }
         }
 
         redraw = true;
@@ -6781,8 +8720,10 @@ pub fn run_tui(mut app: App) -> io::Result<()> {
                 let mut action = app.handle_key(key);
                 sync_viewport(&mut app, term_w, term_h);
                 // Drain a small batch of immediately queued key events for snappy rapid scrolling.
+                // The Unix poll backend checks its timeout before its parser queue.
+                let drain_wait = if cfg!(unix) { Duration::from_micros(50) } else { Duration::ZERO };
                 for _ in 0..16 {
-                    if action != AppAction::Continue || !event::poll(Duration::ZERO)? {
+                    if action != AppAction::Continue || !event::poll(drain_wait)? {
                         break;
                     }
                     match event::read()? {
@@ -6795,6 +8736,7 @@ pub fn run_tui(mut app: App) -> io::Result<()> {
                             term_h = h;
                             sync_viewport(&mut app, term_w, term_h);
                         }
+                        Event::Paste(text) => app.paste_input(&text),
                         _ => {}
                     }
                 }
@@ -6814,11 +8756,42 @@ pub fn run_tui(mut app: App) -> io::Result<()> {
                 term_h = h;
                 sync_viewport(&mut app, term_w, term_h);
             }
+            Event::Paste(text) => app.paste_input(&text),
             _ => {}
         }
     }
 
     Ok(())
+}
+
+/// Build the startup history for a directly opened or interactively chosen table.
+pub fn build_tui_app(
+    table: DataTable,
+    source_path: Option<std::path::PathBuf>,
+    source_bio_format: crate::table::BioFormat,
+    view: TableView,
+    load_opts: LoadOptions,
+    table_replaced: bool,
+) -> App {
+    let mut initial_view = TableView::initial(&table);
+    initial_view.col_order = (0..table.base_num_cols()).collect();
+    if table_replaced
+        && let Some(t_pos) = view.cli_prefix_ops.iter().rposition(|op| match op {
+            crate::ops::PipelineOp::Transpose => true,
+            crate::ops::PipelineOp::Analysis(kind, _) => kind.produces_summary(),
+            _ => false,
+        })
+    {
+        initial_view.cli_prefix_ops = view.cli_prefix_ops[..=t_pos].to_vec();
+        initial_view.prefix_col_order = Some(initial_view.col_order.clone());
+    }
+    let mut app = App::new(table, source_path, Some(initial_view.clone()));
+    app.source_bio_format = source_bio_format;
+    app.load_opts = load_opts;
+    if view != initial_view {
+        app.push_startup_view(view);
+    }
+    app
 }
 
 pub use crate::table::is_col_mostly_numeric;
@@ -6874,6 +8847,586 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    fn review_table() -> App {
+        let data = b"## note\n## tag=alpha\nid\tgroup\nR1\tA\nR2\tB\nR3\tA\nR4\tB\nR5\tA\nR6\tB\nR7\tA\nR8\tB\n";
+        App::new(make_table(data), None, None)
+    }
+
+    fn send_keys(app: &mut App, input: &str) {
+        for ch in input.chars() {
+            app.handle_key(match ch {
+                '\n' => enter(),
+                '\t' => tab(),
+                '\x1b' => esc(),
+                '\x16' => ctrl('v'),
+                _ => key(ch),
+            });
+        }
+    }
+
+    fn assert_no_repeat(app: &mut App) {
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.table_focus, TableFocus::Data);
+        assert!(app.review.is_none());
+        let rows = app.view().row_indices.clone();
+        let position = app.history.step_position();
+        app.handle_key(key('.'));
+        assert_eq!(app.view().row_indices, rows);
+        assert_eq!(app.history.step_position(), position);
+        assert!(app.status_msg.as_deref().unwrap().starts_with("No edit to repeat"));
+    }
+
+    #[test]
+    fn repeat_stops_at_rejected_detail_review_and_summary_edits() {
+        for op in ["i", "cw", "o"] {
+            let mut app = review_table();
+            send_keys(&mut app, ":cut group\ndd\n");
+            assert!(matches!(app.mode, Mode::RowDetail(_)));
+            // The hidden ID remains available for inspection, but not editing.
+            send_keys(&mut app, &format!("gg{op}"));
+            assert!(matches!(&app.mode, Mode::RowDetail(d)
+                if d.status_msg.as_deref().is_some_and(|s| s.contains("Hidden"))));
+            send_keys(&mut app, "q");
+            assert_no_repeat(&mut app);
+        }
+        let mut app = review_table();
+        send_keys(&mut app, "dd:diffself opened\ndo");
+        assert!(app.review.is_some());
+        send_keys(&mut app, "q");
+        assert_no_repeat(&mut app);
+
+        let mut app = review_table();
+        send_keys(&mut app, "ddC\x1bKc");
+        assert!(matches!(&app.mode, Mode::SummaryModal(s) if s.status_msg.is_some()));
+        send_keys(&mut app, "qq");
+        assert_no_repeat(&mut app);
+    }
+
+    #[test]
+    fn repeat_stops_at_read_only_metadata_and_vim_attempts() {
+        let path = PathBuf::from("examples/synthetic-variants.example.vcf");
+        let mut app = App::new(
+            DataTable::from_path(&path, LoadOptions::default()).unwrap(), Some(path), None,
+        );
+        for op in ["dd", "x", "i", "a", "cw", "o", "O"] {
+            send_keys(&mut app, "ddkk\n");
+            send_keys(&mut app, op);
+            assert!(matches!(&app.mode, Mode::MetaDetail(m)
+                if m.status_msg.as_deref().is_some_and(|s| s.contains("read-only"))), "{op}");
+            send_keys(&mut app, "q\x1b");
+            assert_no_repeat(&mut app);
+            app.handle_key(key('u'));
+        }
+        for selection in ["", "V", "v", "\x16"] {
+            send_keys(&mut app, "dd");
+            send_keys(&mut app, selection);
+            let mode = app.mode.clone();
+            assert_eq!(app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)), AppAction::Continue);
+            assert_eq!(app.mode, mode);
+            assert!(app.status_msg.as_deref().unwrap().contains("Vim"));
+            if !selection.is_empty() {
+                app.handle_key(esc());
+            }
+            assert_no_repeat(&mut app);
+            app.handle_key(key('u'));
+        }
+    }
+
+    #[test]
+    fn repeat_distinguishes_grid_paste_from_query_input() {
+        for (keys, text) in [("ddk", "text"), ("dd", "\"unterminated\tfield")] {
+            let mut app = review_table();
+            send_keys(&mut app, keys);
+            app.paste_input(text);
+            assert_eq!(app.history.step_position(), (1, 1));
+            if app.table_focus == TableFocus::Header {
+                app.handle_key(key('j'));
+            }
+            assert_no_repeat(&mut app);
+        }
+        for selection in ["V", "v", "\x16"] {
+            let mut app = review_table();
+            send_keys(&mut app, "dd");
+            send_keys(&mut app, selection);
+            let mode = app.mode.clone();
+            app.paste_input("new value");
+            assert_eq!(app.mode, mode);
+            assert!(app.status_msg.as_deref().unwrap().contains("terminal paste"));
+            app.handle_key(esc());
+            assert_no_repeat(&mut app);
+        }
+        for (keys, text) in [(":", "mutate id = bad()"), ("/", "id"), ("", "")] {
+            let mut app = review_table();
+            send_keys(&mut app, "dd");
+            send_keys(&mut app, keys);
+            app.paste_input(text);
+            if !keys.is_empty() {
+                app.handle_key(esc());
+            }
+            app.handle_key(key('.'));
+            assert_eq!(app.view().row_indices.as_ref(), &[2,3,4,5,6,7], "{keys}");
+        }
+    }
+
+    #[test]
+    fn repeat_preserves_inspection_and_incomplete_prefixes_but_not_cancelled_edits() {
+        for action in ["\nq", "Kq", ":diffself opened\nq", "kk\nd\x1bq\x1b", "c\x1b", "d\x1b"] {
+            let mut app = review_table();
+            send_keys(&mut app, "dd");
+            send_keys(&mut app, action);
+            app.handle_key(key('.'));
+            assert_eq!(app.view().row_indices.as_ref(), &[2,3,4,5,6,7], "{action:?}");
+        }
+        for action in ["kk\ni", "kk\no", "kk\ncw"] {
+            let mut app = review_table();
+            send_keys(&mut app, "dd");
+            send_keys(&mut app, action);
+            assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.edit.is_some()));
+            app.handle_key(ctrl('c'));
+            send_keys(&mut app, "q\x1b");
+            assert_no_repeat(&mut app);
+        }
+    }
+
+    #[test]
+    fn rejected_counts_do_not_target_data_or_repeat_a_delete() {
+        for keys in ["kk2dd", "kk2cw", "kk2.", "kk2p", "kk2P", "kk2d\x1b", "kk2\x1b"] {
+            let mut app = review_table();
+            send_keys(&mut app, "dd");
+            send_keys(&mut app, keys);
+            assert_eq!(app.table_focus, TableFocus::MetaBanner, "{keys:?}");
+            assert_eq!(app.mode, Mode::Normal);
+            assert!(app.pending_key().is_none() && app.count_buf().is_empty());
+            assert_eq!(app.history.step_position(), (1, 1));
+            assert_eq!(app.view().row_indices.as_ref(), &[1,2,3,4,5,6,7]);
+            assert_eq!(app.table.meta_lines().len(), 2);
+            send_keys(&mut app, "dd");
+            assert!(app.table.meta_lines().is_empty());
+            assert_eq!(app.view().row_indices.len(), 7);
+        }
+        for keys in ["dd3cw.", "dd3dw.", "ddk3ddj."] {
+            let mut app = review_table();
+            send_keys(&mut app, keys);
+            assert_eq!(app.view().row_indices.as_ref(), &[1,2,3,4,5,6,7], "{keys}");
+            assert!(app.table.headers().is_some());
+        }
+        let mut app = review_table();
+        app.apply_filter_expr("$group == B".into()).unwrap();
+        send_keys(&mut app, "2dd");
+        assert_eq!(app.view().row_indices.as_ref(), &[5,7]);
+    }
+
+    #[test]
+    fn rejected_structural_edits_cannot_replay_an_earlier_delete() {
+        for keys in ["kVjp\x1b", "kVjc\x1b", "kVjm\x1b", "k3xj", "kki\x1b",
+                     "kVj:s/R2/NEW/\n\x1b\x1b", "kVj:vim\n\x1b\x1b"] {
+            let mut app = review_table();
+            send_keys(&mut app, "dd");
+            send_keys(&mut app, keys);
+            assert_eq!(app.mode, Mode::Normal, "{keys:?}");
+            send_keys(&mut app, ".");
+            assert_eq!(app.view().row_indices.as_ref(), &[1,2,3,4,5,6,7], "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn search_filter_stays_on_its_field_after_reorder_rename_and_transpose() {
+        let data = b"id\tgroup\tnote\nR1\tA\tA\nR2\tB\tA\nR3\tA\tC\n";
+        for action in ["g=", "g!", "gF"] {
+            let mut app = App::new(make_table(data), None, None);
+            send_keys(&mut app, "l*");
+            app.commit_header_rename(1, "team".into()).unwrap();
+            ex::execute_ex_command(&mut app, "cut note,id,team").unwrap();
+            ex::execute_ex_command(&mut app, "transpose").unwrap();
+            send_keys(&mut app, action);
+            if action == "gF" {
+                let Mode::FilterModal(ref fm) = app.mode else { panic!("expected filter draft") };
+                assert_eq!(fm.rules[fm.cursor].expr, "$team == \"A\"");
+                assert!(app.view().filter_rules.is_empty());
+            } else {
+                let expected: &[u32] = if action == "g=" { &[0, 2] } else { &[1] };
+                assert_eq!(app.view().row_indices.as_ref(), expected, "{action}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_filter_rejects_hidden_replaced_and_transposed_screen_columns() {
+        for action in ["g=", "g!", "gF"] {
+            for setup in [
+                "l*-:transpose\n",
+                ":transpose\nl*",
+                ":transpose\nl*:transpose\n",
+                ":addcol tag = $group\n*u:addcol tag = $id\n",
+            ] {
+                let mut app = review_table();
+                send_keys(&mut app, setup);
+                let before = (app.cursor, app.history.step_position(), app.view().row_indices.clone());
+                send_keys(&mut app, action);
+                assert_eq!(app.mode, Mode::Normal, "{setup} {action}");
+                assert!(app.view().filter_rules.is_empty(), "{setup} {action}");
+                assert_eq!((app.cursor, app.history.step_position(), app.view().row_indices.clone()), before);
+                assert!(app.status_msg.is_some(), "{setup} {action}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_after_transpose_tracks_the_field_for_navigation_and_filtering() {
+        let raw = b"id\tgroup\tnote\nR1\tA\tA\nR2\tB\tA\nR3\tA\tC\n";
+        let mut app = App::new(make_table(raw), None, None);
+        send_keys(&mut app, "l*:transpose\n");
+        app.cursor = (2, 1); // Note in R1 matches too, but it was never the search target.
+        send_keys(&mut app, "n");
+        assert_eq!(app.cursor, (1, 3));
+        send_keys(&mut app, "N");
+        assert_eq!(app.cursor, (1, 1));
+        send_keys(&mut app, "g=");
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 2]);
+
+        let mut app = review_table();
+        send_keys(&mut app, ":transpose\nl*");
+        let col = app.cursor.1;
+        send_keys(&mut app, "n");
+        assert_eq!(app.cursor.1, col);
+        send_keys(&mut app, ":transpose\n");
+        let cursor = app.cursor;
+        send_keys(&mut app, "n");
+        assert_eq!(app.cursor, cursor);
+        assert!(app.status_msg.as_deref().unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn search_filter_distinguishes_history_identity_from_an_identical_slot() {
+        let mut app = review_table();
+        send_keys(&mut app, ":addcol tag = $group\n*u");
+        app.handle_key(ctrl('r'));
+        send_keys(&mut app, "g=");
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 2, 4, 6]);
+
+        let mut app = review_table();
+        send_keys(&mut app, "oNEW\tA\n*u");
+        let previous = app.history.step_position();
+        send_keys(&mut app, "g=");
+        assert_eq!(app.history.step_position(), previous);
+        assert!(app.status_msg.as_deref().unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn live_search_filter_uses_origin_even_when_a_preview_moved_the_cursor() {
+        for op in ['s', 'x', 'f'] {
+            let mut app = App::new(make_table(b"id\tNF\tnote\nR1\tA\tA\nR2\tB\tA\nR3\tA\tC\n"), None, None);
+            app.cursor = (0, 1);
+            app.enter_search(true, SearchScope::CurrentCol);
+            send_keys(&mut app, "A");
+            app.cursor = (1, 2);
+            app.handle_key(ctrl(op));
+            if op == 'f' {
+                let Mode::FilterModal(ref fm) = app.mode else { panic!("expected filter draft") };
+                assert_eq!(fm.rules[fm.cursor].expr, "\"A\" in ${NF}");
+            } else {
+                let expected: &[u32] = if op == 's' { &[0, 2] } else { &[1] };
+                assert_eq!(app.view().row_indices.as_ref(), expected, "{op}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_search_filter_rejection_keeps_draft_and_explicit_scopes() {
+        for action in ['s', 'x', 'f'] {
+            let mut app = review_table();
+            app.apply_filter_expr("$group == A".into()).unwrap();
+            ex::execute_ex_command(&mut app, "transpose").unwrap();
+            app.cursor = (0, 1);
+            app.enter_search(true, SearchScope::CurrentCol);
+            send_keys(&mut app, "A");
+            let before = (app.cursor, app.scroll_offset, app.history.step_position());
+            app.handle_key(ctrl(action));
+            assert!(matches!(&app.mode, Mode::Search(state) if state.query == "A"));
+            assert_eq!((app.cursor, app.scroll_offset, app.history.step_position()), before);
+            assert_eq!(app.view().filter_rules.len(), 1);
+            assert!(app.status_msg.is_some());
+        }
+        for (scope, reference) in [(SearchScope::WholeRow, "$*"), (SearchScope::AllVisibleCols, "$0")] {
+            let mut app = review_table();
+            ex::execute_ex_command(&mut app, "transpose").unwrap();
+            app.enter_search(true, scope);
+            send_keys(&mut app, "A");
+            app.handle_key(ctrl('s'));
+            assert_eq!(app.view().row_indices.as_ref(), &[0,2,4,6]);
+            assert!(app.view().filter_rules[0].expr.contains(reference));
+        }
+    }
+
+    #[test]
+    fn hidden_search_never_expands_to_other_fields_or_advises_undo() {
+        for action in ["n", "N", "g=", "g!", "gF"] {
+            let mut app = App::new(make_table(b"id\tgroup\tgroup\nR1\tA\tx\nR2\tA\ty\n"), None, None);
+            send_keys(&mut app, "l*-cwcheck\n\x1b");
+            send_keys(&mut app, action);
+            assert_eq!(app.mode, Mode::Normal);
+            assert!(app.status_msg.as_deref().unwrap().contains("_ restore"), "{action}");
+            assert!(app.view().filter_rules.is_empty());
+            send_keys(&mut app, "_ \n");
+            assert!(app.view().col_order.contains(&1));
+            assert!((0..2).any(|r| app.table.cell(r, 2) == "check"));
+        }
+    }
+
+    #[test]
+    fn clear_without_active_rules_does_not_offer_to_undo_an_edit() {
+        let mut app = review_table();
+        send_keys(&mut app, "cwNEW\n\x1b");
+        let pos = app.history.step_position();
+        ex::execute_ex_command(&mut app, "clear").unwrap();
+        assert_eq!(app.history.step_position(), pos);
+        assert_eq!(app.status_msg.as_deref(), Some("No editable filters to clear"));
+        assert_eq!(app.table.cell(0, 0), "NEW");
+    }
+
+    #[test]
+    fn untouched_rewrite_never_clears_a_field_by_navigation() {
+        let mut app = review_table();
+        send_keys(&mut app, "kcw\x1b");
+        assert_eq!(app.table.col_name(0), Some("id"));
+        send_keys(&mut app, "cw\t\x1b");
+        assert_eq!(app.cursor.1, 1);
+        assert_eq!(app.table.col_name(0), Some("id"));
+        send_keys(&mut app, "k\ncw\x1b");
+        assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.edit.is_none()));
+        assert_eq!(app.history.step_position(), (0,0));
+        send_keys(&mut app, "cw");
+        app.paste_input("说明");
+        app.handle_key(esc());
+        assert!(app.table.meta_lines()[0].contains("说明"));
+        send_keys(&mut app, "qjcw新名\x1b");
+        assert_eq!(app.table.col_name(1), Some("新名"));
+        send_keys(&mut app, "cwA");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_key(esc());
+        assert_eq!(app.table.col_name(1), Some(""));
+    }
+
+    #[test]
+    fn text_copies_disarm_row_paste_in_either_pane() {
+        for keys in ["\nyq", "\nYq", "Vj\nyq", "Vj\nMq", "Kyq", "KMq",
+                     ":group group\nyq", ":group group\nMq", ":tomd\n", ":cli\n"] {
+            let mut app = review_table();
+            let mut peer = review_table();
+            peer.grid_yank = app.grid_yank.clone();
+            send_keys(&mut app, "yy");
+            let row = app.last_yanked.clone();
+            send_keys(&mut app, keys);
+            assert_eq!(app.mode, Mode::Normal, "{keys:?}");
+            assert_ne!(app.last_yanked, row, "{keys:?}");
+            for pane in [&mut app, &mut peer] {
+                send_keys(pane, "pP");
+                assert_eq!(pane.history.step_position(), (0, 0), "{keys:?}");
+                assert_eq!(pane.table.cell(1, 0), "R2");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_text_export_preserves_yank_until_a_copy_is_produced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.md");
+        std::fs::write(&path, "original").unwrap();
+        let mut app = review_table();
+        send_keys(&mut app, "yyKq");
+        assert!(ex::execute_ex_command(&mut app, &format!("tomd {}", path.display())).is_err());
+        send_keys(&mut app, "p");
+        assert_eq!(app.table.cell(1, 0), "R1");
+        send_keys(&mut app, "uyy");
+        ex::execute_ex_command(&mut app, &format!("tomd! {}", path.display())).unwrap();
+        assert_eq!(app.last_yanked.as_deref(), Some(std::fs::read_to_string(path).unwrap().as_str()));
+        send_keys(&mut app, "p");
+        assert_eq!(app.table.cell(1, 0), "R2");
+    }
+
+    #[test]
+    fn structure_copy_replaces_old_grid_yank_in_both_panes() {
+        for keys in ["kYj", "kVyj", "kkYjj", "kk\nyqjj", "kk\nYqjj"] {
+            let mut app = review_table();
+            let mut peer = review_table();
+            peer.grid_yank = app.grid_yank.clone();
+            send_keys(&mut app, "yy");
+            send_keys(&mut app, keys);
+            assert!(app.last_yanked.as_ref().is_some_and(|v| !v.contains("R1")));
+            for table in [&mut app, &mut peer] {
+                send_keys(table, "pP");
+                assert_eq!(table.history.step_position(), (0,0), "{keys}");
+                assert_eq!(table.table.cell(0, 0), "R1");
+            }
+        }
+        let mut app = review_table();
+        send_keys(&mut app, "kVjyp");
+        assert_eq!(app.last_yanked.as_deref(), Some("id\tgroup\nR1\tA"));
+        assert_eq!(app.table.cell(1, 0), "R1");
+    }
+
+    #[test]
+    fn commands_from_front_matter_never_assume_the_first_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("implicit.tsv");
+        for prefix in ["k", "kk"] {
+            for cmd in [".vi", "1,.mutate id = 7", ".,$s/R1/NEW/", "+1s/R2/NEW/",
+                        "s/R1/NEW/", &format!(".w {}", path.display())] {
+                let mut app = review_table();
+                send_keys(&mut app, prefix);
+                let focus = app.table_focus;
+                send_keys(&mut app, &format!(":{cmd}\n"));
+                assert!(matches!(&app.mode, Mode::Command(c) if c.last_error.is_some()), "{cmd}");
+                assert_eq!(app.history.step_position(), (0, 0));
+                assert!(!path.exists());
+                send_keys(&mut app, "\x1b");
+                assert_eq!(app.table_focus, focus);
+            }
+            for (cmd, row) in [("1", 0), ("$", 7), ("2,3", 1), ("$group == B", 0)] {
+                let mut app = review_table();
+                send_keys(&mut app, &format!("{prefix}:{cmd}\n"));
+                assert_eq!(app.table_focus, TableFocus::Data, "{cmd}");
+                assert_eq!(app.cursor.0, row);
+                if cmd.starts_with("$group") { assert_eq!(app.view().row_indices[0], 1); }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_selection_rejects_data_edits_even_after_entering_ex() {
+        let mut app = review_table();
+        send_keys(&mut app, "kVj");
+        let mode = app.mode.clone();
+        send_keys(&mut app, ":");
+        for raw in ["'<,'>vi", "'<,'>vim", "'<,'>s/R1/NEW/", "'<,'>s/R1/NEW/c", "'<,'>mutate id = \"NEW\""] {
+            assert!(ex::execute_ex_command(&mut app, raw).unwrap_err().contains("Deselect"), "{raw}");
+            let cmd = CommandState { input: raw.into(), cursor: raw.len(), ..Default::default() };
+            assert!(ex::diagnostic::inspect(&app, &cmd).is_some(), "{raw}");
+        }
+        send_keys(&mut app, "s/R1/NEW/\n\x1b");
+        assert_eq!(app.mode, mode);
+        assert_eq!(app.history.step_position(), (0,0));
+        send_keys(&mut app, "\x1b");
+        assert!(ex::execute_ex_command(&mut app, "'<,'>vim").is_err());
+        send_keys(&mut app, "jVk");
+        let backward = app.mode.clone();
+        send_keys(&mut app, "mno_column = 1\n\x1b");
+        assert_eq!(app.mode, backward);
+        assert_eq!(app.visual_row_range(), Some((0,1)));
+        send_keys(&mut app, "\x1b");
+        // Same data bounds, different anchor. A pure selection is still editable.
+        send_keys(&mut app, "V\x1b");
+        assert!(matches!(ex::execute_ex_command(&mut app, "'<,'>vim"), Ok(AppAction::EditInVim{..})));
+        ex::execute_ex_command(&mut app, "'<,'>s/R1/NEW/").unwrap();
+        assert_eq!(app.table.cell(0, 0), "NEW");
+        send_keys(&mut app, "kVj\x1b");
+        ex::execute_ex_command(&mut app, "1,2s/NEW/OK/").unwrap();
+        assert_eq!(app.table.cell(0, 0), "OK");
+    }
+
+    #[test]
+    fn column_actions_leave_ambiguous_selections_intact() {
+        let mut app = review_table();
+        send_keys(&mut app, "k ");
+        assert_eq!(app.table_focus, TableFocus::Header);
+        assert!(app.view().bookmarked_rows.is_empty());
+        send_keys(&mut app, "k\x16");
+        let mode = app.mode.clone();
+        for action in ['o', '-', ' '] {
+            app.handle_key(key(action));
+            assert_eq!(app.mode, mode);
+            assert_eq!(app.view().col_order, [0,1]);
+        }
+        send_keys(&mut app, "jo");
+        assert_eq!(app.view().col_order, [0]);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn compare_limits_use_visible_records_without_truncation() {
+        let mut app = review_table();
+        send_keys(&mut app, "V6j\n");
+        assert_eq!(app.visual_row_range(), Some((0,6)));
+        assert!(app.status_msg.as_deref().unwrap().contains("7 rows"));
+        send_keys(&mut app, " ");
+        assert!(app.open_compare_bookmarked().unwrap_err().contains("7 rows"));
+        app.apply_filter_expr("$id != R2".into()).unwrap();
+        app.open_compare_bookmarked().unwrap();
+        assert!(matches!(app.mode, Mode::RowCompare(ref cmp) if cmp.phys_rows == [0,2,3,4,5,6]));
+        assert_eq!(app.view().bookmarked_rows.len(), 7);
+    }
+
+    #[test]
+    fn visual_receipts_match_the_written_preamble() {
+        let dir = tempfile::tempdir().unwrap();
+        for extension in ["gff", "gtf", "narrowPeak", "broadPeak", "bedGraph", "tsv", "csv.gz", "md"] {
+            for (keys, data) in [("kkVj:", false), ("kkVjj:", true)] {
+                let mut app = review_table();
+                send_keys(&mut app, keys);
+                let target = dir.path().join(format!("selection-{data}.{extension}"));
+                ex::execute_ex_command(&mut app, &format!("'<,'>w {}", target.display())).unwrap();
+                let mut bytes = std::fs::read(&target).unwrap();
+                if extension == "csv.gz" {
+                    use std::io::Read;
+                    let mut text = Vec::new();
+                    flate2::read::GzDecoder::new(bytes.as_slice()).read_to_end(&mut text).unwrap();
+                    bytes = text;
+                }
+                let output = String::from_utf8(bytes).unwrap();
+                let receipt = app.status_msg.unwrap();
+                let meta = extension != "md" && (!data || matches!(extension, "tsv" | "csv.gz"));
+                assert_eq!(output.contains("## note"), meta, "{target:?}: {output}");
+                assert_eq!(receipt.contains("metadata"), meta, "{target:?}: {receipt}");
+                assert_eq!(receipt.contains("file comments omitted"), !meta, "{receipt}");
+                assert!(receipt.contains("header") && output.contains("group"));
+                assert_eq!(data, output.contains("R1"));
+                assert_eq!(data, receipt.contains("1 row + header"), "{receipt}");
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_header_receipts_cover_file_and_clipboard() {
+        let mut mixed = review_table();
+        send_keys(&mut mixed, "kkVjj:");
+        ex::execute_ex_command(&mut mixed, "'<,'>tomd").unwrap();
+        assert!(mixed.status_msg.as_deref().unwrap().contains("(1 row) · file comments omitted"));
+        ex::execute_ex_command(&mut mixed, "1tomd").unwrap();
+        assert!(!mixed.status_msg.unwrap().contains("omitted"));
+        let dir = tempfile::tempdir().unwrap();
+        for keys in ["kV:", "kkVj:"] {
+            let mut app = review_table();
+            send_keys(&mut app, keys);
+            let path = dir.path().join(format!("{}.md", keys.len()));
+            for cmd in ["'<,'>tomd".to_owned(), format!("'<,'>tomd {}", path.display())] {
+                ex::execute_ex_command(&mut app, &cmd).unwrap();
+                let message = app.status_msg.as_deref().unwrap();
+                assert!(message.contains("(header)") && !message.contains("0 rows"), "{message}");
+                assert_eq!(message.contains("file comments omitted"), keys == "kkVj:");
+                let text = app.last_yanked.as_deref().unwrap();
+                assert!(text.contains("group") && !text.contains("## note") && !text.contains("R1"));
+            }
+            assert_eq!(std::fs::read_to_string(path).unwrap(), app.last_yanked.unwrap());
+        }
+    }
+
+    #[test]
+    fn structure_receipts_and_ranges_describe_the_selected_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        for (keys, name, prefix, expected) in [
+            ("kV:", "hdr", "Wrote header", "id\tgroup\n"),
+            ("kkV:", "meta", "Wrote metadata", "## note\n## tag=alpha\n"),
+            ("kkVjj:", "mixed", "Wrote 1 row + header + metadata", "## note\n## tag=alpha\nid\tgroup\nR1\tA\n"),
+        ] {
+            let mut app = review_table();
+            send_keys(&mut app, keys);
+            let target = dir.path().join(format!("{name}.tsv"));
+            ex::execute_ex_command(&mut app, &format!("'<,'>w {}", target.display())).unwrap();
+            assert!(app.status_msg.as_ref().unwrap().contains(prefix), "{:?}", app.status_msg);
+            assert_eq!(std::fs::read_to_string(target).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -7326,6 +9879,13 @@ mod tests {
         app.handle_key(enter());
         assert_eq!(app.view().col_order, [0, 1]);
         assert!(ex::execute_ex_command(&mut app, "cli").unwrap_err().contains("restored columns"));
+        ex::execute_ex_command(&mut app, "addcol copy = $2").unwrap();
+        assert_eq!(app.table.cell(0, 2), "b");
+        assert!(ex::execute_ex_command(&mut app, "cli").unwrap_err().contains("restored columns"));
+        app.handle_key(key('u'));
+        app.handle_key(key('u'));
+        assert!(app.view().cli_replay_gap.is_none());
+        assert_eq!(app.view().col_order, [0]);
     }
 
     #[test]
@@ -7797,6 +10357,110 @@ mod tests {
     }
 
     #[test]
+    fn visual_column_jumps_drop_front_matter_only_for_whole_columns() {
+        for prefix in ["k", "kk"] {
+            for motion in [
+                key('G'), key('g'), key('H'), key('M'), key('L'), ctrl('d'), ctrl('f'),
+                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            ] {
+                let mut app = review_table();
+                send_keys(&mut app, prefix);
+                app.handle_key(ctrl('v'));
+                assert!(app.visual_includes_front_matter());
+                if motion == key('g') {
+                    app.handle_key(key('g'));
+                }
+                app.handle_key(motion);
+                assert_eq!(app.table_focus, TableFocus::Data);
+                assert!(!app.visual_includes_front_matter(), "{prefix} {motion:?}");
+                assert_eq!(app.visual_col_range(), Some((0, 0)));
+                app.handle_key(key('-'));
+                assert_eq!(app.view().col_order, [1]);
+                assert_eq!(app.table.meta_lines().len(), 2);
+                assert_eq!(app.table.num_rows(), 8);
+            }
+        }
+        for prefix in ["kkv", "kkV"] {
+            let mut app = review_table();
+            send_keys(&mut app, prefix);
+            let selection = app.mode.clone();
+            send_keys(&mut app, "G");
+            assert_eq!(app.mode, selection);
+            assert!(app.visual_includes_meta());
+            assert_eq!(app.visual_row_range(), Some((0, 7)));
+        }
+    }
+
+    #[test]
+    fn visual_column_jumps_after_converting_a_mixed_selection() {
+        let mut last = review_table();
+        send_keys(&mut last, "kkVG\x16");
+        assert!(last.visual_includes_meta());
+        send_keys(&mut last, "j");
+        assert!(!last.visual_includes_front_matter());
+        assert_eq!(last.cursor.0, 7);
+        for motion in [key('j'), key('k'), ctrl('u'), ctrl('b'), KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)] {
+            let mut app = review_table();
+            send_keys(&mut app, "kkV4j\x16l");
+            assert!(app.visual_includes_meta());
+            assert_eq!(app.cursor, (2, 1));
+            app.handle_key(motion);
+            assert_ne!(app.cursor.0, 2);
+            assert!(!app.visual_includes_front_matter(), "{motion:?}");
+            assert_eq!(app.visual_col_range(), Some((0, 1)));
+        }
+    }
+
+    #[test]
+    fn visual_column_jumps_keep_empty_table_structure_selectable() {
+        let mut app = App::new(make_table(b"## note\nid\tvalue\n"), None, None);
+        send_keys(&mut app, "kk\x16");
+        app.handle_key(ctrl('d'));
+        assert!(app.visual_includes_meta());
+        send_keys(&mut app, "G");
+        assert_eq!(app.table_focus, TableFocus::Header);
+        assert_eq!(app.visual_includes_header(), Some((0, 0)));
+        assert!(!app.visual_includes_meta());
+        send_keys(&mut app, "gg");
+        assert_eq!(app.table_focus, TableFocus::MetaBanner);
+        assert!(app.visual_includes_meta());
+        assert!(app.current_visual_selection().unwrap().data_rows.is_none());
+    }
+
+    #[test]
+    fn transposed_visual_space_keeps_selection_and_shows_a_warning() {
+        for selection in ["Vj", "vl"] {
+            let mut app = review_table();
+            ex::execute_ex_command(&mut app, "transpose").unwrap();
+            send_keys(&mut app, selection);
+            let before = (app.mode.clone(), app.cursor, app.history.step_position());
+            send_keys(&mut app, "2 ");
+            assert_eq!((app.mode.clone(), app.cursor, app.history.step_position()), before);
+            assert!(app.count_buf().is_empty());
+            assert!(app.view().bookmarked_rows.is_empty());
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 16)).unwrap();
+            term.draw(|f| render::draw(f, &app)).unwrap();
+            assert!(term.backend().to_string().contains(":transpose"));
+            send_keys(&mut app, "h");
+            term.draw(|f| render::draw(f, &app)).unwrap();
+            let screen = term.backend().to_string();
+            assert!(screen.contains("y:copy") && !screen.contains("Space:mark")
+                && !screen.contains("Enter:cmp") && !screen.contains("m:mutate"));
+        }
+    }
+
+    #[test]
+    fn counted_word_motion_from_header_consumes_count_before_deletion() {
+        let mut app = App::new(make_table(b"id\tvalue\tnote\nA\t1\tx\nB\t2\ty\nC\t3\tz\n"), None, None);
+        send_keys(&mut app, "k2w");
+        assert_eq!(app.table_focus, TableFocus::Data);
+        assert_eq!(app.cursor, (0, 2));
+        assert!(app.count_buf().is_empty());
+        send_keys(&mut app, "dd");
+        assert_eq!(app.view().row_indices.as_ref(), &[1, 2]);
+    }
+
+    #[test]
     fn visual_col_mode_motions_yank_export_and_hide_undo() {
         let t = make_table(b"c0\tc1\tc2\tc3\na0\ta1\ta2\ta3\nb0\tb1\tb2\tb3\n");
         let mut app = App::new(t, Some("in.tsv".into()), None);
@@ -7804,7 +10468,7 @@ mod tests {
         // Ctrl+v enters VisualCol, horizontal + vertical motions extend col range
         app.handle_key(key('l')); // cursor -> (0, 1)
         app.handle_key(ctrl('v'));
-        assert_eq!(app.mode, Mode::VisualCol { anchor_col: 1 });
+        assert_eq!(app.mode, Mode::VisualCol { anchor_col: 1, top: VisualRow::Data(0) });
         app.handle_key(key('l')); // cursor -> (0, 2)
         app.handle_key(key('j')); // cursor -> (1, 2)
         assert_eq!(app.visual_col_range(), Some((1, 2)));
@@ -7846,7 +10510,7 @@ mod tests {
         assert_eq!(app.view().col_order, vec![0, 3]);
         assert_eq!(
             app.status_msg.as_deref(),
-            Some("Removed 2 columns · u undo · . repeat")
+            Some("Hidden 2 columns · _ restore · u undo")
         );
 
         app.handle_key(key('u'));
@@ -7891,21 +10555,16 @@ mod tests {
     }
 
     #[test]
-    fn visual_block_removal_keys_keep_the_selection_and_direct_to_whole_rows_or_columns() {
-        let t = make_table(b"a\tb\tc\td\n1\t2\t3\t4\n5\t6\t7\t8\n");
-        let mut app = App::new(t, None, None);
-
+    fn visual_block_dash_keeps_selection_until_whole_columns_are_selected() {
+        let mut app = App::new(make_table(b"a\tb\tc\td\n1\t2\t3\t4\n5\t6\t7\t8\n"), None, None);
         app.cursor = (0, 1);
-        app.handle_key(key('v'));
-        app.handle_key(key('l'));
-        for key_code in ['d', 'x', '-'] {
-            app.handle_key(key(key_code));
-            assert_eq!(app.visual_block_bounds(), Some((0, 0, 1, 2)));
-            assert_eq!(app.view().col_order, vec![0, 1, 2, 3]);
-            assert_eq!(app.history.step_position(), (0, 0));
-            assert!(app.status_msg.as_deref().unwrap().contains("Ctrl+v"));
+        for c in "vl-".chars() {
+            app.handle_key(key(c));
         }
-
+        assert_eq!(app.visual_block_bounds(), Some((0, 0, 1, 2)));
+        assert_eq!(app.view().col_order, vec![0, 1, 2, 3]);
+        assert_eq!(app.history.step_position(), (0, 0));
+        assert!(app.status_msg.as_deref().unwrap().contains("Ctrl+v"));
         app.handle_key(ctrl('v'));
         app.handle_key(key('d'));
         assert!(matches!(app.mode, Mode::Normal));
@@ -7913,51 +10572,38 @@ mod tests {
     }
 
     #[test]
-    fn normal_dash_and_count_dash_hide_columns_and_refuse_hiding_all() {
-        let t = make_table(b"a\tb\tc\td\n1\t2\t3\t4\n");
-        let mut app = App::new(t, None, None);
-
-        // Normal '-' hides 1 column at cursor
+    fn hiding_columns_requires_explicit_ranges_and_keeps_the_last_column() {
+        let mut app = App::new(make_table(b"a\tb\tc\td\n1\t2\t3\t4\n"), None, None);
         app.cursor = (0, 1);
         app.handle_key(key('-'));
         assert_eq!(app.view().col_order, vec![0, 2, 3]);
-        assert_eq!(
-            app.status_msg.as_deref(),
-            Some("Removed 1 column · u undo · . repeat")
-        );
-
-        // Normal '2-' hides 2 columns starting at cursor (leaves col 0)
-        app.cursor = (0, 1);
-        app.handle_key(key('2'));
+        assert_eq!(app.status_msg.as_deref(), Some("Hidden 1 column · _ restore · u undo"));
+        for c in "2-.".chars() {
+            app.handle_key(key(c));
+        }
+        assert_eq!(app.view().col_order, vec![0, 2, 3]);
+        app.handle_key(ctrl('v'));
+        app.handle_key(key('l'));
         app.handle_key(key('-'));
         assert_eq!(app.view().col_order, vec![0]);
         assert_eq!(app.cursor, (0, 0));
-        assert_eq!(
-            app.status_msg.as_deref(),
-            Some("Removed 2 columns · u undo · . repeat")
-        );
-
-        // Refusing to hide the last remaining column
+        assert_eq!(app.status_msg.as_deref(), Some("Hidden 2 columns · _ restore · u undo"));
         app.handle_key(key('-'));
         assert_eq!(app.view().col_order, vec![0]);
         assert_eq!(app.status_msg.as_deref(), Some("Cannot remove all columns"));
-
-        // Undo restores 2- and then -
         app.handle_key(key('u'));
         assert_eq!(app.view().col_order, vec![0, 2, 3]);
         app.handle_key(key('u'));
         assert_eq!(app.view().col_order, vec![0, 1, 2, 3]);
-
-        // Refusing when count >= total cols
-        app.cursor = (0, 0);
-        app.handle_key(key('4'));
-        app.handle_key(key('-'));
+        for c in "k3-".chars() {
+            app.handle_key(key(c));
+        }
         assert_eq!(app.view().col_order, vec![0, 1, 2, 3]);
-        assert_eq!(app.status_msg.as_deref(), Some("Cannot remove all columns"));
+        assert_eq!(app.table_focus, TableFocus::Header);
     }
 
     #[test]
-    fn x_in_visual_and_normal_modes_hides_and_undo_restores() {
+    fn x_operates_only_on_explicit_selections() {
         let t = make_table(b"c0\tc1\tc2\tc3\na0\ta1\ta2\ta3\nb0\tb1\tb2\tb3\nc0\tc1\tc2\tc3\n");
         let mut app = App::new(t, None, None);
 
@@ -7981,17 +10627,13 @@ mod tests {
         app.handle_key(key('u'));
         assert_eq!(app.view().row_indices.as_ref(), &[0, 1, 2]);
 
-        // Normal 2x hides 2 columns starting at cursor; u restores
         app.cursor = (0, 1);
-        app.handle_key(key('2'));
-        app.handle_key(key('x'));
-        assert_eq!(app.view().col_order, vec![0, 3]);
-        assert_eq!(
-            app.status_msg.as_deref(),
-            Some("Removed 2 columns · u undo · . repeat")
-        );
-        app.handle_key(key('u'));
+        for c in "2xx".chars() {
+            app.handle_key(key(c));
+        }
         assert_eq!(app.view().col_order, vec![0, 1, 2, 3]);
+        assert_eq!(app.table.cell(0, 1), "a1");
+        assert!(!app.history.can_undo());
     }
 
     #[test]
@@ -8048,6 +10690,61 @@ mod tests {
 
         let _ = std::fs::remove_file(&orig);
         let _ = std::fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn repeated_cell_filter_is_one_layer_and_preserves_redo() {
+        let mut app = App::new(make_table(
+            b"FILTER\tstatus\nPASS\tPASS\nLowQual\tPASS\nPASS\tother\n",
+        ), None, None);
+        for _ in 0..4 {
+            app.handle_key(key('='));
+        }
+        assert_eq!(app.view().filter_rules.len(), 1);
+        assert_eq!(app.history.drilldown_depth(), 1);
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 2]);
+        assert!(app.status_msg.as_deref().unwrap().contains("already active"));
+
+        // The same text in a different column remains a distinct condition.
+        app.handle_key(key('l'));
+        app.handle_key(key('='));
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
+        app.handle_key(key('h'));
+        app.handle_key(key('='));
+        assert_eq!(app.view().filter_rules.len(), 2);
+        app.handle_key(key('u'));
+        app.cursor = (1, 0);
+        let epoch = app.view_epoch;
+        app.handle_key(key('='));
+        assert_eq!(app.cursor, (1, 0));
+        assert_eq!(app.view_epoch, epoch);
+        assert!(app.history.can_redo());
+        app.handle_key(key('q'));
+        assert!(app.view().filter_rules.is_empty());
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 1, 2]);
+    }
+
+    #[test]
+    fn duplicate_na_filter_ignores_disabled_rules_and_works_from_detail() {
+        let mut app = App::new(make_table(b"tag\tid\nNA\t1\n\t2\nok\t3\n"), None, None);
+        let mut next = app.view().clone();
+        next.filter_rules.push(FilterRule {
+            expr: "is_na($tag)".into(),
+            enabled: false,
+            is_drilldown: false,
+        });
+        app.push_view(next);
+        app.handle_key(key('='));
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 1]);
+        app.handle_key(key('j'));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key('='));
+        assert_eq!(app.view().filter_rules.len(), 2);
+        assert_eq!(app.history.drilldown_depth(), 1);
+        assert!(matches!(app.mode, Mode::Normal));
+        app.handle_key(key('u'));
+        assert_eq!(app.view().row_indices.len(), 3);
+        assert!(!app.view().filter_rules[0].enabled);
     }
 
     #[test]
@@ -8251,10 +10948,13 @@ mod tests {
         assert!(matches!(app.mode, Mode::RowDetail(_)));
         app.handle_key(key('q'));
 
-        // VisualLine with 8 rows selected -> Enter opens RowCompare capped at 6 rows
-        app.handle_key(key('V'));
-        app.handle_key(key('G'));
-        app.handle_key(enter());
+        // Oversized selections remain active. Shrink to six, then compare.
+        send_keys(&mut app, "VG
+");
+        assert_eq!(app.visual_row_range(), Some((0, 7)));
+        assert!(app.status_msg.as_deref().unwrap().contains("8 rows"));
+        send_keys(&mut app, "2k
+");
         match app.mode {
             Mode::RowCompare(ref cmp) => {
                 assert_eq!(cmp.phys_rows, vec![0, 1, 2, 3, 4, 5]);
@@ -8370,28 +11070,38 @@ mod tests {
         for c in "ld9..".chars() {
             app.handle_key(key(c));
         }
-        // Two visible columns selected, invalid 9. rejected, then two more removed.
-        assert_eq!(app.view().col_order, vec![4, 5, 6]);
+        // Hiding columns clears the repeat slot, including the older dd action.
+        assert_eq!(app.view().col_order, vec![2, 3, 4, 5, 6]);
         assert_eq!(app.view().row_indices.as_ref(), &[7, 8, 9, 10, 11]);
         app.handle_key(key('u'));
-        assert_eq!(app.view().col_order, vec![2, 3, 4, 5, 6]);
-        // Undo does not replace the last edit.
         app.handle_key(key('.'));
-        assert_eq!(app.view().col_order, vec![4, 5, 6]);
+        assert_eq!(app.view().col_order, vec![0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
     fn dot_repeat_and_dd_respect_table_focus_and_layout() {
         let t = make_table(b"a\tb\tc\n1\t2\t3\n4\t5\t6\n7\t8\t9\n");
         let mut app = App::new(t, None, None);
-        app.handle_key(key('x'));
+        app.handle_key(key('d'));
+        app.handle_key(key('d'));
         app.handle_key(key('k'));
         assert_eq!(app.table_focus, TableFocus::Header);
-        for c in ".dd".chars() {
-            app.handle_key(key(c));
-            assert_eq!(app.table_focus, TableFocus::Header);
-            assert_eq!(app.history.step_position(), (1, 1));
-        }
+        app.handle_key(key('.'));
+        assert_eq!(app.table_focus, TableFocus::Header);
+        assert_eq!(app.history.step_position(), (1, 1));
+        app.handle_key(key('d'));
+        app.handle_key(key('d'));
+        assert!(app.table.headers().is_none());
+        app.handle_key(key('u'));
+        assert!(app.table.headers().is_some());
+        app.handle_key(key('d'));
+        app.handle_key(key('d'));
+        app.handle_key(key('u'));
+        // Restore repeat slot `dd` on row 0 via undo/redo check:
+        app.handle_key(key('u'));
+        app.handle_key(key('d'));
+        app.handle_key(key('d'));
+        app.handle_key(key('k'));
         app.handle_key(key('j'));
         app.handle_key(key('/'));
         app.handle_key(key('.'));
@@ -8399,11 +11109,11 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         ex::execute_ex_command(&mut app, "transpose").unwrap();
         app.handle_key(key('.'));
-        assert_eq!(app.view().col_order, vec![1, 2]);
+        assert_eq!(app.view().row_indices.as_ref(), &[1, 2]);
         assert_eq!(app.history.step_position(), (2, 2));
         ex::execute_ex_command(&mut app, "transpose").unwrap();
         app.handle_key(key('.'));
-        assert_eq!(app.view().col_order, vec![2]);
+        assert_eq!(app.view().row_indices.as_ref(), &[2]);
     }
 
     #[test]
@@ -8418,11 +11128,12 @@ mod tests {
         assert_eq!(app.status_msg.as_deref(), Some("No visible rows to remove"));
 
         app.handle_key(key('V'));
-        app.handle_key(key('d'));
-        assert!(matches!(app.mode, Mode::VisualLine { .. }));
-        assert_eq!(app.status_msg.as_deref(), Some("No rows or columns selected"));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(
+            app.status_msg.as_deref(),
+            Some("No rows to select (press k for header/metadata)")
+        );
         assert_eq!(app.history.step_position(), (1, 1));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(key('u'));
         app.handle_key(key('.'));
         assert!(app.view().row_indices.is_empty());
@@ -8903,16 +11614,18 @@ mod tests {
         let t = make_table(b"c1\tc2\tc3\tc4\na1\tb1\tc1v\td1\na2\tb2\tc2v\td2\n");
         let mut app = App::new(t, None, None);
 
-        // Normal `y` copies current cell
+        // Normal `yw` copies current cell
         app.handle_key(key('l')); // (0, 1) = "b1"
         app.handle_key(key('y'));
+        app.handle_key(key('w'));
         assert_eq!(app.last_yanked.as_deref(), Some("b1"));
         assert!(app.status_msg.as_deref().unwrap().contains("Copied cell (c2): b1"));
 
-        // Normal `Y` copies full visible row as TSV
-        app.handle_key(key('Y'));
+        // Normal `yy` copies full visible row as TSV
+        app.handle_key(key('y'));
+        app.handle_key(key('y'));
         assert_eq!(app.last_yanked.as_deref(), Some("a1\tb1\tc1v\td1"));
-        assert_eq!(app.status_msg.as_deref(), Some("Copied row #1 (4 cols)"));
+        assert_eq!(app.status_msg.as_deref(), Some("Yanked 1 row × 4 cols"));
 
         // VisualLine `Y` copies with header row prepended
         app.handle_key(key('V'));
@@ -8950,7 +11663,7 @@ mod tests {
         // Hide `ref` (col 2) to verify `gc` only lists visible columns
         app.handle_key(key('2'));
         app.handle_key(key('l'));
-        app.handle_key(key('x'));
+        app.handle_key(key('-'));
         assert_eq!(app.view().col_order.len(), 5);
         app.handle_key(key('0'));
 
@@ -8984,6 +11697,40 @@ mod tests {
         app.handle_key(key('5'));
         app.handle_key(key('|'));
         assert_eq!(app.cursor.1, 4); // clamped to last visible col (`maf`)
+    }
+
+    #[test]
+    fn pin_shortcuts_toggle_the_boundary_without_touching_row_marks() {
+        let mut app = App::new(make_table(b"a\tb\tc\td\n1\t2\t3\t4\n"), None, None);
+        let shifted = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT);
+        app.handle_key(key(' '));
+        assert!(app.view().bookmarked_rows.contains(&0));
+        app.handle_key(key('l'));
+        app.handle_key(shifted);
+        assert_eq!(app.view().pinned_cols, 2);
+        app.handle_key(key('l'));
+        app.handle_key(key('g'));
+        app.handle_key(key(' '));
+        assert_eq!(app.view().pinned_cols, 3);
+        app.handle_key(shifted);
+        assert_eq!(app.view().pinned_cols, 0);
+        app.handle_key(key('u'));
+        assert_eq!(app.view().pinned_cols, 3);
+        app.handle_key(key('k'));
+        app.handle_key(key('g'));
+        app.handle_key(key(' '));
+        assert_eq!(app.view().pinned_cols, 0);
+        app.handle_key(shifted);
+        assert_eq!(app.view().pinned_cols, 3);
+        assert_eq!(app.table_focus, TableFocus::Header);
+        assert!(app.view().bookmarked_rows.contains(&0));
+        assert!(!app.history.has_unsaved_export());
+        app.handle_key(key('j'));
+        app.handle_key(key('i'));
+        app.handle_key(shifted);
+        app.handle_key(enter());
+        assert_eq!(app.table.cell(0, 2), "3 ");
+        assert_eq!(app.view().pinned_cols, 3);
     }
 
     #[test]
@@ -9249,7 +11996,7 @@ mod tests {
         assert!(app.last_table_edit.is_some());
         assert!(!app.history.has_unsaved_export());
 
-        // Status bar shows `Sheet:Patients(1/3)` and `[RO]`
+        // Status bar shows `Sheet:Patients(1/3)` and `[Original protected]`
         let backend = TestBackend::new(100, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -9263,7 +12010,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(rendered_normal.contains("Sheet:Patients(1/3)"));
-        assert!(rendered_normal.contains("[RO]"));
+        assert!(rendered_normal.contains("[Original protected]"));
 
         // Press `gs` to open SheetPicker
         app.handle_key(key('g'));
@@ -9427,6 +12174,42 @@ mod tests {
     }
 
     #[test]
+    fn pasted_command_is_a_draft_and_clears_the_previous_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(make_table(b"id\n1\n"), None, None);
+        let input = format!("w {}/out.tx", dir.path().display());
+        app.mode = Mode::Command(CommandState {
+            cursor: input.len(),
+            input,
+            ..Default::default()
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.paste_input("t");
+        assert!(matches!(&app.mode, Mode::Command(cmd)
+            if cmd.input.ends_with("/out.txt") && !cmd.palette_navigated));
+        assert!(!dir.path().join("out.txt").exists());
+        app.handle_key(enter());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+            "id\n1\n"
+        );
+        app.paste_input("dd:q!");
+        assert_eq!(app.visible_dims().0, 1);
+    }
+
+    #[test]
+    fn search_tab_completes_the_whole_value_at_the_cursor() {
+        let mut app = App::new(make_table(b"name\nalpha\nbeta\n"), None, None);
+        app.handle_key(key('/'));
+        app.paste_input("ala");
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::Search(state) if state.query == "alpha"));
+        app.handle_key(esc());
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
     fn command_history_ghost_autosuggestion_ctrl_r_ctrl_p_n_and_persistence() {
         let t = make_table(b"gene\tmaf\tscore\nTP53\t0.01\t10\nEGFR\t0.20\t20\nALK\t0.05\t30\n");
         let mut app = App::new(t, None, None);
@@ -9502,18 +12285,14 @@ mod tests {
         for c in "sort ".chars() {
             app2.handle_key(key(c));
         }
-        // Alt+Right accepts next word chunk "-k " from "sort -k maf:n".
+        let Mode::Command(ref draft) = app2.mode else {
+            panic!("expected command mode")
+        };
+        let ghost = ex::compute_ghost_suggestion_for_app(&app2, draft).unwrap();
+        assert!(matches!(ghost.source, ex::GhostSource::Completion));
+        assert_ne!(ghost.full, "sort -k maf:n");
         app2.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
-        assert!(matches!(
-            app2.mode,
-            Mode::Command(ref c) if c.input == "sort -k "
-        ));
-        // Right at end of line accepts the rest of the ghost suggestion.
-        app2.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-        assert!(matches!(
-            app2.mode,
-            Mode::Command(ref c) if c.input == "sort -k maf:n"
-        ));
+        assert!(matches!(app2.mode, Mode::Command(ref c) if ghost.full.starts_with(&c.input)));
         app2.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Contextual completion ghost (when no history matches): ":set l" + Right -> "set light".
@@ -9650,7 +12429,7 @@ mod tests {
 
         // 1. `:tomd` & `ZZ` unified write policy:
         //    - `:tomd` refuses save_target without `!`, refuses `.xlsx`, and hints `:tomd!` on collision
-        //    - `ZZ` refuses `.xlsx` / `.zst`
+        //    - ZZ keeps the table open if the default copy is missing
         let tsv_path = tmp_dir.join("input.tsv");
         let saved_tsv = tmp_dir.join("saved.tsv");
         std::fs::write(&tsv_path, "gene\tINFO\nTP53\t1000G;DP=42\nEGFR\tDP=10\nKRAS\tDP=5\n")
@@ -9688,7 +12467,7 @@ mod tests {
         app.save_target = Some(zst_out.clone());
         app.handle_key(key('Z'));
         let zz_action = app.handle_key(key('Z'));
-        assert_eq!(zz_action, AppAction::Continue, "ZZ to .zst must not quit");
+        assert_eq!(zz_action, AppAction::Continue, "ZZ must not create a missing copy on a clean exit");
         assert!(!zst_out.exists());
 
         // 2. `q` popping top filter layer preserves earlier `@file` frozen snapshot!
@@ -10050,6 +12829,72 @@ mod tests {
     }
 
     #[test]
+    fn interaction_boundary_g_prefix_preserves_focus_until_navigation_succeeds() {
+        for focus in [TableFocus::Header, TableFocus::MetaBanner] {
+            let mut app = App::new(make_table(b"## note\nid\tvalue\na\tb\n"), None, None);
+            app.handle_key(key('k'));
+            if focus == TableFocus::MetaBanner {
+                app.handle_key(key('k'));
+            }
+            assert_eq!(app.table_focus, focus);
+            for suffix in [
+                key('z'), key('m'), key('s'), key('='), key('!'), key('F'),
+                key('r'), key('d'), key('f'), enter(), ctrl('g'), ctrl('c'),
+            ] {
+                app.handle_key(key('g'));
+                app.handle_key(suffix);
+                assert_eq!(app.table_focus, focus, "{suffix:?}");
+                assert!(matches!(app.mode, Mode::Normal), "{suffix:?}");
+            }
+            for finish in [esc(), ctrl('c'), enter()] {
+                app.handle_key(key('g'));
+                app.handle_key(key('/'));
+                app.handle_key(key('z'));
+                app.handle_key(finish);
+                assert_eq!(app.table_focus, focus);
+            }
+            for finish in [esc(), ctrl('c'), enter()] {
+                app.handle_key(key('g'));
+                app.handle_key(key('c'));
+                assert!(matches!(app.mode, Mode::ColJump(_)));
+                assert_eq!(app.table_focus, focus);
+                app.handle_key(finish);
+                assert_eq!(app.table_focus, if finish == enter() { TableFocus::Data } else { focus });
+            }
+        }
+    }
+
+    #[test]
+    fn interaction_boundary_detail_jump_failure_clears_local_prefix_and_shows_error() {
+        for meta in [false, true] {
+            let mut app = App::new(make_table(b"## note\nid\tvalue\na\tb\n"), None, None);
+            if meta {
+                app.handle_key(key('k'));
+                app.handle_key(key('k'));
+            }
+            app.handle_key(enter());
+            for (letter, message) in [('O', "No earlier jump"), ('I', "No later jump")] {
+                app.handle_key(key('g'));
+                app.handle_key(KeyEvent::new(
+                    KeyCode::Char(letter),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ));
+                match &app.mode {
+                    Mode::RowDetail(detail) if !meta => {
+                        assert!(!detail.pending_g);
+                        assert_eq!(detail.status_msg.as_deref(), Some(message));
+                    }
+                    Mode::MetaDetail(detail) if meta => {
+                        assert!(!detail.pending_g);
+                        assert_eq!(detail.status_msg.as_deref(), Some(message));
+                    }
+                    _ => panic!("left detail unexpectedly"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vcf_meta_banner_clean_preserves_format_and_sample_unpack_and_annotations() {
         let vcf = DataTable::from_path(
             std::path::Path::new("examples/synthetic-variants.example.vcf"),
@@ -10242,9 +13087,9 @@ mod tests {
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.table_focus, TableFocus::Header);
 
-        // `x` hides QUAL while staying on Header, and `u` undoes while staying on Header!
+        // `-` hides QUAL while staying on Header, and `u` undoes while staying on Header!
         let cols_before = app.view().col_order.len();
-        app.handle_key(key('x'));
+        app.handle_key(key('-'));
         assert_eq!(app.table_focus, TableFocus::Header);
         assert_eq!(app.view().col_order.len(), cols_before - 1);
         app.handle_key(key('u'));
@@ -10455,5 +13300,757 @@ mod tests {
             app.mode,
             Mode::MetaDetail(ref m) if m.search_query.is_empty() && m.cursor == 1
         ));
+    }
+
+    #[test]
+    fn visual_line_block_and_col_select_and_copy_header_and_meta() {
+        let raw = b"## sec1\n\n## sec2\ngene\tchr\tscore\nTP53\t17\t95\nEGFR\t7\t82\n";
+        let mut app = App::new(make_table(raw), None, None);
+
+        // 1. V from MetaBanner -> G -> y copies Meta (with blank separator) + Header + all rows
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('k')); // MetaBanner
+        assert_eq!(app.table_focus, TableFocus::MetaBanner);
+        app.handle_key(key('V'));
+        app.handle_key(key('G'));
+        assert!(app.visual_includes_meta());
+        assert_eq!(app.visual_includes_header(), Some((0, 2)));
+        app.handle_key(key('y'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.last_yanked.as_deref(),
+            Some("## sec1\n\n## sec2\ngene\tchr\tscore\nTP53\t17\t95\nEGFR\t7\t82")
+        );
+
+        // 2. V from Header -> j -> Y does NOT duplicate the header row
+        app.handle_key(key('k')); // data row 0
+        app.handle_key(key('k')); // Header
+        assert_eq!(app.table_focus, TableFocus::Header);
+        app.handle_key(key('V'));
+        app.handle_key(key('j')); // data row 0
+        app.handle_key(key('Y'));
+        assert_eq!(app.last_yanked.as_deref(), Some("gene\tchr\tscore\nTP53\t17\t95"));
+
+        // 3. Header single-key `y` copies col name, `Y` copies full visible header row
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('y'));
+        assert_eq!(app.last_yanked.as_deref(), Some("gene"));
+        app.handle_key(key('Y'));
+        assert_eq!(app.last_yanked.as_deref(), Some("gene\tchr\tscore"));
+
+        // 4. VisualBlock `v` on cols 1..=2 extending up into Header and Meta
+        app.handle_key(key('j')); // Data(0)
+        app.handle_key(key('l')); // col 1 (chr)
+        app.handle_key(key('v'));
+        app.handle_key(key('l')); // col 2 (score)
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('k')); // MetaBanner
+        assert!(app.visual_includes_meta());
+        assert_eq!(app.visual_includes_header(), Some((1, 2)));
+        app.handle_key(key('y'));
+        assert_eq!(
+            app.last_yanked.as_deref(),
+            Some("## sec1\n\n## sec2\nchr\tscore\n17\t95")
+        );
+
+        // 5. VisualCol `Ctrl+v` starting in Data keeps pure data (`y`) vs +header (`Y`)
+        app.handle_key(key('j')); // Header
+        app.handle_key(key('j')); // Data(0)
+        app.handle_key(key('0')); // col 0
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(app.visual_includes_header(), None);
+        assert!(!app.visual_includes_meta());
+        app.handle_key(key('y'));
+        assert_eq!(app.last_yanked.as_deref(), Some("TP53\nEGFR"));
+
+        // 6. VisualCol `Ctrl+v` extending up via `k` includes Header -> Meta; `d` still hides col when Header included, blocks when Meta included
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        app.handle_key(key('k')); // Header
+        assert_eq!(app.visual_includes_header(), Some((0, 0)));
+        app.handle_key(key('k')); // MetaBanner
+        assert!(app.visual_includes_meta());
+        app.handle_key(key('d')); // blocked while Meta selected, stays in VisualCol
+        assert!(matches!(app.mode, Mode::VisualCol { .. }));
+        app.handle_key(key('j')); // step back to Header (Meta deselected, Header still selected)
+        assert!(!app.visual_includes_meta());
+        assert_eq!(app.visual_includes_header(), Some((0, 0)));
+        app.handle_key(key('y'));
+        assert_eq!(app.last_yanked.as_deref(), Some("gene\nTP53\nEGFR"));
+
+        // Ctrl+v from Header -> d hides column seamlessly
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(app.visual_includes_header(), Some((0, 0)));
+        app.handle_key(key('d'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.view().col_order, vec![1, 2]);
+    }
+
+    #[test]
+    fn zero_row_table_visual_selection_copy_export_and_delete() {
+        let raw = b"## note\ngene\tscore\n";
+        let mut app = App::new(make_table(raw), None, None);
+        assert_eq!(app.visible_dims(), (0, 2));
+
+        // Focus Header -> Meta, select with V, G, y (no underflow!)
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('k')); // MetaBanner
+        app.handle_key(key('V'));
+        app.handle_key(key('G'));
+        assert!(app.visual_includes_meta());
+        assert_eq!(app.visual_includes_header(), Some((0, 1)));
+        app.handle_key(key('y'));
+        assert_eq!(app.last_yanked.as_deref(), Some("## note\ngene\tscore"));
+
+        // Visual export `:'<,'>w` writes meta + header (0 data rows)
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("front_only.tsv");
+        ex::execute_ex_command(&mut app, &format!("'<,'>w {}", out.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "## note\ngene\tscore\n");
+
+        // Meta-only :tomd returns clean error
+        app.handle_key(key('k')); // MetaBanner
+        app.handle_key(key('V'));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ex::execute_ex_command(&mut app, "'<,'>tomd").is_err());
+
+        // dd on MetaBanner deletes meta, u restores
+        app.handle_key(key('d'));
+        app.handle_key(key('d'));
+        assert!(!app.table.has_meta_lines());
+        app.handle_key(key('u'));
+        assert!(app.table.has_meta_lines());
+    }
+
+    #[test]
+    fn delete_header_meta_and_mixed_rows_atomically_with_rebind_and_undo() {
+        let raw = b"## meta line\ngene\tscore\nTP53\t95\nEGFR\t82\nALK\t10\n";
+        let mut app = App::new(make_table(raw), None, None);
+        ex::execute_ex_command(&mut app, "filter $score >= 20").unwrap();
+        assert_eq!(app.visible_dims().0, 2);
+
+        // V select Meta + Header + Data(0) -> d removes all atomically and rebinds filter to $2
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('k')); // MetaBanner
+        app.handle_key(key('V'));
+        app.handle_key(key('j')); // Header
+        app.handle_key(key('j')); // Data(0) (TP53)
+        app.handle_key(key('d'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.table.has_meta_lines());
+        assert!(app.table.headers().is_none());
+        assert_eq!(app.visible_dims().0, 1);
+        assert_eq!(app.visible_cell(0, 0), "EGFR");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("stripped.tsv");
+        ex::execute_ex_command(&mut app, &format!("w {}", out.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "EGFR\t82\n");
+
+        // Single undo restores Meta, Header, removed row, and original $score filter
+        app.handle_key(key('u'));
+        assert!(app.table.has_meta_lines());
+        assert_eq!(app.table.headers(), Some(&["gene".to_string(), "score".to_string()][..]));
+        assert_eq!(app.visible_dims().0, 2);
+        assert_eq!(app.visible_cell(0, 0), "TP53");
+
+        // Non-Standard bio format (VCF) allows selecting+copying Meta+Header, blocks dd deletion
+        let vcf = DataTable::from_path(
+            std::path::Path::new("examples/synthetic-variants.example.vcf"),
+            LoadOptions::default(),
+        )
+        .unwrap();
+        let mut vcf_app = App::new(vcf, None, None);
+        vcf_app.handle_key(key('k')); // Header
+        vcf_app.handle_key(key('k')); // MetaBanner
+        vcf_app.handle_key(key('V'));
+        vcf_app.handle_key(key('j')); // Header
+        vcf_app.handle_key(key('y'));
+        assert!(vcf_app.last_yanked.as_deref().unwrap().contains("##fileformat=VCF"));
+        assert!(vcf_app.last_yanked.as_deref().unwrap().contains("CHROM\tPOS"));
+        vcf_app.handle_key(key('k')); // MetaBanner
+        vcf_app.handle_key(key('d'));
+        vcf_app.handle_key(key('d'));
+        assert!(vcf_app.table.has_meta_lines());
+        assert!(vcf_app.status_msg.as_deref().unwrap().contains(":saveas copy.tsv"));
+    }
+
+    #[test]
+    fn failed_header_rebind_keeps_the_draft_for_correction_or_cancel() {
+        for submit in [enter(), esc(), KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)] {
+            let data = b"id\tgroup\tnote\nR1\tA\tfoo\nR2\tB\tbar\n";
+            let mut app = App::new(make_table(data), None, None);
+            send_keys(&mut app, ":filter $group == A\n:cut id,note\nkcwgroup");
+            app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+            let draft = app.mode.clone();
+            let before = (app.cursor, app.history.step_position(), app.view().clone());
+            app.handle_key(submit);
+            assert_eq!(app.mode, draft);
+            assert_eq!(app.table_focus, TableFocus::Header);
+            assert_eq!((app.cursor, app.history.step_position(), app.view().clone()), before);
+            assert_eq!(app.table.col_name(0), Some("id"));
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 14)).unwrap();
+            term.draw(|f| render::draw(f, &app)).unwrap();
+            assert!(term.backend().to_string().contains("Cannot keep filter"));
+
+            // Retry at the original caret, preserving the hidden filter target.
+            app.handle_key(key('X'));
+            assert!(app.status_msg.is_none());
+            app.handle_key(enter());
+            assert_eq!(app.mode, Mode::Normal);
+            assert_eq!(app.table.col_name(0), Some("grouXp"));
+            assert_eq!(app.view().row_indices.as_ref(), &[0]);
+            assert_eq!(app.history.step_position().0, before.1.0 + 1);
+            app.handle_key(key('u'));
+            assert_eq!(app.table.col_name(0), Some("id"));
+            send_keys(&mut app, "cwgroup\n");
+            assert!(matches!(app.mode, Mode::HeaderEdit(_)));
+            app.handle_key(ctrl('c'));
+            assert_eq!(app.mode, Mode::Normal);
+            assert_eq!(app.table_focus, TableFocus::Header);
+            assert!(app.history.can_redo());
+            assert_eq!(app.table.col_name(0), Some("id"));
+        }
+    }
+
+    #[test]
+    fn header_tab_at_either_boundary_keeps_an_uncommitted_draft() {
+        for (prefix, tab, col) in [
+            ("k", KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 0),
+            ("k", KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), 0),
+            ("$k", KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 1),
+        ] {
+            let mut app = App::new(make_table(b"id\tvalue\nR1\tfoo\n"), None, None);
+            send_keys(&mut app, prefix);
+            send_keys(&mut app, "cw新名");
+            let draft = app.mode.clone();
+            app.handle_key(tab);
+            assert_eq!(app.mode, draft);
+            assert_eq!(app.cursor, (0, col));
+            assert_eq!(app.history.step_position(), (0, 0));
+            assert_eq!(app.table.col_name(col), Some(["id", "value"][col]));
+            app.handle_key(esc());
+            assert_eq!(app.table.col_name(col), Some("新名"));
+            assert_eq!(app.history.step_position(), (1, 1));
+        }
+    }
+
+    #[test]
+    fn header_inline_rename_esc_tab_ctrl_c_rebind_extra_dup_and_save_gap() {
+        let raw = b"gene\tscore\tdepth\nTP53\t95\t30\nEGFR\t82\t42\n";
+        let mut app = App::new(make_table(raw), None, None);
+        ex::execute_ex_command(&mut app, "filter $score >= 20").unwrap();
+
+        // Focus Header col 1 (score) -> cw -> type "pts" -> Esc applies (matching CellEdit!)
+        app.handle_key(key('l')); // col 1
+        app.handle_key(key('k')); // Header
+        assert_eq!(app.table_focus, TableFocus::Header);
+        app.handle_key(key('c'));
+        app.handle_key(key('w'));
+        assert!(matches!(app.mode, Mode::HeaderEdit(_)));
+        for c in "pts".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.table_focus, TableFocus::Header);
+        assert_eq!(app.table.col_name(1), Some("pts"));
+        assert_eq!(app.visible_dims().0, 2);
+
+        // Ctrl+c cancels draft and stays on Header
+        app.handle_key(key('i'));
+        app.handle_key(key('X'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.table_focus, TableFocus::Header);
+        assert_eq!(app.table.col_name(1), Some("pts"));
+
+        // Tab commits and moves to next column header
+        app.handle_key(key('i'));
+        app.handle_key(key('2'));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.table.col_name(1), Some("pts2"));
+        assert!(matches!(app.mode, Mode::HeaderEdit(ref e) if e.vis_col == 2));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Hide renamed col 1 -> :wq blocked by edit_save_gap until restored
+        app.handle_key(key('h')); // col 1
+        app.handle_key(key('-')); // hide pts2
+        let dir = tempfile::tempdir().unwrap();
+        let out_tsv = dir.path().join("renamed.tsv");
+        assert!(ex::execute_ex_command(&mut app, &format!("wq {}", out_tsv.display())).is_err());
+
+        // Undo hide -> pure header rename allows :wq! out.xlsx (with excel feature) or :wq out.tsv
+        app.handle_key(key('u'));
+        #[cfg(feature = "excel")]
+        {
+            let out_xlsx = dir.path().join("renamed.xlsx");
+            ex::execute_ex_command(&mut app, &format!("wq! {}", out_xlsx.display())).unwrap();
+            assert!(!app.history.has_unsaved_export());
+        }
+        #[cfg(not(feature = "excel"))]
+        {
+            ex::execute_ex_command(&mut app, &format!("wq {}", out_tsv.display())).unwrap();
+            assert!(!app.history.has_unsaved_export());
+        }
+
+        // Renaming an :addcol extra column works and is undoable
+        ex::execute_ex_command(&mut app, "addcol doubled = $pts2 * 2").unwrap();
+        app.handle_key(key('$')); // last col (doubled)
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('c'));
+        app.handle_key(key('w'));
+        for c in "twice".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.table.col_name(3), Some("twice"));
+        app.handle_key(key('u'));
+        assert_eq!(app.table.col_name(3), Some("doubled"));
+
+        // Duplicate columns (:cut 1,2,2,3) rename safely
+        let mut dup = App::new(make_table(raw), None, None);
+        ex::execute_ex_command(&mut dup, "cut 1,2,2,3").unwrap();
+        dup.handle_key(key('l')); // first copy of score
+        dup.handle_key(key('k')); // Header
+        dup.handle_key(key('c'));
+        dup.handle_key(key('w'));
+        for c in "s_new".chars() {
+            dup.handle_key(key(c));
+        }
+        dup.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(dup.table.col_name(1), Some("s_new"));
+    }
+
+    #[test]
+    fn meta_detail_per_line_edit_preserves_blank_lines_and_survives_buffer_rebuild() {
+        let raw = b"## sec1\n\n## sec2\ngene\tscore\nTP53\t95\n";
+        let mut app = App::new(make_table(raw), None, None);
+
+        // Open MetaDetail via Enter on MetaBanner
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('k')); // MetaBanner
+        app.handle_key(enter());
+        assert!(matches!(app.mode, Mode::MetaDetail(ref m) if m.entries.len() == 2));
+
+        // Edit line 0 with `i` + type + `Esc` (commits!)
+        app.handle_key(key('i'));
+        for c in "_edited".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::MetaDetail(ref m) if m.edit.is_none() && m.entries[0].raw == "## sec1_edited"));
+        // RowRoleControl disabled once front-matter is edited
+        assert!(!app.offers_row_roles());
+
+        // Ctrl+c cancels in-progress MetaDetail line edit and stays inside MetaDetail
+        app.handle_key(key('i'));
+        app.handle_key(key('!'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, Mode::MetaDetail(ref m) if m.edit.is_none() && m.entries[0].raw == "## sec1_edited"));
+
+        // Insert new line below line 0 with `o`, commit with Esc
+        app.handle_key(key('o'));
+        for c in "added".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::MetaDetail(ref m) if m.entries.len() == 3 && m.entries[1].raw == "## added"));
+
+        // Verify untouched blank separator line is STILL preserved in standard_metadata_records!
+        assert_eq!(
+            app.table.all_standard_metadata_records_vec(),
+            vec!["## sec1_edited", "## added", "", "## sec2"]
+        );
+
+        // Delete line 1 with `dd`, then `u` inside MetaDetail restores it, then `x` deletes it again
+        app.handle_key(key('d'));
+        app.handle_key(key('d'));
+        assert!(matches!(app.mode, Mode::MetaDetail(ref m) if m.entries.len() == 2));
+        app.handle_key(key('u'));
+        assert!(matches!(app.mode, Mode::MetaDetail(ref m) if m.entries.len() == 3));
+        app.handle_key(key('x'));
+        assert!(matches!(app.mode, Mode::MetaDetail(ref m) if m.entries.len() == 2));
+
+        // Close MetaDetail
+        app.handle_key(key('q'));
+        assert_eq!(app.mode, Mode::Normal);
+
+        // `:wq out.xlsx` blocked because metadata is dirty; `:diffself` reports metadata changed
+        let dir = tempfile::tempdir().unwrap();
+        let out_xlsx = dir.path().join("meta_dirty.xlsx");
+        assert!(ex::execute_ex_command(&mut app, &format!("wq {}", out_xlsx.display())).is_err());
+        ex::execute_ex_command(&mut app, "diffself").unwrap();
+        assert!(app.review.is_some());
+        app.handle_key(key('q')); // close review
+
+        // Buffer rebuild via `o` (insert new data row) folds edited metadata cleanly (no resurrection!)
+        app.handle_key(key('j')); // Header
+        app.handle_key(key('j')); // Data(0)
+        app.handle_key(key('o'));
+        for c in "EGFR".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for c in "82".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.visible_dims().0, 2);
+        assert_eq!(
+            app.table.all_standard_metadata_records_vec(),
+            vec!["## sec1_edited", "", "## sec2"]
+        );
+        // After folding into new buffer, offers_row_roles() is available again!
+        assert!(app.offers_row_roles());
+
+        // Export writes exact edited metadata (with blank separator) + header + both rows
+        let out_tsv = dir.path().join("final.tsv");
+        ex::execute_ex_command(&mut app, &format!("wq {}", out_tsv.display())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out_tsv).unwrap(),
+            "## sec1_edited\n\n## sec2\ngene\tscore\nTP53\t95\nEGFR\t82\n"
+        );
+    }
+
+    #[test]
+    fn round1_adversarial_code_review_regressions() {
+        // R1-1: same_comparison_data() must stay true against preview_snapshot() for tables with original metadata,
+        // and flip to false once front-matter is edited.
+        let raw = b"## first\n\n## second\nid\tval\nA\t1\nB\t2\n";
+        let mut app = App::new(make_table(raw), None, None);
+        let snap = app.table.preview_snapshot();
+        assert!(app.table.same_comparison_data(&snap));
+
+        // R1-2: Deleting every line in MetaDetail strips orphaned leading/sole blank separator lines (no phantom `## `).
+        app.handle_key(key('k')); // Header
+        app.handle_key(key('k')); // MetaBanner
+        app.handle_key(enter());
+        app.handle_key(key('x')); // delete `## first` -> leading blank line stripped
+        assert!(!app.table.same_comparison_data(&snap));
+        assert_eq!(app.table.all_standard_metadata_records_vec(), vec!["## second"]);
+        app.handle_key(key('x')); // delete `## second` -> closes MetaDetail, zero blank lines left
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.table.all_standard_metadata_records_vec().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let clean_tsv = dir.path().join("no_phantom_meta.tsv");
+        ex::execute_ex_command(&mut app, &format!("w {}", clean_tsv.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&clean_tsv).unwrap(), "id\tval\nA\t1\nB\t2\n");
+
+        // R1-3 Case A: base header rename + `o` buffer rebuild + `dd` + `-` hide renamed col -> :wq MUST reject!
+        let mut app_a = App::new(make_table(b"id\tval\nA\t1\n"), None, None);
+        app_a.handle_key(key('k')); // Header col 0
+        app_a.handle_key(key('c'));
+        app_a.handle_key(key('w'));
+        for c in "gene".chars() {
+            app_a.handle_key(key(c));
+        }
+        app_a.handle_key(enter());
+        app_a.handle_key(key('j')); // Data(0)
+        app_a.handle_key(key('o'));
+        app_a.handle_key(key('B'));
+        app_a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app_a.handle_key(key('d'));
+        app_a.handle_key(key('d')); // remove newly inserted row B
+        app_a.handle_key(key('-')); // hide renamed col 0 (`gene`)
+        let out_a = dir.path().join("case_a.tsv");
+        assert!(ex::execute_ex_command(&mut app_a, &format!("wq {}", out_a.display())).is_err());
+
+        // R1-3 Case B & R1-4: :addcol rename + hide -> :wq MUST reject AND :cli MUST reject!
+        let mut app_b = App::new(make_table(b"id\tval\nA\t1\n"), None, None);
+        ex::execute_ex_command(&mut app_b, "addcol tag = \"x\"").unwrap();
+        app_b.handle_key(key('$')); // extra col `tag`
+        app_b.handle_key(key('k')); // Header
+        app_b.handle_key(key('c'));
+        app_b.handle_key(key('w'));
+        for c in "label".chars() {
+            app_b.handle_key(key(c));
+        }
+        app_b.handle_key(enter());
+        assert!(ex::execute_ex_command(&mut app_b, "cli").is_err());
+        app_b.handle_key(key('-')); // hide renamed extra col
+        let out_b = dir.path().join("case_b.tsv");
+        assert!(ex::execute_ex_command(&mut app_b, &format!("wq {}", out_b.display())).is_err());
+
+        // R1-5: Meta-only visual selection rejects .md (and .xlsx) export
+        let mut app_m = App::new(make_table(b"## note\nid\tval\nA\t1\n"), None, None);
+        app_m.handle_key(key('k')); // Header
+        app_m.handle_key(key('k')); // MetaBanner
+        app_m.handle_key(key('V'));
+        app_m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let out_md = dir.path().join("meta_only.md");
+        assert!(ex::execute_ex_command(&mut app_m, &format!("'<,'>w {}", out_md.display())).is_err());
+        #[cfg(feature = "excel")]
+        {
+            let out_xlsx = dir.path().join("meta_only.xlsx");
+            assert!(ex::execute_ex_command(&mut app_m, &format!("'<,'>w! {}", out_xlsx.display())).is_err());
+        }
+
+        // R1-6: Headerless table with metadata filtered to 0 rows: synthetic Header -> V anchors on MetaBanner
+        let nh_table = DataTable::from_reader(
+            &b"## meta\n1\t2\n"[..],
+            false,
+            LoadOptions {
+                delimiter: b'\t',
+                has_header: false,
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap();
+        let mut app_nh = App::new(nh_table, None, None);
+        ex::execute_ex_command(&mut app_nh, "filter $1 == 999").unwrap();
+        assert_eq!(app_nh.visible_dims().0, 0);
+        app_nh.handle_key(key('k')); // synthetic Header
+        app_nh.handle_key(key('V'));
+        assert_eq!(app_nh.table_focus, TableFocus::MetaBanner);
+        assert!(app_nh.visual_includes_meta());
+
+        // R1-7: H/M/L in Visual mode from Header switches table_focus to Data and extends selection
+        let mut app_hml = App::new(make_table(b"id\tval\nA\t1\nB\t2\nC\t3\n"), None, None);
+        app_hml.sync_viewport_for_size(80, 12);
+        app_hml.handle_key(key('k')); // Header
+        app_hml.handle_key(key('V'));
+        app_hml.handle_key(key('L'));
+        assert_eq!(app_hml.table_focus, TableFocus::Data);
+        assert_eq!(app_hml.visual_row_range(), Some((0, 2)));
+        assert_eq!(app_hml.visual_includes_header(), Some((0, 1)));
+
+        // R1-8: Blank MetaDetail edit surfaces error in status_msg and clears on next keystroke
+        let mut app_e = App::new(make_table(b"## keep\nid\tval\nA\t1\n"), None, None);
+        app_e.handle_key(key('k'));
+        app_e.handle_key(key('k'));
+        app_e.handle_key(enter());
+        app_e.handle_key(key('c'));
+        app_e.handle_key(key('w'));
+        app_e.handle_key(enter());
+        assert!(matches!(
+            app_e.mode,
+            Mode::MetaDetail(ref m) if m.edit.is_some() && m.status_msg.as_deref().is_some_and(|s| s.contains("cannot be blank"))
+        ));
+        app_e.handle_key(key('#'));
+        assert!(matches!(app_e.mode, Mode::MetaDetail(ref m) if m.status_msg.is_none()));
+    }
+
+    #[test]
+    fn round2_adversarial_code_review_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // R2-2: Base rename + :addcol + hide :addcol -> :wq MUST succeed (no false hidden-col gap);
+        // extra-col rename updates table.headers() & file_diff::record_values; subsequent base rename
+        // preserves declared_base_column_name cleanly.
+        let mut app = App::new(make_table(b"id\tval\nA\t1\n"), None, None);
+        ex::execute_ex_command(&mut app, "addcol tag = \"x\"").unwrap();
+        // Rename base col 0 (`id` -> `gene`) while extra col `tag` exists
+        app.handle_key(key('0')); // return to col 0 (`id`)
+        app.handle_key(key('k')); // Header col 0
+        app.handle_key(key('c'));
+        app.handle_key(key('w'));
+        for c in "gene".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(enter());
+        // FrontMatterOverride.headers must only hold base columns, never extra_cols
+        assert_eq!(app.table.headers(), Some(&["gene".to_string(), "val".to_string()][..]));
+        assert_eq!(app.table.col_name(2), Some("tag"));
+        assert_eq!(app.table.declared_base_column_name(2), None);
+        // Hide untouched extra col `tag` -> :wq MUST succeed (only `gene` was renamed, and it is visible)
+        app.handle_key(key('$')); // Header col 2 (`tag`)
+        app.handle_key(key('j')); // Data(0) col 2
+        app.handle_key(key('-')); // hide `tag`
+        let out_base = dir.path().join("r2_base_rename.tsv");
+        ex::execute_ex_command(&mut app, &format!("wq {}", out_base.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_base).unwrap(), "gene\tval\nA\t1\n");
+
+        // Extra-col rename updates record_values(RecordPosition::Header) & table.headers()
+        let mut app_ex = App::new(make_table(b"id\tval\nA\t1\n"), None, None);
+        ex::execute_ex_command(&mut app_ex, "addcol tag = \"x\"").unwrap();
+        app_ex.handle_key(key('$')); // col 2 (`tag`)
+        app_ex.handle_key(key('k')); // Header col 2
+        app_ex.handle_key(key('c'));
+        app_ex.handle_key(key('w'));
+        for c in "label".chars() {
+            app_ex.handle_key(key(c));
+        }
+        app_ex.handle_key(enter());
+        let hdr_vals: Vec<String> = crate::file_diff::record_values(
+            &app_ex.table,
+            crate::file_diff::RecordPosition::Header,
+        )
+        .into_iter()
+        .map(std::borrow::Cow::into_owned)
+        .collect();
+        assert_eq!(hdr_vals, vec!["id", "val", "label"]);
+
+        // R2-3: 0-row table on Data refuses V / v / Ctrl+v cleanly without entering zombie Visual mode
+        let mut app_empty = App::new(make_table(b"a\tb\n"), None, None);
+        app_empty.handle_key(key('V'));
+        assert!(matches!(app_empty.mode, Mode::Normal));
+        assert!(app_empty.status_msg.as_deref().is_some_and(|s| s.contains("No rows to select")));
+        app_empty.handle_key(key('v'));
+        assert!(matches!(app_empty.mode, Mode::Normal));
+        app_empty.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert!(matches!(app_empty.mode, Mode::Normal));
+
+        // R2-4: VCF MetaBanner -> V -> :'<,'>w meta.tsv writes non-empty VCF metadata lines
+        let vcf_data = b"##fileformat=VCFv4.2\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t100\t.\tA\tG\t50\tPASS\tDP=20\n";
+        let vcf_path = dir.path().join("r2_sample.vcf");
+        std::fs::write(&vcf_path, vcf_data).unwrap();
+        let vcf_table = DataTable::from_path(&vcf_path, LoadOptions::default()).unwrap();
+        assert_eq!(vcf_table.bio_format(), crate::table::BioFormat::Vcf);
+        let mut app_vcf = App::new(vcf_table, None, None);
+        app_vcf.handle_key(key('k')); // Header
+        app_vcf.handle_key(key('k')); // MetaBanner
+        app_vcf.handle_key(key('V'));
+        let vcf_meta_out = dir.path().join("vcf_meta.tsv");
+        ex::execute_ex_command(&mut app_vcf, &format!("'<,'>w {}", vcf_meta_out.display())).unwrap();
+        let written_vcf_meta = std::fs::read_to_string(&vcf_meta_out).unwrap();
+        assert!(written_vcf_meta.contains("##fileformat=VCFv4.2"), "{written_vcf_meta}");
+        assert!(written_vcf_meta.contains("##INFO=<ID=DP"), "{written_vcf_meta}");
+
+        // R2-5: Counted `3j` from MetaBanner in Visual mode advances past Header to Data(1)
+        let mut app_j = App::new(make_table(b"## note\nid\tval\nA\t1\nB\t2\nC\t3\n"), None, None);
+        app_j.handle_key(key('k')); // Header
+        app_j.handle_key(key('k')); // MetaBanner
+        app_j.handle_key(key('V'));
+        app_j.handle_key(key('3'));
+        app_j.handle_key(key('j'));
+        assert_eq!(app_j.table_focus, TableFocus::Data);
+        assert_eq!(app_j.cursor.0, 1);
+        assert!(app_j.visual_includes_meta());
+        assert_eq!(app_j.visual_includes_header(), Some((0, 1)));
+        assert_eq!(app_j.visual_row_range(), Some((0, 1)));
+
+        // R2-6: Non-# edited Meta line auto-prefixes `## ` and survives F2/Vim buffer rebuild cleanly
+        let mut app_meta = App::new(make_table(b"## keep\n## old\nid\tval\nA\t1\n"), None, None);
+        app_meta.handle_key(key('k')); // Header
+        app_meta.handle_key(key('k')); // MetaBanner
+        app_meta.handle_key(enter()); // MetaDetail
+        app_meta.handle_key(key('c'));
+        app_meta.handle_key(key('w'));
+        for c in "Author: Alice".chars() {
+            app_meta.handle_key(key(c));
+        }
+        app_meta.handle_key(enter());
+        assert_eq!(app_meta.table.meta_lines()[0], "## Author: Alice");
+        let rebuilt = app_meta
+            .table
+            .replace_editor_buffer_with_metadata("## Author: Alice\nid\tval\nA\t1\n".into(), true)
+            .unwrap();
+        assert_eq!(rebuilt.meta_lines(), &["## Author: Alice".to_string()]);
+        assert_eq!(rebuilt.headers(), Some(&["id".to_string(), "val".to_string()][..]));
+        assert_eq!(rebuilt.num_rows(), 1);
+
+        // R2-7: Explicit `:1,2w` must NOT inherit MetadataWrite::ForceInclude from prior Visual selection
+        let mut app_rng = App::new(make_table(b"## note\nid\tval\nA\t1\nB\t2\nC\t3\n"), None, None);
+        app_rng.handle_key(key('k')); // Header
+        app_rng.handle_key(key('k')); // MetaBanner
+        app_rng.handle_key(key('V'));
+        app_rng.handle_key(key('3'));
+        app_rng.handle_key(key('j')); // Meta + Header + Data(0..=1)
+        app_rng.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let explicit_out = dir.path().join("explicit_1_2.tsv");
+        ex::execute_ex_command(&mut app_rng, &format!("1,2w {}", explicit_out.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&explicit_out).unwrap(), "id\tval\nA\t1\nB\t2\n");
+        let visual_out = dir.path().join("visual_1_2.tsv");
+        ex::execute_ex_command(&mut app_rng, &format!("'<,'>w {}", visual_out.display())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&visual_out).unwrap(),
+            "## note\nid\tval\nA\t1\nB\t2\n"
+        );
+    }
+
+    #[test]
+    fn external_adversarial_review_p1_and_p2_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let send = |app: &mut App, seq: &str| {
+            for ch in seq.chars() {
+                let code = match ch {
+                    '\n' => KeyCode::Enter,
+                    '\x1b' => KeyCode::Esc,
+                    _ => KeyCode::Char(ch),
+                };
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+        };
+
+        // P1-1 Case A: :cut 1,2 + mixed delete Header+Data(0) (`kVjd`) + `p` + `_` preserves hidden col!
+        let mut a1 = App::new(make_table(b"id\tval\thidden\nA\t1\tkeep\nB\t2\tbb\n"), None, None);
+        ex::execute_ex_command(&mut a1, "cut 1,2").unwrap();
+        send(&mut a1, "kVjdp_\n");
+        assert_eq!(a1.view().col_order, [0, 1, 2]);
+        let out_a1 = dir.path().join("p1_1a.tsv");
+        ex::execute_ex_command(&mut a1, &format!("wq {}", out_a1.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_a1).unwrap(), "B\t2\tbb\nA\t1\tkeep\n");
+
+        // P1-1 Case B: `yy` + rename base column `id -> gene` + `p` keeps same-table mapping (no bogus extra col)
+        let mut a2 = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+        send(&mut a2, "yykcwgene\njp");
+        let out_a2 = dir.path().join("p1_1b.tsv");
+        ex::execute_ex_command(&mut a2, &format!("wq {}", out_a2.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_a2).unwrap(), "gene\tval\nA\t1\nA\t1\nB\t2\n");
+
+        // P1-1 Case C: `yy` + rename extra column `tag -> label` + `p` also keeps same-table mapping
+        let mut a3 = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+        ex::execute_ex_command(&mut a3, "addcol tag = \"x\"").unwrap();
+        send(&mut a3, "yykcwlabel\njp");
+        assert_eq!(a3.table.num_cols(), 3);
+        assert_eq!(a3.table.num_rows(), 3);
+        assert_eq!(a3.table.cell(1, 2), "x");
+
+        // P1-2: Cross-buffer undo (`rename/edit` -> `o` -> `:w!` -> `uu` -> `:cut 2`) blocks `:wq subset.tsv`
+        // while allowing plain `:w subset.tsv` and full `_` + `:wq full.tsv`.
+        for (idx, op) in ["kcwgene\nj", "cwX\x1b"].iter().enumerate() {
+            let main_path = dir.path().join(format!("p1_2_main_{idx}.tsv"));
+            let subset_path = dir.path().join(format!("p1_2_sub_{idx}.tsv"));
+            let full_path = dir.path().join(format!("p1_2_full_{idx}.tsv"));
+            std::fs::write(&main_path, "id\tval\nA\t1\nB\t2\n").unwrap();
+            let t = DataTable::from_path(&main_path, LoadOptions::default()).unwrap();
+            let mut app = App::new(t, Some(main_path), None);
+            send(&mut app, op);
+            send(&mut app, "oC\n");
+            ex::execute_ex_command(&mut app, "w!").unwrap();
+            send(&mut app, "uu");
+            assert_eq!(app.table.num_rows(), 2);
+            assert_eq!(app.table.col_name(0), Some("id"));
+            assert_eq!(app.table.cell(0, 0), "A");
+            ex::execute_ex_command(&mut app, "cut 2").unwrap();
+            assert!(
+                ex::execute_ex_command(&mut app, &format!("wq {}", subset_path.display())).is_err()
+                    && !subset_path.exists()
+            );
+            // Plain `:w subset.tsv` still succeeds with warning and does not clear protection
+            ex::execute_ex_command(&mut app, &format!("w {}", subset_path.display())).unwrap();
+            assert!(subset_path.exists());
+            // Restoring all columns with `_` allows full `:wq`
+            send(&mut app, "_\n");
+            ex::execute_ex_command(&mut app, &format!("wq {}", full_path.display())).unwrap();
+            assert_eq!(std::fs::read_to_string(&full_path).unwrap(), "id\tval\nA\t1\nB\t2\n");
+        }
+
+        // P2-1: 0-row table with real header -> `k` -> `Ctrl+v` -> `y` does not underflow
+        let mut a_zero = App::new(make_table(b"id\tval\n"), None, None);
+        send(&mut a_zero, "k");
+        a_zero.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        send(&mut a_zero, "y");
+        assert_eq!(a_zero.last_yanked.as_deref(), Some("id"));
+
+        // P2-2: Exactly 50,000 non-blank metadata lines blocks `o`/`O` insert while allowing `cw` edit & `dd` delete
+        let raw_50k = "## note\n".repeat(50_000) + "id\tval\nA\t1\n";
+        let mut a_50k = App::new(make_table(raw_50k.as_bytes()), None, None);
+        send(&mut a_50k, "kk\nGo");
+        assert_eq!(a_50k.table.all_standard_metadata_records_vec().len(), 50_000);
+        assert_eq!(a_50k.table.meta_lines().len(), 50_000);
+        assert!(matches!(
+            a_50k.mode,
+            Mode::MetaDetail(ref m) if m.edit.is_none() && m.status_msg.as_deref().is_some_and(|s| s.contains("50,000"))
+        ));
+        // Editing an existing line at 50,000 still works
+        send(&mut a_50k, "cw## updated\n");
+        assert_eq!(a_50k.table.meta_lines()[49_999], "## updated");
+        // Deleting a line drops to 49,999, after which `o` insert works again
+        send(&mut a_50k, "dd");
+        assert_eq!(a_50k.table.meta_lines().len(), 49_999);
+        send(&mut a_50k, "o## back_to_50k\n");
+        assert_eq!(a_50k.table.meta_lines().len(), 50_000);
+        assert_eq!(a_50k.table.all_standard_metadata_records_vec().len(), 50_000);
     }
 }

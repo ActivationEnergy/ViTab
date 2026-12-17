@@ -403,6 +403,7 @@ impl App {
         }
         let result = crate::file_diff::compare(&self.table, &other.table, options)?;
         let differs = result.differs();
+        other.grid_yank = self.grid_yank.clone();
         other.background_previews = self.background_previews;
         other.light_theme = self.light_theme;
         other.mono_theme = self.mono_theme;
@@ -510,6 +511,24 @@ impl App {
         }
     }
 
+    pub(super) fn handle_file_diff_paste(&mut self, text: &str) {
+        let Some(mut diff) = self.file_diff.take() else {
+            return;
+        };
+        if diff.inspection.is_none() {
+            let active = diff.active(self);
+            if matches!(active.mode, Mode::Normal) && active.table_focus == TableFocus::Data {
+                diff.window_pending = false;
+                diff.reveal_current_fold(self);
+            }
+            diff.active(self).paste_input(text);
+            diff.refresh(self);
+        } else if matches!(diff.active(self).mode, Mode::Help(_)) {
+            diff.active(self).paste_input(text);
+        }
+        self.file_diff = Some(diff);
+    }
+
     pub(super) fn refresh_file_diff(&mut self) {
         if let Some(mut diff) = self.file_diff.take() {
             diff.refresh(self);
@@ -520,6 +539,7 @@ impl App {
     fn clear_comparison_context(&mut self) {
         self.comparison_member = false;
         self.comparison_peer_path = None;
+        self.files.peer_paths.clear();
     }
 }
 
@@ -541,6 +561,14 @@ impl DiffView {
     }
 
     fn sync_source_paths(&mut self, left: &mut App) {
+        fn sync_outputs(pane: &mut App, peer: &App) {
+            let paths = || peer.protected_output_paths().chain(peer.files.open_paths());
+            if !pane.files.peer_paths.iter().map(|p| p.as_path()).eq(paths()) {
+                pane.files.peer_paths = paths().map(ToOwned::to_owned).collect();
+            }
+        }
+        sync_outputs(left, &self.right);
+        sync_outputs(&mut self.right, left);
         left.comparison_peer_path
             .clone_from(&self.right.source_path);
         self.right
@@ -549,6 +577,8 @@ impl DiffView {
     }
 
     fn refresh(&mut self, left: &mut App) {
+        // Saving the active pane can move its checkpoint without changing the table.
+        self.sync_source_paths(left);
         let epochs = [left.view_epoch, self.right.view_epoch];
         if epochs == self.epochs {
             return;
@@ -572,7 +602,6 @@ impl DiffView {
                     self.projection = Projection::default();
                 }
             }
-            self.sync_source_paths(left);
         }
         let visible = [&left.view().row_indices, &self.right.view().row_indices];
         if changed_data
@@ -607,8 +636,8 @@ impl DiffView {
                 if !cmd.history_search && super::ex::substitution_command(cmd.input.trim_start())
                     .is_some_and(|(_, body)| !body.is_empty()));
             !pane.view().wrap && !pane.view().transposed && !previews_replacement
-                && !matches!(pane.mode, Mode::Search(_) | Mode::VisualLine { .. }
-                    | Mode::VisualBlock { .. } | Mode::VisualCol { .. })
+                && !matches!(pane.mode, Mode::Search(_) | Mode::CellEdit(_) | Mode::HeaderEdit(_)
+                    | Mode::VisualLine { .. } | Mode::VisualBlock { .. } | Mode::VisualCol { .. })
         };
         self.fold_display.as_ref().filter(|_| {
             self.error.is_none() && ordinary_pane(left) && ordinary_pane(&self.right)
@@ -932,8 +961,123 @@ impl DiffView {
         );
     }
 
+    /// Transfer one value using actual record and column pairs, never display offsets.
+    fn transfer(&mut self, left: &mut App, push: bool) -> Result<(), String> {
+        if self.error.is_some() || left.view().transposed || self.right.view().transposed {
+            return Err("Return to an aligned comparison to transfer values".into());
+        }
+        let side = usize::from(self.active_right);
+        let active = if self.active_right { &*self.right } else { &*left };
+        let (pair, columns) = if let Some(panel) = &self.inspection {
+            let col = self.result.columns.get(panel.cursor).ok_or("No field here")?;
+            (panel.row.ok_or("No paired records")?, [col.left, col.right])
+        } else {
+            let i = self.pair_for(side, active.current_phys_row()).ok_or("No paired records")?;
+            let col = active.current_phys_col().ok_or("Choose a data column")?;
+            let mut cols = [None; 2];
+            cols[side] = Some(col);
+            cols[1 - side] = self.peer_columns[side].get(col).copied().flatten();
+            (i, cols)
+        };
+        let [Some(a), Some(b)] = self.paired_records(pair) else {
+            return Err("Cannot transfer an unpaired record".into());
+        };
+        let [Some(c), Some(d)] = columns else {
+            return Err("Cannot transfer an unmatched field".into());
+        };
+        if !left.view().col_order.contains(&c) || !self.right.view().col_order.contains(&d) {
+            return Err("Reveal both fields before transferring a value".into());
+        }
+        let (target, row, column, value) = if self.active_right ^ push {
+            (&mut *self.right, b, d, left.table.cell(a, c).into_owned())
+        } else {
+            (&mut *left, a, c, self.right.table.cell(b, d).into_owned())
+        };
+        target.editable_column(column)?;
+        if target.table.cell(row, column) == value {
+            return Err("Fields already match".into());
+        }
+        let hidden = target.commit_cell_changes(
+            vec![(row, column, value)], target.cursor, "Take paired field".into(),
+        )?;
+        target.report_grid_edit("Updated", 1, hidden);
+        if push {
+            self.active(left).status_msg = Some("Pushed field · undo in the other pane".into());
+        }
+        self.refresh(left);
+        self.reveal_current_fold(left);
+        Ok(())
+    }
+
     fn handle_key(&mut self, left: &mut App, key: KeyEvent) -> WindowAction {
-        if self.inspection.is_some() {
+        let plain_key = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let in_fields = self.inspection.as_ref().is_some_and(|p| p.panel == DiffPanel::Fields);
+        let in_grid = self.inspection.is_none() && !self.window_pending;
+        let active = self.active(left);
+        if active.review.is_some() {
+            active.handle_key(key);
+            self.refresh(left);
+            return WindowAction::Keep;
+        }
+        if in_grid && plain_key && matches!(active.mode, Mode::Normal)
+            && active.table_focus == TableFocus::Data
+            && matches!((active.pending_key, key.code),
+                (Some('d'), KeyCode::Char('w' | 'o' | 'p')) | (None, KeyCode::Char('.')))
+            && let Some(slot) = self.cursor_slot(left)
+            && self.displayed_folds(left).is_some_and(|folds| folds.at(slot).is_some())
+        {
+            self.active(left).reject_table_edit("Expand the folded records with zo first");
+            return WindowAction::Keep;
+        }
+        let active = self.active(left);
+        if plain_key && matches!(active.mode, Mode::Normal) {
+            if in_fields && key.code == KeyCode::Char('d') {
+                active.pending_key = Some('d');
+                return WindowAction::Keep;
+            }
+            if (in_fields || in_grid)
+                && active.pending_key == Some('d')
+                && matches!(key.code, KeyCode::Char('o' | 'p'))
+            {
+                if in_grid && active.table_focus != TableFocus::Data {
+                    active.reject_table_edit("Move to a data row before transferring a field with do/dp");
+                    return WindowAction::Keep;
+                }
+                active.clear_prefixes();
+                // The request consumes repeat here. A successful commit also
+                // clears the target, but a refused push must leave the peer alone.
+                active.last_table_edit = None;
+                match self.transfer(left, key.code == KeyCode::Char('p')) {
+                    Ok(()) => self.inspection = None,
+                    Err(error) => {
+                        self.inspection = None;
+                        self.active(left).status_msg = Some(error);
+                    }
+                }
+                return WindowAction::Keep;
+            }
+            if in_fields {
+                active.clear_prefixes();
+            }
+        } else if in_fields && matches!(active.mode, Mode::Normal) {
+            active.clear_prefixes();
+        }
+        if let Some(panel) = &self.inspection {
+            let topic = match panel.panel {
+                DiffPanel::Rows => "diffonly",
+                DiffPanel::Fields => "diffdetail",
+                DiffPanel::Columns => "diffcolumns",
+                DiffPanel::Metadata => "diffmeta",
+            };
+            let active = self.active(left);
+            if active.help_return.is_some() {
+                active.handle_key(key);
+                return WindowAction::Keep;
+            }
+            if key.code == KeyCode::F(1) {
+                active.open_context_help(topic);
+                return WindowAction::Keep;
+            }
             self.inspect_key(left, key);
             return WindowAction::Keep;
         }
@@ -972,16 +1116,29 @@ impl DiffView {
             return WindowAction::Keep;
         }
         let normal_record = matches!(active.mode, Mode::Normal) && active.table_focus == TableFocus::Data;
-        let targets_record = normal_record &&
+        let count = active.count_buf.parse::<usize>().ok();
+        let delete_count = if normal_record && plain {
+            match (active.pending_key, key.code, active.last_table_edit.as_ref()) {
+                (Some('d'), KeyCode::Char('d'), _) => count.unwrap_or(1),
+                (None, KeyCode::Char('.'), Some(super::TableEdit::RemoveRows(previous))) => count.unwrap_or(*previous),
+                _ => 0,
+            }
+        } else { 0 };
+        let first = active.cursor.0;
+        let targets_record = normal_record && !matches!(active.pending_key, Some('[' | ']')) &&
             (matches!(key.code, KeyCode::F(2)) || (plain && matches!(key.code,
-                KeyCode::Enter | KeyCode::Char('.' | 'y' | 'Y' | ' ' | 'K' | '*' | '#' | '=' | '!' | '<' | '>')
+                KeyCode::Enter | KeyCode::Char('.' | 'y' | 'Y' | 'i' | 'I' | 'a' | 'c' | 'o' | 'O' | 'v' | 'V' | 'p' | 'P' | ' ' | 'K' | '*' | '#' | '=' | '!' | '<' | '>')
             )));
-        let deletes_range = normal_record
-            && plain
-            && key.code == KeyCode::Char('d')
-            && active.pending_key == Some('d')
-            && active.count_buf.parse::<usize>().is_ok_and(|count| count > 1)
-            && self.displayed_folds(left).is_some();
+        let deletes_range = delete_count > 1 && self.displayed_folds(left).is_some();
+        if delete_count > 0 && let Some(folds) = self.displayed_folds(left)
+            && let Some(layout) = &self.projection.alignment
+            && layout.slots[usize::from(self.active_right)].iter().skip(first).take(delete_count)
+                .any(|&slot| folds.at(slot).is_some())
+        {
+            let active = self.active(left);
+            active.reject_table_edit("Selection crosses a fold · zi to expand before removing rows");
+            return WindowAction::Keep;
+        }
         if targets_record {
             // Edits and row inspectors operate on a real, revealed record.
             self.reveal_current_fold(left);
@@ -1021,6 +1178,9 @@ impl DiffView {
                 && key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('w' | 'W'))
             {
+                // Following the peer may change this pane's focus and row.
+                // Never carry the old pane's edit count across a window command.
+                active.clear_prefixes();
                 self.window_pending = true;
                 return WindowAction::Keep;
             }
@@ -1029,6 +1189,10 @@ impl DiffView {
         let before = active.current_phys_row();
         let before_column = active.current_phys_col();
         let searching = matches!(active.mode, Mode::Search(_));
+        let in_editor = matches!(active.mode, Mode::CellEdit(_) | Mode::HeaderEdit(_));
+        let editing = in_editor || matches!(active.mode, Mode::VisualBlock { .. })
+            || (plain && (active.pending_key == Some('d') && matches!(key.code, KeyCode::Char('d' | 'w'))
+                || matches!(key.code, KeyCode::Char('p' | 'P' | '.'))));
         let goes_to_start = plain && key.code == KeyCode::Char('g')
             && active.pending_key == Some('g')
             && (active.count_buf.is_empty() || active.count_buf == "1");
@@ -1048,8 +1212,8 @@ impl DiffView {
             AppAction::EditInVim { scope, line } => return WindowAction::EditInVim { scope, line },
             AppAction::QuitAll { force } => {
                 if force
-                    || (!left.history.has_unsaved_export()
-                        && !self.right.history.has_unsaved_export())
+                    || (!left.history.has_unsaved_export() && !left.files.has_unsaved()
+                        && !self.right.history.has_unsaved_export() && !self.right.files.has_unsaved())
                 {
                     return WindowAction::Quit;
                 }
@@ -1076,7 +1240,8 @@ impl DiffView {
                         self.displayed_folds(left).and_then(|folds| folds.at(slot))
                             .is_some_and(|fold| fold.start == slot)
                     });
-                    if moved && !goes_to_start && !at_fold_marker && self.active(left).view_epoch == epoch {
+                    let committed = editing && self.active(left).view_epoch != epoch;
+                    if committed || (moved && !goes_to_start && !at_fold_marker && self.active(left).view_epoch == epoch) {
                         // A jump to a record inside a closed fold reveals that record.
                         self.reveal_current_fold(left);
                     } else if self.active(left).view_epoch != epoch {
@@ -1086,8 +1251,10 @@ impl DiffView {
                         let record = self.active(left).current_phys_row();
                         self.follow(left, side, record);
                     }
-                    if self.active(left).view_epoch == epoch
-                        && (before_column != after_column || (searching && key.code == KeyCode::Enter))
+                    // Tab may have moved inside a draft. On exit, follow the
+                    // final field using the mapping refreshed after any commit.
+                    if in_editor || (self.active(left).view_epoch == epoch
+                        && (before_column != after_column || (searching && key.code == KeyCode::Enter)))
                     {
                         self.follow_column(left);
                     }
@@ -1155,7 +1322,7 @@ impl DiffView {
                 };
             }
             KeyCode::Char('c' | 'q') if plain => {
-                if self.active(left).history.has_unsaved_export() {
+                if self.active(left).history.has_unsaved_export() || self.active(left).files.has_unsaved() {
                     self.active(left).status_msg = Some("Save this pane before closing it".into());
                 } else {
                     return self.close_active();
@@ -1177,6 +1344,7 @@ impl DiffView {
             panel.pending_g = false;
             if panel.value_scroll.take().is_none() {
                 self.inspection = None;
+                self.active(left).clear_prefixes();
             }
             return;
         }
@@ -1271,18 +1439,24 @@ fn aligned_windows<'a>(
     let apps = [left, right];
     let banners = [0, 1].map(|side| apps[side].has_visible_meta_banner_for_height(heights[side]));
     let reserve_meta = banners[0] || banners[1];
-    let body = (0..2)
-        .map(|side| {
-            let chrome = super::render::chrome_rows_for_height(apps[side], heights[side]);
-            heights[side].saturating_sub(chrome + u16::from(reserve_meta && !banners[side]))
-                as usize
-        })
-        .min()?;
+    let side = usize::from(diff.active_right);
+    let active = apps[side];
+    let bodies = [0, 1].map(|side| {
+        let chrome = super::render::chrome_rows_for_height(apps[side], heights[side]);
+        heights[side].saturating_sub(chrome + u16::from(reserve_meta && !banners[side]))
+            as usize
+    });
+    let mut body = bodies[0].min(bodies[1]);
+    let active_has_inline_draft = matches!(
+        &active.mode,
+        Mode::CellEdit(draft) if draft.new_row_fields(bodies[side]).is_some()
+    );
+    if active_has_inline_draft {
+        body = body.saturating_sub(1);
+    }
     if body == 0 {
         return None;
     }
-    let side = usize::from(diff.active_right);
-    let active = apps[side];
     let slots = &layout.slots[side];
     let remember_top = matches!(active.mode, Mode::Normal);
     let projected_top = || {
@@ -1567,7 +1741,22 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, left: &App, diff: &DiffView) {
         Rect::new(area.x, area.y, area.width, area.height.min(1)),
     );
     if let Some(panel) = diff.inspection.as_ref() {
-        draw_inspection(frame, area, left, diff, panel, theme);
+        if active.help_return.is_some()
+            && let Mode::Help(help) = &active.mode
+        {
+            let mut rows = 0;
+            super::stats_help_view::draw_help_modal(
+                frame,
+                area,
+                help,
+                active.pending_key == Some('g'),
+                theme,
+                &mut rows,
+            );
+            active.modal_list_rows.set(rows);
+        } else {
+            draw_inspection(frame, area, left, diff, panel, theme);
+        }
     }
 }
 
@@ -1700,8 +1889,9 @@ fn draw_inspection(
         Some((offset, values))
     });
     if let Some((offset, expanded)) = expanded {
+        let content = Rect { height: inner.height.saturating_sub(1), ..inner };
         let halves =
-            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(inner);
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(content);
         let mut max_offset = 0;
         for (side, (bounds, value)) in halves.iter().zip(expanded).enumerate() {
             let block = theme.modal_block(
@@ -1721,6 +1911,16 @@ fn draw_inspection(
             );
         }
         panel.value_scroll_limit.set(Some(max_offset));
+        if inner.height > 0 {
+            frame.render_widget(
+                Paragraph::new("↑/↓ Scroll · Esc Back · F1 Help"),
+                Rect {
+                    y: inner.bottom() - 1,
+                    height: 1,
+                    ..inner
+                },
+            );
+        }
         return;
     }
     let height = panel.list_rows(inner.height);
@@ -1849,10 +2049,10 @@ fn draw_inspection(
         };
         lines.push(Line::raw(hint));
     }
-    lines.push(Line::raw(if is_fields || panel.panel == DiffPanel::Columns {
-        "Ctrl+f/b Page · Enter Full · q Back"
+    lines.push(Line::raw(if panel.panel == DiffPanel::Rows {
+        "↑/↓ Move · Enter Jump · Esc Back · F1 Help"
     } else {
-        "↑/↓ Move · q/Esc Back"
+        "↑/↓ Move · Enter Full · Esc Back · F1 Help"
     }));
     frame.render_widget(Paragraph::new(lines), inner);
 }

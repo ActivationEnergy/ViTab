@@ -3,7 +3,7 @@
 use std::{borrow::Cow, ops::Range};
 
 use ratatui::{style::Style, text::Span};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::widgets::{pad_to_width, sanitize_single_line, truncate_to_width};
 
@@ -37,6 +37,43 @@ fn display_offsets_preserve_crlf_and_escaped_controls() {
         display_ranges("a\r\nb\tc\x1bd", vec![1..2, 2..3, 3..4, 6..7, 7..8]),
         vec![1..2, 2..2, 2..3, 5..9, 9..10]
     );
+}
+
+/// Reveal the current substitution inside a clipped cell. The byte range
+/// already refers to the sanitized, partially replaced text.
+pub(super) fn push_confirmation(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    hit: &Range<usize>,
+    width: usize,
+    right: bool,
+    style: Style,
+    matched: Style,
+) {
+    let mut marker;
+    let (text, hit) = if hit.is_empty() {
+        marker = text.to_owned();
+        marker.insert(hit.start, '▏');
+        (marker.as_str(), hit.start..hit.start + '▏'.len_utf8())
+    } else {
+        (text, hit.clone())
+    };
+    let mut start = 0;
+    if text.width() > width && text[..hit.end].width() >= width {
+        let mut budget = width.saturating_sub(2 + text[hit.clone()].width().min(width / 2));
+        start = hit.start;
+        for (i, ch) in text[..start].char_indices().rev() {
+            let Some(left) = budget.checked_sub(ch.width().unwrap_or(0)) else { break };
+            budget = left;
+            start = i;
+        }
+    }
+    let clipped = start != 0 && width > 2;
+    if clipped {
+        spans.push(Span::styled("…", style));
+    }
+    push(spans, &text[start..], start, std::slice::from_ref(&hit),
+         width - usize::from(clipped), right && !clipped, style, matched);
 }
 
 #[allow(clippy::too_many_arguments)]

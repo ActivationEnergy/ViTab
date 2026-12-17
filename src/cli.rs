@@ -12,6 +12,10 @@ use crate::table::{BioFormat, DataTable, LoadOptions, TABULAR_PROBE_BYTES, detec
 use crate::writer::PrettyStyle;
 
 const CLI_FLAGS: &[&str] = &[
+    "--addcol",
+    "--dedup",
+    "--group",
+    "--crosstab",
     "--cut",
     "--clean",
     "--filter",
@@ -149,6 +153,7 @@ vitab - Vim-native interactive & headless TSV/CSV table explorer
 
 USAGE:
   vitab [GLOBAL_OPTIONS] [FILE|-] [ORDERED_OPS...]
+  vitab DIRECTORY|ARCHIVE.zip   Browse files interactively (/ find, Enter open, h parent)
   vitdiff [OPTIONS] BASE COMPARISON
   vitab --diff [OPTIONS] BASE COMPARISON (see vitab --diff --help)
   vitab --completions <zsh|bash|fish>
@@ -176,6 +181,10 @@ GLOBAL OPTIONS:
   -V, --version                Print version
 
 ORDERED PIPELINE OPS (executed strictly left-to-right):
+      --addcol <SPEC>          Append a new column (e.g. 'label = upper(trim($status))')
+      --dedup <KEYS>           Keep the first visible row per key (e.g. group,sample)
+      --group <SPEC>           Summarize groups (e.g. 'group,batch score:mean,score:median')
+      --crosstab <SPEC>        Cross-tabulate rows by category (e.g. 'group status')
       --cut [-v|--complement] [-f] <SPEC>
                                Select/reorder/exclude columns (e.g. 10,1,2-4,maf or -pos,-gene)
       --clean                  Hide all-empty/NA columns (reports hidden columns to stderr)
@@ -186,7 +195,8 @@ ORDERED PIPELINE OPS (executed strictly left-to-right):
       --tail <N>               Keep last N rows
   -T, --transpose              Transpose rows and columns
       --unpack [-s <PK>] <SPEC>
-                               Unpack KV column into columns (e.g. +attributes:gene, -s ,: +Dbxref:GeneID, or :ID,Name)
+                               Unpack keys (e.g. +attributes:gene, -s ,: +Dbxref:GeneID, or :ID,Name)
+                               Use '+attributes:*' to keep the source and expand all keys in visible rows
 
 INPUT FORMATS:
   TSV, CSV, custom-delimited text, .gz/.bgz/.zst/.bz2 and single-stream .xz (auto-decompressed),
@@ -354,6 +364,15 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, Cl
             }
             "-T" | "--transpose" => out.ops.push(PipelineOp::Transpose),
             "--clean" => out.ops.push(PipelineOp::Clean),
+            _ if let Some(kind) = tok.strip_prefix("--")
+                .and_then(|s| crate::analysis::Operation::from_name(s.split('=').next()?)) =>
+            {
+                let spec = match tok.split_once('=') {
+                    Some((_, value)) => value,
+                    None => take_next(&tokens, &mut i, tok)?,
+                };
+                out.ops.push(PipelineOp::Analysis(kind, spec.to_string()));
+            }
             "--unpack" => {
                 let mut sep: Option<(u8, u8)> = None;
                 let mut next = take_next(&tokens, &mut i, "--unpack")?;
@@ -866,21 +885,11 @@ fn parse_unpack_spec_with_sep(
 
     let keys = match keys_part {
         None => None,
-        Some(ks) => {
-            let list: Vec<String> = ks
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if list.is_empty() {
-                return Err(CliError::InvalidValue {
-                    flag: flag.to_string(),
-                    value: raw.to_string(),
-                    detail: "expected at least one key name after ':'".to_string(),
-                });
-            }
-            Some(list)
-        }
+        Some(ks) => crate::kv::parse_unpack_keys(ks).map_err(|detail| CliError::InvalidValue {
+            flag: flag.to_string(),
+            value: raw.to_string(),
+            detail: detail.to_string(),
+        })?,
     };
 
     Ok(PipelineOp::Unpack {
@@ -1155,7 +1164,9 @@ pub(crate) fn format_sort_keys(keys: &[SortKey], table: &DataTable, col_order: &
                 {
                     let _ = write!(out, "{}", vis_pos + 1);
                 } else {
-                    out.push_str(name);
+                    // A fixed step may already have hidden the column, leaving no visible index.
+                    let escaped = name.replace('\\', "\\\\").replace('}', "\\}");
+                    let _ = write!(out, "${{{escaped}}}");
                 }
             }
         }
@@ -1187,7 +1198,7 @@ pub(crate) use crate::shell_quote_arg;
 pub fn completion_script(shell: ShellKind) -> &'static str {
     match shell {
         ShellKind::Zsh => {
-            r#"#compdef vitab
+            r#"#compdef vitab vitdiff vitabdiff
 
 _vitab() {
     local -a completions
@@ -1204,7 +1215,7 @@ _vitab() {
     fi
 }
 
-compdef _vitab vitab
+compdef _vitab vitab vitdiff vitabdiff
 "#
         }
         ShellKind::Bash => {
@@ -1216,20 +1227,20 @@ compdef _vitab vitab
         [[ -n "$line" ]] && COMPREPLY+=("$line")
     done < <(command vitab __complete "$COMP_CWORD" -- "${COMP_WORDS[@]}" 2>/dev/null)
 
-    if [[ ${#COMPREPLY[@]} -eq 0 ]]; then
-        while IFS= read -r line; do
-            COMPREPLY+=("$line")
-        done < <(compgen -f -- "$cur")
-    elif [[ "$cur" == *:* && "$COMP_WORDBREAKS" == *:* ]]; then
+    if [[ "$cur" == *:* && "$COMP_WORDBREAKS" == *:* ]]; then
         local colon_prefix="${cur%"${cur##*:}"}"
         local i
         for i in "${!COMPREPLY[@]}"; do
             COMPREPLY[$i]="${COMPREPLY[$i]#"$colon_prefix"}"
+            # The wildcard suffix was quoted before readline split off the colon.
+            if [[ "$cur" == : && "${COMPREPLY[$i]}" == "':*'" ]]; then
+                COMPREPLY[$i]="'*'"
+            fi
         done
     fi
 }
 
-complete -F _vitab_completions vitab
+complete -o default -F _vitab_completions vitab vitdiff vitabdiff
 "#
         }
         ShellKind::Fish => {
@@ -1238,10 +1249,39 @@ complete -F _vitab_completions vitab
     set -l cur (commandline -ct)
     set -l idx (count $tokens)
     set -l words $tokens $cur
-    command vitab __complete $idx -- $words 2>/dev/null
+    if __vitab_diff_value
+        # Fish quotes candidates on insertion. Pass the decoded argument.
+        command vitab __complete $idx -- $words 2>/dev/null | while read -l candidate
+            string unescape --style=script -- "$candidate"
+        end
+    else if string match -q -- '*:' "$cur"
+        command vitab __complete $idx -- $words 2>/dev/null | while read -l candidate
+            if string match -q -- "*:\\*'" "$candidate"
+                string unescape --style=script -- "$candidate"
+            else
+                echo "$candidate"
+            end
+        end
+    else
+        command vitab __complete $idx -- $words 2>/dev/null
+    end
 end
 
 complete -c vitab -a "(__vitab_complete)"
+complete -c vitdiff -a "(__vitab_complete)"
+complete -c vitabdiff -a "(__vitab_complete)"
+function __vitab_diff_value
+    set -l args (commandline -opc)
+    if contains -- -- $args
+        return 1
+    end
+    if test "$args[2]" = --diff; or string match -qr '(^|/)(vitdiff|vitabdiff)$' -- "$args[1]"
+        contains -- "$args[-1]" --columns --key -d --delimiter
+        return
+    end
+    return 1
+end
+complete -c vitab -c vitdiff -c vitabdiff -f -n __vitab_diff_value
 "#
         }
     }
@@ -1474,7 +1514,88 @@ fn inspect_unpack_context(
     })
 }
 
-/// Returns dynamic completion candidates for `words[index]`, peeking at most 64 KB of any input file.
+/// Use only the base input for key suggestions. The comparison path may follow it.
+fn complete_comparison(args: &[String], query: &str) -> Vec<String> {
+    let mut peek = vec!["vitab".to_owned()];
+    let mut base = None;
+    let mut waiting = None;
+    for arg in args {
+        if let Some(flag) = waiting.take() {
+            if flag != "--columns" && flag != "--key" {
+                peek.push(arg.clone());
+            }
+            continue;
+        }
+        match arg.as_str() {
+            "--columns" | "--key" => waiting = Some(arg.as_str()),
+            "-d" | "--delimiter" => {
+                waiting = Some(arg.as_str());
+                peek.push(arg.clone());
+            }
+            "-H" | "--no-header" | "--header" | "--no-quote" => peek.push(arg.clone()),
+            path if !path.starts_with('-') && base.is_none() => base = Some(arg),
+            _ => {}
+        }
+    }
+    let options: &[&str] = match waiting {
+        Some("--columns") => &["name", "position"],
+        Some("--key") => {
+            let Some(path) = base else { return Vec::new() };
+            peek.push(path.clone());
+            let Some(opts) = peek_input_file_and_opts(peek.len(), &peek) else {
+                return Vec::new();
+            };
+            let headers = peek_input_columns(&opts);
+            let mut seen = std::collections::HashMap::new();
+            for name in &headers {
+                *seen.entry(name).or_insert(0) += 1;
+            }
+            let mut keys = Vec::new();
+            for (index, name) in headers.iter().enumerate() {
+                if opts.has_header
+                    && !name.is_empty()
+                    && seen[name] == 1
+                    && name.starts_with(query)
+                    && !name
+                        .strip_prefix('$')
+                        .is_some_and(|n| n.parse::<usize>().is_ok())
+                {
+                    keys.push(name.clone());
+                }
+                let pos = format!("{}{}", '$', index + 1);
+                if pos.starts_with(query) {
+                    keys.push(pos);
+                }
+            }
+            return harden_file_derived_completions(keys, query, true, false);
+        }
+        Some(_) => &["tab", "comma", "semicolon", "pipe", "space"],
+        None if query.starts_with('-') => &[
+            "--key",
+            "--columns",
+            "--header",
+            "--no-header",
+            "--no-quote",
+            "--delimiter",
+            "-H",
+            "-d",
+            "-o",
+            "-O",
+            "--tui",
+            "--no-tui",
+            "--help",
+            "--version",
+        ],
+        None => return Vec::new(),
+    };
+    options
+        .iter()
+        .filter(|v| v.starts_with(query))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Return dynamic completion candidates for the word at the cursor.
 pub fn dynamic_complete(index: usize, words: &[String]) -> Vec<String> {
     if index == 0 || words.is_empty() {
         return Vec::new();
@@ -1483,6 +1604,16 @@ pub fn dynamic_complete(index: usize, words: &[String]) -> Vec<String> {
     let end = index.min(words.len());
     if end > 1 && words[1..end].iter().any(|w| w == "--") {
         return Vec::new();
+    }
+
+    let invocation = Path::new(&words[0]).file_name().and_then(|s| s.to_str());
+    let standalone = matches!(invocation, Some("vitdiff" | "vitabdiff"));
+    if standalone || (index > 1 && words.get(1).is_some_and(|w| w == "--diff")) {
+        let start = if standalone { 1 } else { 2 };
+        return complete_comparison(
+            &words[start..end],
+            words.get(index).map_or("", String::as_str),
+        );
     }
 
     let (full_cur, colon_strip_prefix, token_start, prev, prev2) =
@@ -1531,18 +1662,21 @@ pub fn dynamic_complete(index: usize, words: &[String]) -> Vec<String> {
                 complete_unpack_cli(index, words, cur_str, &headers, explicit_sep)
             }
         };
-        let safe_out = if is_file_derived {
-            harden_file_derived_completions(raw_out, cur_str, false, false)
+        // Bash replaces just the suffix after a word break. Quote the replacement
+        // after splitting so a quoted wildcard cannot hide the prefix to remove.
+        let replacements = if colon_strip_prefix.is_empty() {
+            raw_out
         } else {
             raw_out
-        };
-        return if colon_strip_prefix.is_empty() {
-            safe_out
-        } else {
-            safe_out
                 .into_iter()
                 .filter_map(|c| c.strip_prefix(&colon_strip_prefix).map(String::from))
                 .collect()
+        };
+        return if is_file_derived {
+            let current_word = words.get(index).map_or("", String::as_str);
+            harden_file_derived_completions(replacements, current_word, false, false)
+        } else {
+            replacements
         };
     }
 
@@ -1665,6 +1799,7 @@ pub fn dynamic_complete(index: usize, words: &[String]) -> Vec<String> {
         CompleteMode::Flag => CLI_FLAGS
             .iter()
             .copied()
+            .chain((index == 1).then_some("--diff"))
             .filter(|f| f.starts_with(cur_str))
             .map(String::from)
             .collect(),
@@ -2149,7 +2284,7 @@ fn split_unpack_cli_col_and_keys(s: &str) -> Option<(&str, &str)> {
 fn format_unpack_cli_col_name(name: &str, dollar_prefix: &str) -> String {
     let needs_braces = name == "NF"
         || name.bytes().all(|b| b.is_ascii_digit())
-        || name.starts_with(['+', '$'])
+        || name.starts_with(['+', '$', '-'])
         || name.contains([':', '{', '}', '\\']);
     if needs_braces {
         let escaped = name.replace('\\', "\\\\").replace('}', "\\}");
@@ -2179,6 +2314,9 @@ fn complete_unpack_cli(
 
     // Live KV key completion when `:` is present outside `${...}` (e.g. `--unpack +attributes:ge` or `--unpack :ID,`)!
     if let Some((col_part, keys_part)) = split_unpack_cli_col_and_keys(after_plus) {
+        if keys_part.contains('*') {
+            return Vec::new();
+        }
         let (before_comma, key_q) = match keys_part.rfind(',') {
             Some(pos) => (&keys_part[..=pos], &keys_part[pos + 1..]),
             None => ("", keys_part),
@@ -2188,7 +2326,10 @@ fn complete_unpack_cli(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        let keys = peek_kv_keys_from_words(index, words, col_part, explicit_sep);
+        let mut keys = peek_kv_keys_from_words(index, words, col_part, explicit_sep);
+        if keys_part.is_empty() {
+            keys.insert(0, "*".into());
+        }
         return keys
             .into_iter()
             .filter(|k| !already.contains(k.as_str()) && matches_prefix_ci(k, key_q))
@@ -2527,7 +2668,7 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
                 }
                 i += 1;
             }
-            "--filter" | "-F" | "--vcf-filter" => {
+            "--filter" | "-F" | "--vcf-filter" | "--group" | "--addcol" | "--dedup" | "--crosstab" => {
                 let _ = consume_opt_value(words, &mut i);
                 skip_bash_colon_tail(words, &mut i);
             }
@@ -2638,6 +2779,10 @@ fn peek_headers_from_words(index: usize, words: &[String]) -> Vec<String> {
     if !opts.has_header {
         return Vec::new();
     }
+    peek_input_columns(&opts)
+}
+
+fn peek_input_columns(opts: &PeekFileOpts<'_>) -> Vec<String> {
     #[cfg(feature = "excel")]
     if crate::excel::is_excel_path(opts.path) {
         let sel = opts.sheet_arg.map(|raw| {
@@ -2651,8 +2796,16 @@ fn peek_headers_from_words(index: usize, words: &[String]) -> Vec<String> {
                 SheetSelector::Name(raw.to_string())
             }
         });
-        if let Ok(cols) = crate::excel::peek_excel_headers_and_samples(opts.path, sel.as_ref(), true, 0) {
-            return cols.into_iter().filter_map(|(h, _)| h).collect();
+        if let Ok(cols) = crate::excel::peek_excel_headers_and_samples(
+            opts.path,
+            sel.as_ref(),
+            opts.has_header,
+            0,
+        ) {
+            return cols
+                .into_iter()
+                .map(|(h, _)| h.unwrap_or_default())
+                .collect();
         }
         return Vec::new();
     }
@@ -3093,6 +3246,32 @@ mod tests {
     }
 
     #[test]
+    fn shell_comparison_arguments_follow_their_own_grammar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.tsv");
+        std::fs::write(&path, "id\tname\n1\tx\n").unwrap();
+        for mut words in [
+            vec!["vitab".to_owned(), "--diff".into()],
+            vec!["vitdiff".into()],
+        ] {
+            words.extend([path.display().to_string(), "--key".into(), "i".into()]);
+            assert_eq!(dynamic_complete(words.len() - 1, &words), ["id"]);
+            words.extend(["--columns".into(), "p".into()]);
+            assert_eq!(dynamic_complete(words.len() - 1, &words), ["position"]);
+        }
+        let words = [
+            "vitdiff".into(),
+            "-H".into(),
+            path.display().to_string(),
+            "--key".into(),
+            "".into(),
+        ];
+        let candidates = dynamic_complete(words.len() - 1, &words);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].contains("$1") && candidates[1].contains("$2"));
+    }
+
+    #[test]
     fn completion_scripts_include_dynamic_callback() {
         for shell in [ShellKind::Zsh, ShellKind::Bash, ShellKind::Fish] {
             let script = completion_script(shell);
@@ -3149,6 +3328,28 @@ mod tests {
             out.push(cur);
         }
         out
+    }
+
+    #[test]
+    fn replay_distinguishes_leading_hyphen_headers_from_sort_and_unpack_flags() {
+        let load = || DataTable::from_reader(
+            b"id\t-k1\t-sample\nA\t2\tK=beta\nB\t1\tK=alpha\n".as_slice(),
+            false,
+            LoadOptions::default(),
+        ).unwrap();
+        for argv in [
+            ["vitab", "-", "--sort", "${-k1}", "--unpack", "${-sample}:*"],
+            ["vitab", "-", "--unpack", "${-sample}:*", "--sort", "${-sample}"],
+        ] {
+            let args = parse_args(argv.map(str::to_owned)).unwrap();
+            let (table, view, _) = run_pipeline(load(), &args.ops).unwrap();
+            let cmd = format_cli_command(None, &table, &view);
+            let replay = parse_args(split_shell_words(&cmd)).unwrap();
+            let (result, actual, _) = run_pipeline(load(), &replay.ops).unwrap();
+            assert_eq!(actual.row_indices.as_ref(), &[1, 0], "{cmd}");
+            assert_eq!(actual.col_order, view.col_order, "{cmd}");
+            assert_eq!(result.cell(1, 3), "alpha", "{cmd}");
+        }
     }
 
     #[test]
@@ -3249,6 +3450,28 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(a4.ops, a2.ops);
+    }
+
+    #[test]
+    fn unpack_wildcard_is_an_explicit_column_with_automatic_keys() {
+        for args in [
+            vec!["vitab", "in.tsv", "--unpack", "+${my:attr}:*"],
+            vec!["vitab", "in.tsv", "--unpack=+${my:attr}:*"],
+        ] {
+            let parsed = parse_args(args.into_iter().map(str::to_owned)).unwrap();
+            assert!(matches!(parsed.ops.as_slice(),
+                [PipelineOp::Unpack { col: Some(ColRef::Name(name)), keep: true, keys: None, .. }]
+                    if name == "my:attr"));
+        }
+        for invalid in ["attrs:*,ID", "attrs:ID,*", "attrs:*,", "attrs:*,*", "attrs:gene*", "attrs:"] {
+            assert!(parse_unpack_spec("--unpack", invalid).is_err(), "{invalid}");
+        }
+        let words = ["vitab", "--unpack", "+attrs:"].map(str::to_owned);
+        assert_eq!(dynamic_complete(2, &words), ["'+attrs:*'"]);
+        let bash = ["vitab", "--unpack", "+attrs", ":", ""].map(str::to_owned);
+        assert_eq!(dynamic_complete(4, &bash), ["'*'"]);
+        let mixed = ["vitab", "--unpack", "+attrs:ID,"].map(str::to_owned);
+        assert!(dynamic_complete(2, &mixed).is_empty());
     }
 
     #[test]

@@ -133,6 +133,29 @@ fn projected_leading_hash_text_round_trips_as_table_data() {
 }
 
 #[test]
+fn hash_prefixed_data_keeps_multiline_fields_after_literal_metadata_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hash.tsv");
+    let data = b"## source\t\"open\n\nid\tvalue\n## item\t\"one\ntwo\"\n2\tintact\n";
+    std::fs::write(&file, data).unwrap();
+    for args in [
+        &["--no-tui"][..],
+        &["--head", "2", "--no-tui"][..],
+        &["-d", "tab", "--no-tui"][..],
+    ] {
+        let output = vitab().arg(&file).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"id\tvalue\n## item\t\"one\ntwo\"\n2\tintact\n");
+    }
+    let mut piped = vitab().args(["--cut", "value", "--no-tui"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    piped.stdin.take().unwrap().write_all(data).unwrap();
+    let output = piped.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"value\n\"one\ntwo\"\nintact\n");
+}
+
+#[test]
 fn tabular_file_lookup_preserves_spaces_in_decoded_values() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("in.tsv");
@@ -236,27 +259,21 @@ fn vcf_cli_filter_can_follow_projection_and_mix_with_table_rules() {
 }
 
 #[test]
-fn version_reports_the_same_build_for_normal_and_diff_modes() {
-    let main = vitab().arg("--version").output().unwrap();
-    let diff = vitab().args(["--diff", "--version"]).output().unwrap();
-    assert!(main.status.success());
-    assert!(diff.status.success());
-
-    let main = String::from_utf8(main.stdout).unwrap();
-    let diff = String::from_utf8(diff.stdout).unwrap();
-    let (version, build) = main.split_once('\n').unwrap();
-    let (diff_version, diff_build) = diff.split_once('\n').unwrap();
-    assert_eq!(version, concat!("vitab ", env!("CARGO_PKG_VERSION")));
-    assert_eq!(diff_version, concat!("vitdiff ", env!("CARGO_PKG_VERSION")));
-    assert_eq!(build, diff_build);
-    assert_eq!(
-        build,
-        concat!(
-            "build ", env!("VITAB_BUILD_TIME"),
-            "  git ", env!("VITAB_BUILD_GIT"),
-            "  profile ", env!("VITAB_BUILD_PROFILE"), "\n"
-        )
-    );
+fn version_reports_the_same_build_on_one_line_for_normal_and_diff_modes() {
+    for flag in ["--version", "-V"] {
+        let normal = vitab().arg(flag).output().unwrap();
+        let diff = vitab().args(["--diff", flag]).output().unwrap();
+        for (name, output) in [("vitab", normal), ("vitdiff", diff)] {
+            assert!(output.status.success() && output.stderr.is_empty());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(text.lines().count(), 1);
+            assert!(text.ends_with('\n') && !text.contains('\r'));
+            assert!(text.starts_with(&format!("{name} {} ", env!("CARGO_PKG_VERSION"))));
+            for field in [env!("VITAB_BUILD_TIME"), env!("VITAB_BUILD_GIT"), env!("VITAB_BUILD_PROFILE")] {
+                assert!(text.contains(field), "missing {field} from {text}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1486,6 +1503,7 @@ fn diff_entry_points_report_changes_and_distinct_exit_codes() {
         assert!(help.contains("vitab --diff "));
         let version = Command::new(&program).args(prefix).arg("--version").output().unwrap();
         assert!(version.status.success());
+        assert_eq!(String::from_utf8_lossy(&version.stdout).lines().count(), 1);
         assert!(String::from_utf8_lossy(&version.stdout).starts_with(&format!("{name} {}", env!("CARGO_PKG_VERSION"))));
     }
 }

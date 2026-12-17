@@ -1,14 +1,11 @@
 //! Ex substitution over decoded cells in the current table view.
 
-use std::{borrow::Cow, collections::HashSet, ops::Range};
+use std::{borrow::Cow, collections::{HashMap, HashSet}, ops::Range};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    Frame,
-    layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
 };
 use regex::Regex;
 
@@ -26,10 +23,13 @@ pub(super) fn body(command: &str) -> Option<&str> {
     let rest = command
         .strip_prefix("substitute")
         .or_else(|| command.strip_prefix('s'))?;
-    let rest = rest.trim_start();
-    (rest.is_empty() || rest.starts_with(|ch: char| ch.is_ascii_punctuation())).then_some(rest)
+    // A complete command token is still an attempted substitution when
+    // its delimiter is invalid. Keep longer names like :sort distinct.
+    (rest.is_empty() || rest.starts_with(|ch: char| ch.is_whitespace() || ch.is_ascii_punctuation()))
+        .then(|| rest.trim_start())
 }
 
+#[derive(Clone)]
 struct Substitute {
     regex: Regex,
     pattern: Pattern,
@@ -113,6 +113,10 @@ impl Substitute {
     }
 }
 
+pub(super) fn has_complete_pattern(input: &str) -> bool {
+    delimiter(input).is_ok_and(|delim| take_field(&input[1..], delim).1.is_some())
+}
+
 fn take_field(input: &str, delimiter: char) -> (String, Option<&str>) {
     let mut field = String::new();
     let mut chars = input.char_indices();
@@ -130,6 +134,152 @@ fn take_field(input: &str, delimiter: char) -> (String, Option<&str>) {
         }
     }
     (field, None)
+}
+
+/// Append only valid fragments of the current Vim field. Reuse the execution
+/// parser to distinguish escaped delimiters and determine available captures.
+pub(super) fn completions(app: &App, body: &str) -> Vec<(String, &'static str)> {
+    let Ok(d) = delimiter(body) else {
+        return Vec::new();
+    };
+    let (pattern, rest) = take_field(&body[1..], d);
+    let mut out = Vec::new();
+    let Some(rest) = rest else {
+        if let Some(col) = app.current_phys_col() {
+            for (value, _) in app.cached_col_top_values(col).into_iter().take(12) {
+                if value.is_empty() || value.chars().any(crate::is_unsafe_terminal_char) {
+                    continue;
+                }
+                let literal = value.replace('\\', "\\\\").replace(d, &format!("\\{d}"));
+                let literal = if literal.contains(['.', '*', '[', '^', '$']) {
+                    format!(r"\V{literal}")
+                } else {
+                    literal
+                };
+                if let Some(extra) = literal.strip_prefix(&pattern) {
+                    out.push((format!("{extra}{d}"), "Literal cell value"));
+                }
+            }
+        }
+        if !pattern.is_empty() && out.is_empty() {
+            out.push((d.to_string(), "Start replacement"));
+        }
+        return out;
+    };
+    let (text, flags) = take_field(rest, d);
+    if let Some(flags) = flags {
+        // Execution tolerates padding, but a space ends the flag token.
+        if !flags.contains(char::is_whitespace) && Flags::parse(flags).is_ok() {
+            for (flag, label) in [
+                ('g', "All matches"),
+                ('c', "Confirm"),
+                ('n', "Count only"),
+                ('i', "Ignore case"),
+                ('I', "Match case"),
+            ] {
+                if !flags.contains(flag)
+                    && !(matches!(flag, 'i' | 'I') && flags.contains(['i', 'I']))
+                {
+                    out.push((flag.to_string(), label));
+                }
+            }
+        }
+    } else {
+        let escaped = text.bytes().rev().take_while(|&ch| ch == b'\\').count() % 2 == 1;
+        if !escaped {
+            out.push((d.to_string(), "Finish replacement"));
+            if d != '&' {
+                out.push(("&".into(), "Matched text"));
+            }
+        }
+        if let Ok(regex) =
+            resolve_pattern(app, &pattern, d, &Flags::default()).and_then(|p| p.compile())
+        {
+            for i in 1..regex.captures_len().min(10) {
+                let slash = if escaped { "" } else { "\\" };
+                out.push((format!("{slash}{i}"), "Capture group"));
+            }
+        }
+        if escaped {
+            out.push(("t".into(), "Tab character"));
+        }
+    }
+    out
+}
+
+/// Return complete edits for the field under the cursor, preserving subsequent fields.
+pub(super) fn cursor_completions(
+    app: &App,
+    body: &str,
+    cursor: usize,
+) -> Vec<(String, usize, &'static str)> {
+    if cursor == body.len() {
+        return completions(app, body)
+            .into_iter()
+            .map(|(suffix, detail)| {
+                let text = format!("{body}{suffix}");
+                let end = text.len();
+                (text, end, detail)
+            })
+            .collect();
+    }
+    let Ok(d) = delimiter(body) else {
+        return Vec::new();
+    };
+    if cursor == 0 {
+        return Vec::new();
+    }
+    let (pattern, rest) = take_field(&body[1..], d);
+    let pattern_end = 1 + pattern.len();
+    if cursor <= pattern_end {
+        let suffix = &body[cursor..pattern_end];
+        let trailing = &body[pattern_end..];
+        return completions(app, &body[..cursor])
+            .into_iter()
+            .filter(|(_, detail)| *detail == "Literal cell value")
+            .filter_map(|(extra, detail)| {
+                let value = extra.strip_suffix(d)?;
+                if value.is_empty() || !value.ends_with(suffix) || value == suffix {
+                    return None;
+                }
+                let end = cursor + value.len() + 1;
+                let trailing = trailing.strip_prefix(d).unwrap_or(trailing);
+                Some((format!("{}{extra}{trailing}", &body[..cursor]), end, detail))
+            })
+            .collect();
+    }
+    let Some(rest) = rest else { return Vec::new() };
+    let (replacement, flags) = take_field(rest, d);
+    let replacement_end = pattern_end + 1 + replacement.len();
+    // Flags may be inserted at any boundary, but must be distinct across the whole field.
+    let additions = if cursor > replacement_end {
+        let unpadded = body.trim_end();
+        if cursor > unpadded.len() {
+            return Vec::new();
+        }
+        completions(app, unpadded)
+    } else {
+        completions(app, &body[..cursor])
+            .into_iter()
+            .filter(|(_, detail)| *detail != "Finish replacement")
+            .collect()
+    };
+    additions
+        .into_iter()
+        .filter_map(|(fragment, detail)| {
+            if body[cursor..].starts_with(&fragment) {
+                return None;
+            }
+            let text = format!("{}{fragment}{}", &body[..cursor], &body[cursor..]);
+            if flags.is_some()
+                && cursor <= replacement_end
+                && Substitute::parse(app, &text).is_err()
+            {
+                return None;
+            }
+            Some((text, cursor + fragment.len(), detail))
+        })
+        .collect()
 }
 
 pub(super) fn omitted_closing_delimiter(body: &str) -> Option<char> {
@@ -262,6 +412,10 @@ pub struct Confirmation {
     column: usize,
     current: Option<Cell>,
     changes: Vec<(usize, usize, String)>,
+    // Only interactive confirmations need an index. The bulk and BED scans
+    // keep using the original streaming path and never build this map.
+    confirmed: HashMap<(usize, usize), usize>,
+    partial: Option<String>,
     accepted: usize,
     found: bool,
     origin: (usize, usize),
@@ -302,7 +456,7 @@ impl<'a> RowScan<'a> {
         column: usize,
         prefix: Option<usize>,
     ) -> Cow<'_, str> {
-        let Some(prefix) = prefix else {
+        let Some(prefix) = prefix.filter(|_| column < table.base_num_cols()) else {
             return table.cell(row, column);
         };
         if self.row != Some(row) {
@@ -321,6 +475,23 @@ struct Target {
 }
 
 impl Target {
+    fn from_columns(rows: Range<usize>, columns: Vec<(usize, usize)>) -> Self {
+        let row_prefix =
+            (columns.len() > 1).then(|| columns.iter().map(|(_, col)| col + 1).max().unwrap_or(0));
+        Self { rows, columns, row_prefix }
+    }
+
+    /// Without 'g', a match in an earlier visible column consumes that row.
+    fn bed_coordinate_scan(&self, global: bool) -> Option<Self> {
+        let last = self.columns.iter().rposition(|&(_, col)| matches!(col, 1 | 2))?;
+        let columns = self.columns[..=last]
+            .iter()
+            .copied()
+            .filter(|&(_, col)| !global || matches!(col, 1 | 2))
+            .collect();
+        Some(Self::from_columns(self.rows.clone(), columns))
+    }
+
     fn new(app: &App, scope: Option<ExportScope>) -> Result<Self, String> {
         if app.view().transposed {
             return Err(
@@ -340,28 +511,28 @@ impl Target {
             Some(ExportScope::AllVisible) => (0..row_count, all_columns),
             Some(ExportScope::RowRange(start, end)) => (start..end + 1, all_columns),
             Some(ExportScope::RectBlock { r1, r2, c1, c2 }) => (r1..r2 + 1, c1..c2 + 1),
-            Some(ExportScope::Bookmarked) => return Err("Select a row range to replace".into()),
+            Some(ExportScope::Bookmarked | ExportScope::FrontMatterOnly { .. }) => {
+                return Err("Select a row range to replace".into());
+            }
         };
         let mut seen = HashSet::new();
         let columns: Vec<_> = columns
             .filter_map(|visible| {
                 let physical = *app.view().col_order.get(visible)?;
-                (physical < app.table.base_num_cols() && seen.insert(physical))
+                ((physical < app.table.base_num_cols()
+                    || app.table.unpack_origin(physical).is_some()
+                    || app.table.extra_col_kind(physical)
+                        == Some(crate::table::ExtraColumnKind::User))
+                    && seen.insert(physical))
                     .then_some((visible, physical))
             })
             .collect();
         if columns.is_empty() {
             return Err(
-                "The range has no editable columns. Show an original column and retry".into(),
+                "The range has no editable columns. Show an original or unpacked column and retry".into(),
             );
         }
-        let row_prefix =
-            (columns.len() > 1).then(|| columns.iter().map(|(_, col)| col + 1).max().unwrap_or(0));
-        Ok(Self {
-            rows,
-            columns,
-            row_prefix,
-        })
+        Ok(Self::from_columns(rows, columns))
     }
 
     fn summarize(
@@ -545,6 +716,8 @@ impl Confirmation {
             column: 0,
             current: None,
             changes: Vec::new(),
+            confirmed: HashMap::new(),
+            partial: None,
             accepted: 0,
             found: false,
             origin: app.cursor,
@@ -612,6 +785,43 @@ impl Confirmation {
         }
     }
 
+    /// Keep original matches and record positions fixed until a single commit.
+    /// A global substitution can still be inside the cell just edited.
+    fn display_progress(&mut self, previous_len: usize) {
+        if self.changes.len() > previous_len {
+            let (row, col, _) = &self.changes[previous_len];
+            self.confirmed.insert((*row, *col), previous_len);
+        }
+        self.partial = self.current.as_ref().and_then(|cell| {
+            (cell.copied_until != 0 || !cell.output.is_empty()).then(|| {
+                let mut value = cell.output.clone();
+                value.push_str(&cell.text[cell.copied_until..]);
+                value
+            })
+        });
+    }
+
+    pub(super) fn displayed(&self, row: usize, col: usize) -> Option<&str> {
+        if self.current.as_ref().is_some_and(|cell| cell.physical == (row, col)) {
+            return self.partial.as_deref();
+        }
+        self.confirmed.get(&(row, col)).map(|&index| self.changes[index].2.as_str())
+    }
+
+    fn current_range(&self) -> Option<Range<usize>> {
+        let cell = self.current.as_ref()?;
+        let span = &cell.hit.as_ref()?.span;
+        let start = cell.output.len() + (span.start - cell.copied_until);
+        Some(start..start + span.len())
+    }
+
+    pub(super) fn highlight(&self, row: usize, col: usize) -> Vec<Range<usize>> {
+        let Some(cell) = &self.current else { return Vec::new() };
+        if cell.position != (row, col) { return Vec::new(); }
+        let raw = self.partial.as_deref().unwrap_or(&cell.text);
+        super::search_highlight::display_ranges(raw, self.current_range().into_iter().collect())
+    }
+
     fn focus(&self, app: &mut App) {
         if let Some(cell) = &self.current {
             app.cursor = cell.position;
@@ -630,6 +840,7 @@ impl Confirmation {
         self.stage_cell();
         if self.changes.is_empty() {
             self.restore_position(app);
+            app.last_table_edit = None;
             app.status_msg = Some(
                 if self.found {
                     "No changes"
@@ -644,86 +855,26 @@ impl Confirmation {
             self.restore_position(app);
             return Err("SAM alignment records are read-only. Export a TSV view and reopen it to replace text.".into());
         }
-        if app.table.bio_format() == crate::table::BioFormat::Bed
+        if has_bed_length_lock(app)
             && self.changes.iter().any(|(_, col, _)| matches!(col, 1 | 2))
-            && (app.table.base_num_cols()..app.table.num_cols()).any(|col| {
-                app.table.col_name(col) == Some("length_bp") && app.table.unpack_origin(col).is_none()
-            })
         {
             self.restore_position(app);
             return Err("Undo :bed length before replacing BED coordinates.".into());
         }
-        // Existing unpacked columns are materialized snapshots and can include hidden columns.
-        let sources: HashSet<_> = (app.table.base_num_cols()..app.table.num_cols())
-            .filter_map(|col| {
-                app.table
-                    .unpack_origin(col)
-                    .map(|origin| origin.source_phys_col)
-            })
-            .collect();
-        if let Some((_, col, _)) = self
-            .changes
-            .iter()
-            .find(|(_, col, _)| sources.contains(col))
-        {
-            self.restore_position(app);
-            return Err(format!(
-                "Column '{}' feeds unpacked columns. Replace in the source table before unpacking",
-                column_name(app, *col)
-            ));
-        }
-
-        let focused_row = app.view().row_indices.get(app.cursor.0).copied();
         let count = self.changes.len();
-        let tracks_filtered_rows = app.view().filter_rules.iter().any(|rule| rule.enabled);
-        let mut edited_rows: HashSet<_> = self
-            .changes
-            .iter()
-            .filter(|_| tracks_filtered_rows)
-            .map(|&(row, _, _)| row as u32)
-            .collect();
-        let mut next_view = app.view().clone();
-        let before = app.table.snapshot_cell_edits();
-        let after = app.table.with_cell_edits(std::mem::take(&mut self.changes));
-        app.table.restore_cell_edits(after);
-        if let Err(err) = next_view.recompute(&app.table) {
-            app.table.restore_cell_edits(before);
-            self.restore_position(app);
-            return Err(err.to_string());
-        }
-        if !edited_rows.is_empty() {
-            for row in next_view.row_indices.iter() {
-                edited_rows.remove(row);
-                if edited_rows.is_empty() {
-                    break;
-                }
+        let label = format!("Replace in {count} {}", if count == 1 { "cell" } else { "cells" });
+        let omitted = match app.commit_cell_changes(std::mem::take(&mut self.changes), self.origin, label) {
+            Ok(omitted) => omitted,
+            Err(err) => {
+                self.restore_position(app);
+                return Err(err);
             }
-        }
-        let omitted = edited_rows.len();
+        };
         let filter_hint = if omitted == 0 {
             String::new()
         } else {
             format!(" — {omitted} edited rows outside current filters (try :clear)")
         };
-        app.history.set_current_cursor(self.origin);
-        if let Some(index) =
-            focused_row.and_then(|row| next_view.row_indices.iter().position(|&r| r == row))
-        {
-            app.cursor.0 = index;
-        }
-        let label = format!(
-            "Replace in {count} {}",
-            if count == 1 { "cell" } else { "cells" }
-        );
-        let visual = app
-            .last_visual_export_scope()
-            .filter(|_| app.same_visible_mapping(&next_view));
-        app.history
-            .push_cell_edits(next_view, app.cursor, &app.table, label);
-        app.advance_edit_epoch(visual);
-        app.table_focus = TableFocus::Data;
-        app.clamp_cursor_and_scroll();
-        app.history.set_current_cursor(app.cursor);
         app.status_msg = Some(format!(
             "{} {} replaced in {count} {} (u to undo){filter_hint}",
             self.accepted,
@@ -738,7 +889,19 @@ impl Confirmation {
     }
 }
 
-pub(super) fn execute(app: &mut App, body: &str, scope: Option<ExportScope>) -> Result<(), String> {
+fn has_bed_length_lock(app: &App) -> bool {
+    app.table.bio_format() == crate::table::BioFormat::Bed
+        && (app.table.base_num_cols()..app.table.num_cols()).any(|col| {
+            app.table.extra_col_kind(col) == Some(crate::table::ExtraColumnKind::BedLength)
+        })
+}
+
+pub(super) enum Execution {
+    Counted,
+    Edit,
+}
+
+pub(super) fn execute(app: &mut App, body: &str, scope: Option<ExportScope>) -> Result<Execution, String> {
     let spec = Substitute::parse(app, body)?;
     let target = Target::new(app, scope)?;
     let (confirm, count_only) = (spec.confirm, spec.count_only);
@@ -756,7 +919,30 @@ pub(super) fn execute(app: &mut App, body: &str, scope: Option<ExportScope>) -> 
         app.status_msg = Some(format!(
             "{matches} matches in {cells} cells across {rows} rows"
         ));
-        return Ok(());
+        return Ok(Execution::Counted);
+    }
+    if app.table.bio_format() == crate::table::BioFormat::Sam {
+        return Err(
+            "SAM alignment records are read-only. Export a TSV view and reopen it to replace text."
+                .into(),
+        );
+    }
+    if confirm && has_bed_length_lock(app)
+        && let Some(scan_target) = target.bed_coordinate_scan(spec.global)
+    {
+        let mut dry = Confirmation::new(app, spec.clone(), scan_target);
+        let mut dry_scan = RowScan::default();
+        loop {
+            // advance also flushes the last edited cell when no matches remain.
+            let found = dry.advance(app, &mut dry_scan);
+            if dry.changes.drain(..).any(|(_, col, _)| matches!(col, 1 | 2)) {
+                return Err("Undo :bed length before replacing BED coordinates.".into());
+            }
+            if !found {
+                break;
+            }
+            dry.answer(true);
+        }
     }
     let mut session = Confirmation::new(app, spec, target);
     let mut scan = RowScan::default();
@@ -764,14 +950,47 @@ pub(super) fn execute(app: &mut App, body: &str, scope: Option<ExportScope>) -> 
         if confirm {
             session.focus(app);
             app.mode = Mode::Substitute(Box::new(session));
-            return Ok(());
+            return Ok(Execution::Edit);
         }
         session.answer(true);
     }
-    session.commit(app)
+    session.commit(app)?;
+    Ok(Execution::Edit)
 }
 
-pub(super) const KEY_HINT: &str = "y replace  n skip  a all  l last  q/Esc stop";
+fn confirmation_keys(width: usize, theme: Theme) -> Line<'static> {
+    let key = Style::default().fg(theme.accent_cyan).add_modifier(Modifier::BOLD);
+    let description = Style::default().fg(theme.fg_primary);
+    let mut keys = Line::default();
+    if width < 72 {
+        for label in ["y", "n", "a", "l", "q"] {
+            if !keys.spans.is_empty() {
+                keys.push_span(Span::styled("/", Style::default().fg(theme.fg_muted)));
+            }
+            keys.push_span(Span::styled(label, key));
+        }
+        return keys;
+    }
+    for (label, action) in [
+        ("y", " replace"),
+        ("n", " skip"),
+        ("a", " all"),
+        ("l", " last"),
+        ("q/Esc", " stop"),
+    ] {
+        if !keys.spans.is_empty() {
+            keys.push_span("  ");
+        }
+        keys.push_span(Span::styled(label, key));
+        keys.push_span(Span::styled(action, description));
+    }
+    if width >= 92 {
+        keys.push_span("  ");
+        keys.push_span(Span::styled("^C", key));
+        keys.push_span(Span::styled(" cancel", description));
+    }
+    keys
+}
 
 pub(super) fn handle(app: &mut App, key: KeyEvent) -> AppAction {
     if key
@@ -785,8 +1004,10 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) -> AppAction {
     };
     match key.code {
         KeyCode::Char('y' | 'n') => {
+            let previous_len = session.changes.len();
             session.answer(key.code == KeyCode::Char('y'));
             if session.advance(app, &mut RowScan::default()) {
+                session.display_progress(previous_len);
                 session.focus(app);
                 app.mode = Mode::Substitute(session);
                 return AppAction::Continue;
@@ -813,114 +1034,40 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) -> AppAction {
     AppAction::Continue
 }
 
-pub(super) fn draw(frame: &mut Frame, grid: Rect, app: &App, session: &Confirmation, theme: Theme) {
-    let Some(cell) = &session.current else {
-        return;
-    };
-    let Some(hit) = &cell.hit else {
-        return;
-    };
-    if grid.width < 6 || grid.height == 0 {
-        return;
-    }
-    let col = column_name(app, cell.physical.1);
-    let heading = format!(
-        " Replace • row {} · {} ",
-        cell.position.0 + 1,
-        sanitize_single_line(&col)
-    );
-    let width = grid.width.min(84);
-    let height = grid.height.min(5);
-    let hit_at_bottom =
-        cell.position.0.saturating_sub(app.scroll_offset.0) >= (grid.height / 2) as usize;
-    let area = Rect::new(
-        grid.x + (grid.width - width) / 2,
-        if hit_at_bottom {
-            grid.y
-        } else {
-            grid.bottom() - height
-        },
-        width,
-        height,
-    );
-    let available = usize::from(width.saturating_sub(2));
+/// Confirmation belongs on the existing prompt line so it never covers a record.
+pub(super) fn prompt(app: &App, session: &Confirmation, width: usize, theme: Theme) -> Line<'static> {
+    let keys = confirmation_keys(width, theme);
+    let Some(cell) = &session.current else { return keys };
+    let Some(hit) = &cell.hit else { return keys };
+    let label = if width >= 72 {
+        format!(" row {} · {}  ", cell.position.0 + 1,
+            truncate_to_width(&sanitize_single_line(&column_name(app, cell.physical.1)), 12))
+    } else { " ".into() };
+    let budget = width.saturating_sub(keys.width() + unicode_width::UnicodeWidthStr::width(label.as_str()) + 5);
     let shown = |value: &str, empty: &str| {
-        if value.is_empty() {
-            return empty.to_owned();
-        }
-        let limit = available.saturating_sub(8);
+        if value.is_empty() { return empty.to_string(); }
         let mut chars = value.chars();
-        let mut visible: String = chars
-            .by_ref()
-            .take(limit)
-            .map(|ch| match ch {
-                '\t' => '␉',
-                '\r' => '␍',
-                '\n' => '␊',
-                _ => ch,
-            })
-            .collect();
-        if chars.next().is_some() {
-            visible.push('…');
-        }
-        truncate_to_width(&sanitize_single_line(&visible), limit)
+        let mut visible: String = chars.by_ref().take(budget).map(|ch| match ch {
+            '\t' => '␉', '\r' => '␍', '\n' => '␊', _ => ch,
+        }).collect();
+        if chars.next().is_some() { visible.push('…'); }
+        sanitize_single_line(&visible).into_owned()
     };
-    let before = &cell.text[hit.span.clone()];
-    let after = &hit.replacement;
-    let span = |value: &str, color| {
-        Span::styled(
-            value.to_owned(),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        )
-    };
-    let mut lines = vec![
-        Line::from(vec![
-            Span::raw("Before  "),
-            span(&shown(before, "(empty match)"), theme.accent_yellow),
-        ]),
-        Line::from(vec![
-            Span::raw("After   "),
-            span(&shown(after, "(delete)"), theme.accent_green),
-        ]),
-    ];
-    if height >= 5 {
-        // Center the context near the occurrence, even when a long INFO/attributes field is clipped.
-        let left = &cell.text[..hit.span.start];
-        let start = left
-            .char_indices()
-            .rev()
-            .nth(15)
-            .map_or(0, |(index, _)| index);
-        let right = &cell.text[hit.span.end..];
-        let end = right
-            .char_indices()
-            .nth(28)
-            .map_or(right.len(), |(index, _)| index);
-        let excerpt = format!(
-            "{}{}⟦{}⟧{}{}",
-            if start > 0 { "…" } else { "" },
-            sanitize_single_line(&left[start..]),
-            shown(before, ""),
-            sanitize_single_line(&right[..end]),
-            if end < right.len() { "…" } else { "" },
-        );
-        lines.push(Line::styled(
-            truncate_to_width(&excerpt, available),
-            Style::default().fg(theme.fg_muted),
-        ));
-    }
-    let style = Style::default().bg(theme.bg_status).fg(theme.fg_primary);
-    frame.render_widget(Clear, area);
-    let mut paragraph = Paragraph::new(lines).style(style);
-    if height > 3 {
-        paragraph = paragraph.block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(truncate_to_width(&heading, available))
-                .border_style(Style::default().fg(theme.accent_yellow)),
-        );
-    }
-    frame.render_widget(paragraph, area);
+    let before = shown(&cell.text[hit.span.clone()], "∅");
+    let after = shown(&hit.replacement, if budget >= 9 { "(delete)" } else { "∅" });
+    let left = (budget / 2).max(budget.saturating_sub(unicode_width::UnicodeWidthStr::width(after.as_str())));
+    let before = truncate_to_width(&before, left);
+    let right = budget.saturating_sub(unicode_width::UnicodeWidthStr::width(before.as_str()));
+    let emphasis = Style::default().add_modifier(Modifier::BOLD);
+    let mut line = Line::from(vec![
+        Span::styled(label, Style::default().fg(theme.fg_muted)),
+        Span::styled(before, emphasis.fg(theme.accent_yellow)),
+        Span::raw(" → "),
+        Span::styled(truncate_to_width(&after, right), emphasis.fg(theme.accent_green)),
+        Span::raw("  "),
+    ]);
+    line.spans.extend(keys.spans);
+    line
 }
 
 fn column_name(app: &App, col: usize) -> String {
@@ -934,7 +1081,7 @@ fn column_name(app: &App, col: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::{DataTable, LoadOptions};
+    use crate::table::{BioFormat, DataTable, LoadOptions};
     use crate::tui::ex::execute_ex_command;
     use crate::writer::write_delimited;
 
@@ -957,8 +1104,6 @@ mod tests {
 
     #[test]
     fn substitution_preserves_sam_and_bed_derived_column_invariants() {
-        use crate::table::{BioFormat, DataTable, LoadOptions};
-
         let data = "r\t0\tchr1\t1\t60\t1M\t*\t0\t0\tA\t*\n";
         let sam = DataTable::from_reader_with_format(data.as_bytes(), false, LoadOptions::default(), BioFormat::Sam).unwrap();
         let mut app = App::new(sam, None, None);
@@ -972,6 +1117,35 @@ mod tests {
         assert!(execute_ex_command(&mut app, "s/7/9/").unwrap_err().contains("Undo :bed length"));
         assert_eq!(app.table.cell(0, 2), "7");
         assert_eq!(app.table.cell(0, 3), "4");
+    }
+
+    #[test]
+    fn bed_confirm_preflight_respects_first_match_order_and_actual_value_changes() {
+        let data = "chr3\t3\t7\tchr3\n".repeat(1024);
+        let bed = DataTable::from_reader_with_format(
+            data.as_bytes(), false, LoadOptions::default(), BioFormat::Bed,
+        ).unwrap();
+        let mut app = App::new(bed, None, None);
+        execute_ex_command(&mut app, "bed len").unwrap();
+        // The first '3' is in chrom, so a non-global match never touches the start.
+        execute_ex_command(&mut app, "%s/3/4/c").unwrap();
+        key(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.table.cell(1023, 0), "chr4");
+        assert_eq!(app.table.cell(1023, 1), "3");
+        key(&mut app, KeyCode::Char('u'));
+        assert!(execute_ex_command(&mut app, "%s/3/4/gc").unwrap_err().contains("Undo :bed length"));
+        execute_ex_command(&mut app, "%s/3/3/gc").unwrap();
+        key(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.status_msg.as_deref(), Some("No changes"));
+
+        execute_ex_command(&mut app, "cut 2,1,3,4").unwrap();
+        assert!(execute_ex_command(&mut app, "%s/3/4/c").unwrap_err().contains("Undo :bed length"));
+        assert!(execute_ex_command(&mut app, "%s/7/8/gc").unwrap_err().contains("Undo :bed length"));
+        execute_ex_command(&mut app, "cut 2,4").unwrap();
+        execute_ex_command(&mut app, "%s/chr/CHR/gc").unwrap();
+        key(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.table.cell(1023, 0), "CHR3");
+        assert_eq!(app.table.cell(1023, 3), "CHR3");
     }
 
     #[test]
@@ -1011,6 +1185,66 @@ mod tests {
     }
 
     #[test]
+    fn confirm_shows_each_answer_before_advancing_and_keeps_one_undo() {
+        let mut app = table("id\ttype\n1\texon1\n2\texon2\n3\texon3\n4\texon4\n5\texon5\n6\texon6\n7\texon7\n8\texon8\n9\texon9\n10\texon10\n");
+        type_command(&mut app, ":1,10s/exon//c");
+        key(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.visible_cell(0, 1), "1");
+        assert_eq!(app.visible_cell(1, 1), "exon2");
+        assert_eq!(app.cursor, (1, 1));
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18)).unwrap();
+        terminal.draw(|frame| super::super::render::draw(frame, &app)).unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(!screen.contains("exon1 ") && !screen.contains("Before") && !screen.contains("After"));
+        assert!(screen.contains("exon → (delete)") && screen.contains("exon10"), "{screen}");
+        key(&mut app, KeyCode::Char('n'));
+        key(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.visible_cell(0, 1), "1");
+        assert_eq!(app.visible_cell(1, 1), "exon2");
+        assert_eq!(app.visible_cell(2, 1), "3");
+        assert_eq!(app.cursor, (3, 1));
+        key(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.table.cell(0, 1), "1");
+        assert_eq!(app.table.cell(2, 1), "3");
+        key(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.table.cell(0, 1), "exon1");
+        assert_eq!(app.table.cell(2, 1), "exon3");
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn confirmed_global_match_moves_with_unicode_replacement_and_cancel_restores_view() {
+        let mut app = table("key\tvalue\n1\tx-x-x\n2\tx\n");
+        type_command(&mut app, ":%s/x/中文/gc");
+        key(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.visible_cell(0, 1), "中文-x-x");
+        let Mode::Substitute(session) = &app.mode else { panic!() };
+        assert_eq!(session.highlight(0, 1).as_slice(), std::slice::from_ref(&(7..8)));
+        key(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.visible_cell(0, 1), "中文-x-x");
+        key(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.visible_cell(0, 1), "中文-x-中文");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.visible_cell(0, 1), "x-x-x");
+        assert_eq!(app.cursor, (0, 0));
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn confirm_reveals_clipped_match_and_empty_insertion_point_in_grid() {
+        let mut app = table("key\tvalue\n1\tlong-long-long-long-long-long-中文-target\n");
+        for (command, expected) in [(":s/target/new/c", "target"), (":s/$/tail/gc", "▏")] {
+            type_command(&mut app, command);
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 10)).unwrap();
+            term.draw(|frame| super::super::render::draw(frame, &app)).unwrap();
+            let row: String = term.backend().buffer().content().chunks(90).nth(1).unwrap()
+                .iter().map(|cell| cell.symbol()).collect();
+            assert!(row.contains(expected), "{command} {row}");
+            key(&mut app, KeyCode::Esc);
+        }
+    }
+
+    #[test]
     fn substitution_confirms_by_occurrence_with_a_single_undo() {
         let mut app = table("a\tb\nx x\tx\nx\tx\n");
         type_command(&mut app, ":%s/x/y/gc");
@@ -1045,6 +1279,32 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_emphasizes_keys_separately_from_descriptions() {
+        use crate::tui::theme::{ThemeMode, theme_for_mode};
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Mono] {
+            let theme = theme_for_mode(mode);
+            for width in [48, 80, 120] {
+                let line = confirmation_keys(width, theme);
+                let mut emphasized = Vec::new();
+                for span in &line.spans {
+                    if span.style.add_modifier.contains(Modifier::BOLD) {
+                        assert_eq!(span.style.fg, Some(theme.accent_cyan));
+                        emphasized.push(span.content.as_ref());
+                    } else if !span.content.trim().is_empty() && width >= 72 {
+                        assert_eq!(span.style.fg, Some(theme.fg_primary));
+                    }
+                }
+                let expected = match width {
+                    48 => vec!["y", "n", "a", "l", "q"],
+                    80 => vec!["y", "n", "a", "l", "q/Esc"],
+                    _ => vec!["y", "n", "a", "l", "q/Esc", "^C"],
+                };
+                assert_eq!(emphasized, expected);
+            }
+        }
+    }
+
+    #[test]
     fn substitution_follows_visual_columns_and_exposes_the_preview() {
         let mut app = table("id\tcontig\tnote\n1\tchr1\tchr1\n2\tchr2\tchr2\n3\tchr3\tchr3\n");
         key(&mut app, KeyCode::Char('l'));
@@ -1057,7 +1317,7 @@ mod tests {
             .draw(|frame| super::super::render::draw(frame, &app))
             .unwrap();
         let captured = terminal.backend().to_string();
-        for expected in ["row 1", "contig", "Before", "chr1", "After", "y replace"] {
+        for expected in ["row 1", "contig", "chr1 → 1", "y replace"] {
             assert!(
                 captured.contains(expected),
                 "missing {expected:?} in {captured}"
@@ -1103,14 +1363,16 @@ mod tests {
     }
 
     #[test]
-    fn substitution_guards_unpacked_sources_and_keeps_other_derived_data() {
+    fn substitution_edits_sources_and_snapshots_independently() {
         let mut app = table("attributes\tnote\nGene=OLD\tOLD\n");
         execute_ex_command(&mut app, "unpack +attributes:Gene").unwrap();
-        assert!(execute_ex_command(&mut app, "%s/OLD/NEW/g").is_err());
+        execute_ex_command(&mut app, "%s/OLD/NEW/g").unwrap();
+        assert_eq!(app.table.row_cells(0), ["Gene=NEW", "NEW", "NEW"]);
+        key(&mut app, KeyCode::Char('u'));
         assert_eq!(app.table.row_cells(0), ["Gene=OLD", "OLD", "OLD"]);
         execute_ex_command(&mut app, "cut note,Gene").unwrap();
         execute_ex_command(&mut app, "%s/OLD/NEW/g").unwrap();
-        assert_eq!(app.table.row_cells(0), ["Gene=OLD", "NEW", "OLD"]);
+        assert_eq!(app.table.row_cells(0), ["Gene=OLD", "NEW", "NEW"]);
         key(&mut app, KeyCode::Char('u'));
         assert_eq!(app.table.row_cells(0), ["Gene=OLD", "OLD", "OLD"]);
     }
@@ -1169,7 +1431,10 @@ mod follow_up_tests {
         execute_ex_command(&mut app, &format!("saveas {}", out.display())).unwrap();
         execute_ex_command(&mut app, "cut id").unwrap();
         assert!(execute_ex_command(&mut app, &format!("w {}", temp.path().display())).is_err());
-        execute_ex_command(&mut app, "w").unwrap();
+        assert!(execute_ex_command(&mut app, "w").unwrap_err().contains("Partial view"));
+        assert_eq!(fs::read_to_string(&out).unwrap(), "id\tstate\n1\tchanged\n2\tnew\n");
+        execute_ex_command(&mut app, "w!").unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "id\n1\n2\n");
         key(&mut app, KeyCode::Char('u'));
         assert!(execute_ex_command(&mut app, "q").is_err());
         execute_ex_command(&mut app, "%s/^changed$/old/g").unwrap();

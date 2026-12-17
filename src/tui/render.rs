@@ -59,6 +59,10 @@ pub(super) fn draw_pane(frame: &mut Frame, area: Rect, app: &App, decoration: Op
         ThemeMode::Dark
     };
     let theme = theme_for_mode(mode);
+    if let Mode::Files(browser) = &app.mode {
+        super::browser::draw(frame, area, app, browser, theme);
+        return;
+    }
     let show_query_bar = has_query_bar(app) && area.height >= 5;
 
     let (table_area, query_area, status_area, prompt_area) = if show_query_bar {
@@ -108,16 +112,23 @@ pub(super) fn draw_pane(frame: &mut Frame, area: Rect, app: &App, decoration: Op
     } else {
         false
     };
-    if !search_input_in_popup {
-        crate::tui::chrome::draw_prompt_line(frame, prompt_area, app, cursor_col_w, theme);
-    }
+    let diagnostic = match &app.mode {
+        Mode::Command(cmd) => super::ex::diagnostic::inspect(app, cmd),
+        _ => None,
+    };
+    let visible_ghost = if search_input_in_popup {
+        None
+    } else {
+        crate::tui::chrome::draw_prompt_line(frame, prompt_area, area.y, app, cursor_col_w, theme, diagnostic.as_ref())
+    };
 
     let mut modal_rows = 0;
     match &app.mode {
         Mode::Normal | Mode::VisualBlock { .. } | Mode::VisualLine { .. } | Mode::VisualCol { .. } | Mode::Search(_) => {}
-        Mode::Substitute(session) => super::substitute::draw(frame, grid_area, app, session, theme),
-        Mode::Command(cmd) => crate::tui::chrome::draw_command_palette(frame, table_area, app, cmd, theme),
-        Mode::RowDetail(detail) => crate::tui::inspect_view::draw_row_detail_modal(frame, area, detail, theme, &mut modal_rows),
+        Mode::Substitute(_) => {}
+        Mode::CellEdit(_) | Mode::HeaderEdit(_) => {}
+        Mode::Command(cmd) => crate::tui::chrome::draw_command_palette(frame, table_area, app, cmd, theme, diagnostic.as_ref(), visible_ghost),
+        Mode::RowDetail(detail) => crate::tui::inspect_view::draw_row_detail_modal(frame, area, app, detail, theme, &mut modal_rows),
         Mode::RowCompare(cmp) => crate::tui::inspect_view::draw_row_compare_modal(frame, area, app, cmp, theme, &mut modal_rows),
         Mode::MetaDetail(meta) => crate::tui::inspect_view::draw_meta_detail_modal(frame, area, meta, theme, &mut modal_rows),
         Mode::FilterModal(fm) => crate::tui::filter_cut_view::draw_filter_modal(frame, area, fm, theme),
@@ -125,9 +136,14 @@ pub(super) fn draw_pane(frame: &mut Frame, area: Rect, app: &App, decoration: Op
         Mode::CutModal(cut) => crate::tui::filter_cut_view::draw_cut_modal(frame, area, app, cut, theme, &mut modal_rows),
         Mode::SummaryModal(sum) => crate::tui::stats_help_view::draw_summary_modal(frame, area, sum, theme, &mut modal_rows),
         Mode::GroupModal(grp) => crate::tui::stats_help_view::draw_group_modal(frame, area, grp, theme, &mut modal_rows),
+        Mode::Analysis(panel) => panel.draw(frame, table_area, app, theme),
         Mode::ColJump(cj) => crate::tui::stats_help_view::draw_col_jump_modal(frame, area, cj, theme),
+        Mode::Files(_) => unreachable!(),
         Mode::SheetPicker(sp) => crate::tui::stats_help_view::draw_sheet_picker_modal(frame, area, sp, theme),
         Mode::Help(help) => crate::tui::stats_help_view::draw_help_modal(frame, area, help, app.pending_key() == Some('g'), theme, &mut modal_rows),
+    }
+    if let Some(review) = &app.review {
+        review.draw(frame, area, app, theme);
     }
     // Publish the real rendered list height of the active modal so key handlers scroll with the
     // exact same viewport as the renderer.
@@ -188,6 +204,66 @@ mod tests {
     }
 
     #[test]
+    fn status_line_shows_header_focus_instead_of_a_data_row() {
+        let mut app = App::new(make_table(b"id\n1\n"), None, None);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let header = render_to_string(&app, 80, 12);
+        assert!(header.contains("COL HEADER") && !header.contains("Row 1/1"), "{header}");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let body = render_to_string(&app, 80, 12);
+        assert!(body.contains("NORMAL") && body.contains("Row 1/1"), "{body}");
+    }
+
+    #[test]
+    fn path_drawer_shows_completion_and_selection_even_in_small_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(make_table(b"id\n1\n"), None, None);
+        let input = format!("w {}/report.tx", dir.path().display());
+        app.mode = Mode::Command(crate::tui::CommandState {
+            cursor: input.len(),
+            input,
+            ..Default::default()
+        });
+        for (width, height) in [(120, 30), (80, 24), (40, 8), (40, 7)] {
+            let screen = render_to_string(&app, width, height);
+            assert!(
+                screen.contains("report.txt") && screen.contains("Tab"),
+                "{screen}"
+            );
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        render_to_string(&app, 20, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::Command(c) if c.input.ends_with("/report.tx")));
+        assert!(!dir.path().join("report.tx").exists());
+        render_to_string(&app, 40, 8);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        for height in [7, 8] {
+            let screen = render_to_string(&app, 40, height);
+            assert!(
+                screen.contains("Enter") && screen.to_lowercase().contains("insert"),
+                "{screen}"
+            );
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::Command(c) if c.input.ends_with("/report.txt")));
+        assert!(!dir.path().join("report.txt").exists());
+    }
+
+    #[test]
+    fn vim_recovery_path_survives_wrapping_inside_a_narrow_pane() {
+        let mut app = App::new(make_table(b"a\tb\n1\t2\n"), None, None);
+        let path = "/tmp/a-long-directory/inside/another-long-directory/vitab-vim-demo/comparison.tsv";
+        app.status_msg = Some(format!("Cannot import Vim buffer · draft kept at\n{path}\nInvalid quoted field"));
+        for (width, height) in [(40, 8), (80, 24), (120, 30)] {
+            let screen = render_to_string(&app, width, height);
+            let unwrapped = screen.lines().map(str::trim_end).collect::<String>();
+            assert!(unwrapped.contains(path), "{screen}");
+            assert!(screen.contains("Invalid quoted field"), "{screen}");
+        }
+    }
+
+    #[test]
     fn renders_normal_pinned_wrapped_transposed_and_empty_tables() {
         let t = make_table(
             b"gene\tchrom\tpos\tmaf\tlong_comment\n\
@@ -231,11 +307,12 @@ mod tests {
         assert!(empty_screen.contains("0 matching rows"));
         assert!(empty_screen.contains("Row 0/0  Col 1/2"));
         eapp.handle_key(key('V'));
-        let selection = render_to_string(&eapp, 80, 16);
-        assert!(selection.contains("[V-LINE 0R]"), "{selection}");
-        eapp.handle_key(key('d'));
         let rejected = render_to_string(&eapp, 80, 16);
-        assert!(rejected.contains("No rows or columns selected"), "{rejected}");
+        assert!(rejected.contains("No rows to select"), "{rejected}");
+        eapp.handle_key(key('k'));
+        eapp.handle_key(key('V'));
+        let selection = render_to_string(&eapp, 80, 16);
+        assert!(selection.contains("[V-LINE +HDR]"), "{selection}");
 
         // Tiny terminal must not panic
         let _ = render_to_string(&app, 10, 4);
@@ -378,6 +455,22 @@ mod tests {
         assert!(screen.contains("5.5048e-8"), "screen: {screen}");
         assert!(screen.contains("2.5000e7"), "screen: {screen}");
         assert!(!screen.contains("Min: 0.0000"), "screen: {screen}");
+    }
+
+    #[test]
+    fn releasing_pins_keeps_the_previously_visible_columns_in_view() {
+        let mut app = App::new(make_table(b"first\tsecond\tthird\tfourth\nf1\tf2\tf3\tf4\n"), None, None);
+        app.cursor.1 = 2;
+        ex::execute_ex_command(&mut app, "pin").unwrap();
+        assert!(render_to_string(&app, 100, 12).contains("third ┃ fourth"));
+        ex::execute_ex_command(&mut app, "unpin 2").unwrap();
+        assert!(render_to_string(&app, 100, 12).contains("first ┃ second │ third"));
+        app.handle_key(key('u'));
+        assert!(render_to_string(&app, 100, 12).contains("third ┃ fourth"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(render_to_string(&app, 100, 12).contains("first ┃ second │ third"));
+        ex::execute_ex_command(&mut app, "unpin").unwrap();
+        assert!(render_to_string(&app, 100, 12).contains("first │ second │ third"));
     }
 
     #[test]
@@ -563,7 +656,7 @@ mod tests {
         app.handle_key(key('l')); // cursor at (0, 1) -> c1
         app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
         app.handle_key(key('l')); // select c1..=c2
-        assert!(matches!(app.mode, Mode::VisualCol { anchor_col: 1 }));
+        assert!(matches!(app.mode, Mode::VisualCol { anchor_col: 1, .. }));
 
         let backend = TestBackend::new(100, 10);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -594,13 +687,82 @@ mod tests {
         assert_ne!(buf[(x_c0, 1)].bg, BG_VISUAL);
         assert_ne!(buf[(x_c0, 2)].bg, BG_VISUAL);
 
-        // c1 and c2 headers & body cells are highlighted with BG_VISUAL
-        assert_eq!(buf[(x_c1, 0)].bg, BG_VISUAL);
-        assert_eq!(buf[(x_c2, 0)].bg, BG_VISUAL);
+        // Starting Ctrl+v in Data highlights only body cells (headers stay off BG_VISUAL until extended up with k)
+        assert_ne!(buf[(x_c1, 0)].bg, BG_VISUAL);
+        assert_ne!(buf[(x_c2, 0)].bg, BG_VISUAL);
         assert_eq!(buf[(x_c1, 1)].bg, BG_VISUAL);
         assert_eq!(buf[(x_c2, 1)].bg, BG_VISUAL);
         assert_eq!(buf[(x_c1, 2)].bg, BG_VISUAL);
         assert_eq!(buf[(x_c2, 2)].bg, BG_VISUAL);
+
+        // Extending upward with k includes c1 and c2 headers in BG_VISUAL
+        app.handle_key(key('k'));
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf2 = terminal.backend().buffer();
+        assert_ne!(buf2[(x_c0, 0)].bg, BG_VISUAL);
+        assert_eq!(buf2[(x_c1, 0)].bg, BG_VISUAL);
+        assert_eq!(buf2[(x_c2, 0)].bg, BG_VISUAL);
+    }
+
+    #[test]
+    fn bookmark_feedback_separates_removed_filtered_and_fixed_rows() {
+        let mut app = App::new(make_table(b"id\tvalue\nA\t1\nB\t2\nC\t3\nD\t4\n"), None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let export = |app: &mut App, name: &str| {
+            let out = dir.path().join(name);
+            ex::execute_ex_command(app, &format!("mw {}", out.display())).unwrap();
+            std::fs::read_to_string(out).unwrap()
+        };
+        app.handle_key(key(' '));
+        app.handle_key(key('d'));
+        app.handle_key(key('d'));
+        app.status_msg = None;
+        let screen = render_to_string(&app, 110, 12);
+        assert!(screen.contains("★0/1") && screen.contains("1 removed"), "{screen}");
+        assert!(app.open_marked_rows().unwrap_err().contains("1 removed"));
+        assert_eq!(export(&mut app, "empty.tsv"), "id\tvalue\n");
+        assert!(app.status_msg.as_deref().unwrap().contains("1 removed"));
+        for ch in "]m".chars() { app.handle_key(key(ch)); }
+        assert!(app.status_msg.as_deref().unwrap().contains("1 removed"));
+        app.handle_key(key('u'));
+        assert_eq!(export(&mut app, "undo.tsv"), "id\tvalue\nA\t1\n");
+        for ch in "j j ".chars() { app.handle_key(key(ch)); }
+        ex::execute_ex_command(&mut app, "filter $id != B").unwrap();
+        ex::execute_ex_command(&mut app, "addcol twice = $value * 2").unwrap();
+        app.status_msg = None;
+        let screen = render_to_string(&app, 120, 12);
+        assert!(screen.contains("1 outside fixed scope") && !screen.contains("removed"), "{screen}");
+        ex::execute_ex_command(&mut app, "filter $id != A").unwrap();
+        let cmp = app.open_compare_bookmarked().unwrap_err();
+        assert!(cmp.contains("1 filtered") && cmp.contains("1 outside fixed scope"), "{cmp}");
+        assert_eq!(export(&mut app, "filtered.tsv"), "id\tvalue\ttwice\nC\t3\t6\n");
+        app.open_marked_rows().unwrap();
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 2]);
+        app.handle_key(key(' '));
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 2]);
+        app.status_msg = None;
+        let screen = render_to_string(&app, 144, 14);
+        assert!(screen.contains("MARKED ★1 ☆1") && screen.contains("1 unmarked"), "{screen}");
+        assert!(!screen.contains("removed"), "{screen}");
+        assert_eq!(export(&mut app, "snapshot.tsv"), "id\tvalue\ttwice\nC\t3\t6\n");
+        for ch in "gr".chars() { app.handle_key(key(ch)); }
+        assert_eq!(app.view().row_indices.as_ref(), &[2]);
+    }
+
+    #[test]
+    fn bookmark_feedback_tracks_removed_marks_by_id_and_clears_stale_hints() {
+        let mut app = App::new(make_table(b"id\nA\nB\nC\n"), None, None);
+        for ch in " j dd".chars() { app.handle_key(key(ch)); }
+        let error = app.open_compare_bookmarked().unwrap_err();
+        assert!(error.contains("1 removed") && !error.contains("filter"), "{error}");
+        for input in ["marked ", "cmp ", "mw "] {
+            let hint = ex::build_ex_arg_palette(&app, input, input.len()).unwrap().syntax_hint;
+            assert!(hint.contains("1 removed"), "{input}: {hint}");
+        }
+        // Two marks before and after removing B, but only A is currently available.
+        app.handle_key(key('u'));
+        app.open_compare_bookmarked().unwrap();
+        assert!(matches!(app.mode, Mode::RowCompare(ref cmp) if cmp.phys_rows == [0, 1]));
     }
 
     #[test]
@@ -650,7 +812,14 @@ mod tests {
         for _ in 0..10 {
             app.handle_key(key('j'));
         }
-        let help_mid = render_to_string(&app, 110, 32);
+        let help_with_edit = render_to_string(&app, 110, 32);
+        assert!(help_with_edit.contains("i / p · Cell edit"), "{help_with_edit}");
+        assert!(help_with_edit.contains("Shift+Enter"), "{help_with_edit}");
+        assert!(help_with_edit.contains(":saveas copy.tsv"), "{help_with_edit}");
+        for _ in 0..12 {
+            app.handle_key(key('j'));
+        }
+        let help_mid = render_to_string(&app, 110, 42);
         assert!(help_mid.contains("Repeat last edit"), "help_mid: {help_mid}");
         assert!(help_mid.contains("= / !"), "help_mid: {help_mid}");
         assert!(help_mid.contains("> / <"), "help_mid: {help_mid}");
@@ -788,6 +957,48 @@ mod tests {
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let row = terminal.backend().buffer().content().chunks(45).nth(1).unwrap();
         assert!(row.iter().all(|c| c.symbol() != "s" || !c.modifier.contains(Modifier::UNDERLINED)));
+    }
+
+    #[test]
+    fn live_command_errors_mark_only_invalid_text_and_clear_after_correction() {
+        let mut app = App::new(make_table(b"id\tscore\n1\t2\n"), None, None);
+        let mut term = Terminal::new(TestBackend::new(88, 14)).unwrap();
+        let mut marked = |app: &App| -> String {
+            term.draw(|f| draw(f, app)).unwrap();
+            term.backend().buffer().content().chunks(88).last().unwrap().iter()
+                .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+                .map(|cell| {
+                    if !app.mono_theme { assert_eq!(cell.fg, theme_for(false).accent_red); }
+                    cell.symbol()
+                }).collect()
+        };
+        app.light_theme = false;
+        for c in ":fil".chars() { app.handle_key(key(c)); }
+        assert_eq!(marked(&app), "");
+        app.handle_key(key('x'));
+        assert_eq!(marked(&app), "filx");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.paste_input("ter $score > ");
+        assert_eq!(marked(&app), "");
+        app.paste_input("3 && $scroe > 0");
+        assert_eq!(marked(&app), "$scroe");
+        app.mono_theme = true;
+        assert_eq!(marked(&app), "$scroe");
+        assert!(!app.history.can_undo());
+        assert_eq!(app.table.cell(0, 1), "2");
+    }
+
+    #[test]
+    fn search_literal_fallback_is_a_warning_and_zero_matches_are_valid() {
+        let mut app = App::new(make_table(b"note\nexample\n"), None, None);
+        let mut term = Terminal::new(TestBackend::new(90, 18)).unwrap();
+        for c in "/[".chars() { app.handle_key(key(c)); }
+        term.draw(|f| draw(f, &app)).unwrap();
+        let warned = |cell: &ratatui::buffer::Cell| cell.symbol() == "[" && cell.modifier.contains(Modifier::UNDERLINED);
+        assert!(term.backend().buffer().content().iter().any(warned));
+        for c in "Z]".chars() { app.handle_key(key(c)); }
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(!term.backend().buffer().content().iter().any(warned));
     }
 
     #[test]
@@ -949,12 +1160,12 @@ mod tests {
         // Layer 1: Normal mode hint bar (full >= 96 cols & compact < 96 cols)
         let normal_screen = render_to_string(&app, 120, 12);
         assert!(
-            normal_screen.contains("/:search  F:filter  C:cols  s/S:sort  K:stat  y/Y:copy"),
+            normal_screen.contains("/:search  F:filter  C:cols  s/S:sort  K:stat  yw/yy/YY:copy"),
             "normal hint missing: {normal_screen}"
         );
         let compact_screen = render_to_string(&app, 80, 12);
         assert!(
-            compact_screen.contains("/:find F:filter C:cols s:sort y:copy Enter:view"),
+            compact_screen.contains("/:find F:filter C:cols yw:copy i:edit p:paste Enter:view"),
             "compact hint missing: {compact_screen}"
         );
 
@@ -962,7 +1173,7 @@ mod tests {
         app.handle_key(key('V'));
         let vline_screen = render_to_string(&app, 120, 12);
         assert!(
-            vline_screen.contains("[V-LINE 1R] j/k:extend  F2:Vim  d/x:remove rows"),
+            vline_screen.contains("[V-LINE 1R] j/k:extend  F2:Vim  d/x:remove"),
             "visual line hint missing: {vline_screen}"
         );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -970,7 +1181,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
         let vcol_screen = render_to_string(&app, 120, 12);
         assert!(
-            vcol_screen.contains("[V-COL 1C] h/l:extend  F2:Vim  d/x/-:remove cols"),
+            vcol_screen.contains("[V-COL 1C] h/l:extend  k:hdr/meta  F2:Vim  d/x/-:hide cols"),
             "visual col hint missing: {vcol_screen}"
         );
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -978,13 +1189,14 @@ mod tests {
         app.handle_key(key('v'));
         let vblk_screen = render_to_string(&app, 120, 12);
         assert!(
-            vblk_screen.contains("[V-BLK 1R×1C] hjkl:extend  F2:Vim  y/Y:copy"),
+            vblk_screen.contains("[V-BLK 1R×1C] hjkl:extend  F2:Vim  y:copy  Y:+hdr"),
             "visual block hint missing: {vblk_screen}"
         );
         app.handle_key(key('d'));
         let blocked = render_to_string(&app, 90, 14);
-        assert!(blocked.contains("Cannot remove a cell block"), "{blocked}");
-        assert!(blocked.contains("V:rows"), "{blocked}");
+        assert!(matches!(app.mode, Mode::Normal), "{blocked}");
+        assert_eq!(app.table.cell(0, 0), "");
+        app.handle_key(key('u'));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Layer 2: Pending key which-key live hints (g, z, d, Z)
@@ -1066,6 +1278,38 @@ mod tests {
                 assert!(!has_left);
             }
         }
+    }
+
+    #[test]
+    fn transposed_pin_completion_and_measurement_are_bounded_by_the_viewport() {
+        let raw = format!("id\tv\n{}tail\tend\n", "A\t1\n".repeat(49_999));
+        let mut app = App::new(make_table(raw.as_bytes()), None, None);
+        ex::execute_ex_command(&mut app, "transpose").unwrap();
+        ex::execute_ex_command(&mut app, "pin 50000").unwrap();
+        for (query, hit) in [("pin ", "pin 50001"), ("pin 4999", "pin 49999"), ("unpin 5000", "unpin 50000")] {
+            let palette = ex::build_ex_arg_palette(&app, query, query.len()).unwrap();
+            assert!(palette.candidates.len() <= 64);
+            assert!(palette.candidates.iter().all(|c| c.full_input.starts_with(query)));
+            assert!(palette.candidates.iter().any(|c| c.full_input == hit));
+        }
+        for cursor in [49_999, 50_000] {
+            app.cursor = (0, cursor);
+            let mut widths = HashMap::new();
+            let mut context = GridMeasureCtx {
+                app: &app, row_start: 0, row_end: 2, has_hdr: true,
+                marks: &[], widths: &mut widths,
+            };
+            let cols = select_visible_cols(&mut context, 50_000, 50_000, 50_001, 40, cursor);
+            assert!(widths.len() <= 7, "measured {} columns", widths.len());
+            assert_eq!(cols[0].vis_col, 0);
+            assert!(cols.iter().any(|c| c.vis_col == cursor));
+            let screen = render_to_string(&app, 100, 12);
+            assert!(screen.contains("PIN:50000"), "{screen}");
+        }
+        ex::execute_ex_command(&mut app, "unpin").unwrap();
+        let screen = render_to_string(&app, 50, 12);
+        assert!(screen.contains("id") && screen.contains("tail"), "{screen}");
+        assert!(!screen.contains("PIN:"));
     }
 
     #[test]
@@ -1693,6 +1937,81 @@ mod tests {
     }
 
     #[test]
+    fn command_footer_distinguishes_list_and_inline_suggestion() {
+        let draft = || {
+            let table = make_table(b"id\tattributes\n1\ttag=a;Parent=G1;transcript_id=T1\n");
+            let mut app = App::new(table, None, None);
+            for ch in "l:unpack a".chars() {
+                app.handle_key(key(ch));
+            }
+            app
+        };
+        let mut app = draft();
+        let screen = render_to_string(&app, 100, 18);
+        assert!(screen.contains(":unpack attributes:"), "{screen}");
+        assert!(screen.contains("Tab candidate  ^E accept suggestion"), "{screen}");
+        for (width, height) in [(24, 12), (32, 7), (80, 7)] {
+            let small = render_to_string(&app, width, height);
+            assert!(small.contains("^E accept"), "{width}x{height}: {small}");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::Command(cmd) if cmd.input == "unpack tag"), "{:?}", app.mode);
+        let cycling = render_to_string(&app, 100, 18);
+        assert!(cycling.contains("Tab cycle") && !cycling.contains("^E"), "{cycling}");
+
+        let mut app = draft();
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(matches!(&app.mode, Mode::Command(cmd) if cmd.input == "unpack attributes:"));
+        assert!(!app.history.can_undo());
+
+        let mut app = draft();
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let selected = render_to_string(&app, 100, 18);
+        assert!(selected.contains("Tab/Enter insert") && !selected.contains("^E"), "{selected}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(render_to_string(&app, 100, 18).contains("^E accept suggestion"));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(!render_to_string(&app, 100, 18).contains("^E"));
+    }
+
+    #[test]
+    fn command_footer_only_advertises_a_rendered_suggestion_and_emphasizes_keys() {
+        let mut app = App::new(make_table(b"id\n1\n"), None, None);
+        app.record_command_history("filter $id == 1234567890123456789");
+        for ch in ":fil".chars() {
+            app.handle_key(key(ch));
+        }
+        for mono in [false, true] {
+            app.mono_theme = mono;
+            let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+            terminal.draw(|f| draw(f, &app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let row = buf.content().chunks(80).find(|row| {
+                row.iter().map(|c| c.symbol()).collect::<String>().contains("Tab/^E accept suggestion")
+            }).expect("history can be accepted by either key");
+            let key = row.iter().position(|cell| cell.symbol() == "^").unwrap();
+            assert!(row[key].modifier.contains(Modifier::BOLD));
+            assert!(!row[key + 3].modifier.contains(Modifier::BOLD));
+            if !mono {
+                assert_ne!(row[key].fg, row[key + 3].fg);
+            }
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(!render_to_string(&app, 80, 14).contains("^E"));
+
+        // A single remaining cell cannot show a meaningful suggestion.
+        let prefix = "abcdefghijklmnopqrstuv";
+        app.record_command_history(&format!("{prefix}more"));
+        app.mode = Mode::Command(crate::tui::CommandState {
+            input: prefix.into(),
+            cursor: prefix.len(),
+            ..Default::default()
+        });
+        assert!(render_to_string(&app, 80, 14).contains("^E accept suggestion"));
+        assert!(!render_to_string(&app, 24, 14).contains("^E"));
+    }
+
+    #[test]
     fn renders_command_ghost_autosuggestion_recent_palette_and_ctrl_r_history_modal() {
         let mut app = App::new(
             make_table(b"gene\tmaf\nTP53\t0.01\nEGFR\t0.20\n"),
@@ -1736,7 +2055,7 @@ mod tests {
             "history prompt line: {s_hist}"
         );
         assert!(
-            s_hist.contains("Tab/Enter: fill"),
+            s_hist.contains("Tab/Enter fill"),
             "honest fill-first footer hint: {s_hist}"
         );
     }
@@ -1771,7 +2090,7 @@ mod tests {
         app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app2.handle_key(key('A'));
         app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        app2.handle_key(key('x')); // hide 'gene'
+        app2.handle_key(key('-')); // hide 'gene'
         app2.handle_key(key('n'));
         assert!(
             app2.status_msg
@@ -2296,7 +2615,7 @@ mod tests {
         let meta_lines: Vec<&str> = meta_frame.lines().collect();
         assert!(meta_lines[0].starts_with("> ## │"), "got: {}", meta_lines[0]);
         assert!(
-            meta_frame.contains("[FILE METADATA]") && meta_frame.contains("Enter:inspect Key/Value"),
+            meta_frame.contains("[FILE METADATA]") && meta_frame.contains("Enter:inspect/edit lines"),
             "missing meta banner prompt hint:\n{meta_frame}"
         );
 
@@ -2385,6 +2704,99 @@ mod tests {
     }
 
     #[test]
+    fn row_role_guard_preserves_removed_records_and_undo() {
+        let source = b"## note\nid\tgroup\nR1\tA\nR2\tB\nR3\tA\n";
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let dir = tempfile::tempdir().unwrap();
+        for (keys, tabs, write) in [("dd", 1, "w"), ("Vd", 2, "wq")] {
+            let mut app = App::new(make_table(source), None, None);
+            for c in keys.chars() {
+                app.handle_key(key(c));
+            }
+            let history = app.history.step_position();
+            app.handle_key(enter);
+            for _ in 0..tabs {
+                app.handle_key(tab);
+            }
+            app.handle_key(enter);
+            assert!(matches!(app.mode, Mode::RowDetail(_)));
+            let screen = render_to_string(&app, 100, 20);
+            assert!(screen.contains("removed records"), "{screen}");
+            assert_eq!(app.history.step_position(), history);
+            app.handle_key(key('q'));
+            let out = dir.path().join(format!("{keys}.tsv"));
+            ex::execute_ex_command(&mut app, &format!("{write} {}", out.display())).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(out).unwrap(),
+                "## note\nid\tgroup\nR2\tB\nR3\tA\n"
+            );
+            app.handle_key(key('u'));
+            assert_eq!(app.view().row_indices.as_ref(), &[0, 1, 2]);
+        }
+
+        // R3 falls exactly at the new start of data. Its removal must survive.
+        let mut app = App::new(make_table(source), None, None);
+        for c in "jjdd".chars() {
+            app.handle_key(key(c));
+        }
+        app.handle_key(enter);
+        app.handle_key(tab);
+        app.handle_key(enter);
+        assert_eq!(app.table.col_name(0), Some("R2"));
+        assert!(app.view().row_indices.is_empty());
+        assert!(app.view().removed_records.contains(&0));
+    }
+
+    #[test]
+    fn row_role_preview_and_detail_distinguish_hidden_fields_and_records() {
+        let source = b"id\tgroup\tstatus\tscore\nR1\tA\tdone\t10\nR2\tB\tnew\t20\nR3\tB\tnew\t30\n";
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let mut app = App::new(make_table(source), None, None);
+        ex::execute_ex_command(&mut app, "filter $group == B").unwrap();
+        ex::execute_ex_command(&mut app, "cut score,id").unwrap();
+        app.handle_key(enter);
+        let detail = render_to_string(&app, 116, 20);
+        assert!(detail.contains("2/4 fields visible"), "{detail}");
+        assert!(detail.contains("[hidden] group"), "{detail}");
+        assert!(detail.contains("[hidden] status"), "{detail}");
+        assert!(!detail.contains("[hidden] id"));
+        app.handle_key(tab);
+        let preview = render_to_string(&app, 116, 20);
+        assert!(preview.contains("1 filtered"), "{preview}");
+        assert!(preview.contains("2 hidden"), "{preview}");
+        assert!(preview.contains("group, status"), "{preview}");
+        let narrow = render_to_string(&app, 44, 16);
+        assert!(narrow.contains("Metadata includes hidden data"), "{narrow}");
+        assert!(narrow.contains("~ group"), "{narrow}");
+        app.handle_key(key('q'));
+        app.handle_key(key('k'));
+        app.handle_key(enter);
+        app.handle_key(tab);
+        app.handle_key(tab);
+        let preview = render_to_string(&app, 116, 20);
+        assert!(preview.contains("2 hidden"), "{preview}");
+        assert!(!preview.contains("1 filtered"));
+    }
+
+    #[test]
+    fn row_role_preview_skips_trailing_fields_absent_from_the_new_metadata() {
+        let source = b"id\tgroup\nR1\tA\nR2\tB\textra\nR3\tB\tvalue\n";
+        let mut app = App::new(make_table(source), None, None);
+        ex::execute_ex_command(&mut app, "cut id").unwrap();
+        app.handle_key(key('j'));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key(tab); // R2 is the new header, only R1 and the old header are promoted.
+        let preview = render_to_string(&app, 105, 20);
+        assert!(preview.contains("1 hidden field"), "{preview}");
+        app.handle_key(tab); // R2 now joins the metadata.
+        let preview = render_to_string(&app, 105, 20);
+        assert!(preview.contains("2 hidden fields"), "{preview}");
+    }
+
+    #[test]
     fn enter_shows_both_alternative_roles_and_closing_metadata_keeps_table_focus() {
         for (focus, first, second, first_effect, second_effect) in [
             (
@@ -2433,5 +2845,109 @@ mod tests {
                 assert_eq!(app.cursor, cursor);
             }
         }
+    }
+
+    #[test]
+    fn visual_action_feedback_beats_hints_until_the_next_motion() {
+        let mut app = App::new(make_table(b"id\tvalue\nA\t1\nB\t2\n"), None, None);
+        ex::execute_ex_command(&mut app, "cut 1,1,2").unwrap();
+        app.handle_key(key('v'));
+        app.handle_key(key('l'));
+        let selection = app.current_visual_selection();
+        app.handle_key(key('d'));
+        for width in [60, 140] {
+            let rejected = render_to_string(&app, width, 18);
+            assert!(rejected.contains("Selection repeats a source column"), "{rejected}");
+        }
+        assert_eq!(app.current_visual_selection(), selection);
+        app.handle_key(key('g'));
+        let pending = render_to_string(&app, 140, 18);
+        assert!(pending.contains("[g]") && !pending.contains("Selection repeats"), "{pending}");
+        app.handle_key(key('g'));
+        let restored = render_to_string(&app, 140, 18);
+        assert!(restored.contains("[V-BLK") && !restored.contains("Selection repeats"), "{restored}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        app.handle_key(key('$'));
+        app.handle_key(key('o'));
+        let unchanged = render_to_string(&app, 140, 18);
+        assert!(unchanged.contains("All columns already selected"), "{unchanged}");
+        app.handle_key(key('h'));
+        let moved = render_to_string(&app, 140, 18);
+        assert!(moved.contains("[V-COL") && !moved.contains("already selected"), "{moved}");
+        assert_eq!(app.view().col_order, [0, 0, 1]);
+        assert_eq!(app.history.step_position(), (1, 1));
+    }
+
+    #[test]
+    fn visual_rejections_consume_only_the_attempted_command() {
+        let mut app = App::new(make_table(b"id\tvalue\nA\t1\nB\t2\n"), None, None);
+        app.handle_key(key('v'));
+        app.handle_key(key('p'));
+        let empty = render_to_string(&app, 140, 18);
+        assert!(empty.contains("No grid data to paste"), "{empty}");
+        app.handle_key(key('k'));
+        app.handle_key(key('3'));
+        let count = render_to_string(&app, 140, 18);
+        assert!(count.contains("[count: 3]") && !count.contains("grid data to paste"), "{count}");
+        app.handle_key(key('m'));
+        let mixed = render_to_string(&app, 140, 18);
+        assert!(mixed.contains("Deselect header/metadata") && !mixed.contains("[count:"), "{mixed}");
+        assert!(app.count_buf().is_empty());
+        app.handle_key(key('j'));
+        assert_eq!(app.cursor.0, 0);
+        app.handle_key(key('g'));
+        app.paste_input("unapplied");
+        assert!(app.pending_key().is_none());
+        let paste = render_to_string(&app, 140, 18);
+        assert!(paste.contains("leave the selection before terminal paste"), "{paste}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.mode, Mode::Normal);
+        let closed = render_to_string(&app, 140, 18);
+        assert!(!closed.contains("terminal paste"), "{closed}");
+        assert_eq!(app.history.step_position(), (0, 0));
+        assert_eq!(app.table.cell(0, 0), "A");
+    }
+
+    #[test]
+    fn visual_action_feedback_stays_in_the_active_comparison_pane() {
+        let source = b"id\tvalue\nA\t1\nB\t2\n";
+        let mut app = App::new(make_table(source), None, None);
+        app.open_file_diff(make_table(source), "peer".into(), &Default::default(), false, false).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(key('w'));
+        assert!(app.active_right());
+        app.handle_key(key('V'));
+        app.handle_key(key('p'));
+        let screen = render_to_string(&app, 180, 22);
+        let prompt = screen.lines().last().unwrap();
+        assert!(prompt.chars().skip(90).collect::<String>().contains("No grid data"), "{screen}");
+        assert!(!prompt.chars().take(90).collect::<String>().contains("No grid data"));
+        app.handle_key(key('j'));
+        let extended = render_to_string(&app, 180, 22);
+        assert!(extended.contains("[V-LINE 2R]") && !extended.contains("No grid data"), "{extended}");
+    }
+
+    #[test]
+    fn visual_front_matter_guard_renders_status_message() {
+        let mut app = App::new(
+            make_table(b"## note\nid\tscore\nA\t1\nB\t2\n"),
+            None,
+            None,
+        );
+        // Enter VisualBlock on Data(0), extend up into Header, then press `i` -> guard message must render visibly!
+        app.handle_key(key('v'));
+        app.handle_key(key('k'));
+        let normal_visual = render_to_string(&app, 120, 16);
+        assert!(normal_visual.contains("[V-BLK +HDR 1R×1C]"), "{normal_visual}");
+        app.handle_key(key('i'));
+        let guarded = render_to_string(&app, 120, 16);
+        assert!(
+            guarded.contains("Move selection to data rows to edit cells"),
+            "{guarded}"
+        );
+        // Switching visual mode clears the guard message and restores the visual banner
+        app.handle_key(key('V'));
+        let restored = render_to_string(&app, 120, 16);
+        assert!(restored.contains("[V-LINE +HDR 1R]"), "{restored}");
     }
 }

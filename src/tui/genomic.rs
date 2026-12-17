@@ -1,7 +1,7 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{App, ex};
 use crate::table::{BioFormat, DataTable, bed_headers_for_format};
@@ -23,7 +23,7 @@ fn parse_interval<'a>(
     start: &str,
     end: &str,
 ) -> Result<Interval<'a>, &'static str> {
-    if chrom.is_empty() || chrom.bytes().any(|byte| byte.is_ascii_whitespace()) {
+    if chrom.is_empty() || chrom.starts_with('#') || chrom.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err("invalid chromosome name");
     }
     let start = decimal(start).ok_or("chromStart must be a non-negative integer")?;
@@ -61,7 +61,9 @@ fn row_scope(app: &App, range: Option<ExportScope>) -> Result<&[u32], String> {
         | ExportScope::RectBlock {
             r1: start, r2: end, ..
         } => &rows[resolve_inclusive_range(start, end, rows.len())],
-        ExportScope::Bookmarked => return Err("Use a visible row range for this command".into()),
+        ExportScope::Bookmarked | ExportScope::FrontMatterOnly { .. } => {
+            return Err("Use a visible row range for this command".into());
+        }
     })
 }
 
@@ -177,7 +179,7 @@ fn bed_length(app: &mut App) -> Result<String, String> {
     let existing =
         (0..app.table.num_cols()).find(|&col| app.table.col_name(col) == Some("length_bp"));
     let col = if let Some(col) = existing {
-        if col < app.table.base_num_cols()
+        if app.table.extra_col_kind(col) != Some(crate::table::ExtraColumnKind::BedLength)
             || !values
                 .iter()
                 .enumerate()
@@ -187,12 +189,17 @@ fn bed_length(app: &mut App) -> Result<String, String> {
         }
         col
     } else {
-        app.table.append_column("length_bp".into(), values)
+        app.table.append_column_with_kind(
+            "length_bp".into(),
+            values,
+            crate::table::ExtraColumnKind::BedLength,
+        )
     };
     if !app.view().col_order.contains(&col) {
         let mut view = app.view().clone();
         view.col_order.push(col);
         app.push_view_with_label(view, Some("BED length".into()));
+        app.last_table_edit = None;
     }
     Ok("BED length in length_bp (outer span, bp)".into())
 }
@@ -220,6 +227,15 @@ fn bed_transform(
     let width = app.table.base_num_cols();
     if !(3..=6).contains(&width) {
         return Err("BED merge and extend support BED3 through BED6".into());
+    }
+    // A generated table becomes a separate result. It cannot carry edits
+    // outside the requested range, or the trailing fields dropped by merge.
+    if app.history.has_unsaved_export()
+        && (missing_native_edits(app, rows)
+            || (extend.is_none() && app.history.cells_required_for_save(&app.table)
+                .any(|(_, col)| col >= 3)))
+    {
+        return Err("This result would omit edited fields. Save the full table before transforming it.".into());
     }
     if let Some((padding, genome)) = extend {
         let mut result = Vec::with_capacity(rows.len());
@@ -284,13 +300,22 @@ fn bed_transform(
     ))
 }
 
+struct NativeExport {
+    target: PathBuf,
+    destination: super::review::ExportTarget,
+    full_rows: bool,
+    omitted_edits: bool,
+    message: String,
+}
+
 fn write_native(
     app: &App,
+    rows: &[u32],
     args: &str,
     extension: &str,
     bang: bool,
     emit: impl FnOnce(&mut BufWriter<std::fs::File>) -> io::Result<usize>,
-) -> Result<String, String> {
+) -> Result<NativeExport, String> {
     let target =
         ex::parse_path_arg(args)?.ok_or_else(|| format!("Specify an output .{extension} path"))?;
     if !target
@@ -308,6 +333,8 @@ fn write_native(
         false,
         false,
     )?;
+    let destination = super::review::ExportTarget::new(app, &target);
+    let full_rows = rows.len() + app.view().removed_records.len() == app.table.num_rows();
     let count = commit_file_atomically(&target, policy, |file| {
         let mut writer = BufWriter::new(file);
         let count = emit(&mut writer)?;
@@ -315,14 +342,64 @@ fn write_native(
         Ok(count)
     })
     .map_err(|err| format!("Write failed: {err}"))?;
-    Ok(format!(
-        "Wrote {count} {extension} records to {}",
-        target.display()
-    ))
+    let mut message = format!("Wrote {count} {extension} records to {}", target.display());
+    let omitted_edits = missing_native_edits(app, rows);
+    if omitted_edits {
+        message.push_str(" · Edits outside this export remain unsaved. Export all edited fields with :w review.tsv");
+    }
+    Ok(NativeExport {
+        target,
+        destination,
+        full_rows,
+        omitted_edits,
+        message,
+    })
 }
 
-fn bed_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<String, String> {
-    write_native(app, args, "bed", bang, |out| {
+/// Native output includes every original field but no independent snapshots.
+fn missing_native_edits(app: &App, rows: &[u32]) -> bool {
+    let start = app.table.row_layout().data_start;
+    let mut missing = HashSet::new();
+    for (record, col) in app.history.cells_required_for_save(&app.table) {
+        if record.checked_sub(start).and_then(|r| u32::try_from(r).ok())
+            .is_some_and(|id| app.view().removed_records.contains(&id))
+        {
+            continue;
+        }
+        if col >= app.table.base_num_cols() {
+            return true;
+        }
+        if rows.len() != app.table.num_rows() {
+            missing.insert(record);
+        }
+    }
+    if !missing.is_empty() {
+        for &row in rows {
+            missing.remove(&(start + row as usize));
+        }
+    }
+    !missing.is_empty() || app.history.buffer_edits().is_some()
+}
+
+impl NativeExport {
+    fn finish(self, app: &mut App, range: Option<ExportScope>) -> String {
+        let view = app.view();
+        let covers_edits = !self.omitted_edits
+            && matches!(range, None | Some(ExportScope::AllVisible))
+            && app.table.extra_col_count() == 0
+            && view
+                .col_order
+                .iter()
+                .copied()
+                .eq(0..app.table.base_num_cols())
+            && (app.table.bio_format() == BioFormat::Bed || view.row_indices.is_sorted());
+        self.destination.finish(app, &self.target, None, self.full_rows && covers_edits, covers_edits);
+        self.message
+    }
+}
+
+fn bed_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<NativeExport, String> {
+    write_native(app, rows, args, "bed", bang, |out| {
         for line in app.table.meta_lines() {
             writeln!(out, "{line}")?;
         }
@@ -361,21 +438,6 @@ fn bed_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<String, 
         }
         Ok(rows.len())
     })
-}
-
-fn mark_exact_native_export(app: &mut App, range: Option<ExportScope>, source_order: bool) {
-    if matches!(range, None | Some(ExportScope::AllVisible))
-        && app.table.extra_col_count() == 0
-        && app
-            .view()
-            .col_order
-            .iter()
-            .copied()
-            .eq(0..app.table.base_num_cols())
-        && (!source_order || app.view().row_indices.is_sorted())
-    {
-        app.history.mark_export_saved();
-    }
 }
 
 fn invalid_data(message: String) -> io::Error {
@@ -430,11 +492,7 @@ pub(super) fn bed(
             app.replace_genomic_table(table, "BED extend".into());
             message
         }
-        ("write", path) => {
-            let message = bed_write(app, rows, path, bang)?;
-            mark_exact_native_export(app, range, false);
-            message
-        }
+        ("write", path) => bed_write(app, rows, path, bang)?.finish(app, range),
         _ => return Err(BED_HELP.into()),
     };
     app.status_msg = Some(result);
@@ -518,8 +576,8 @@ fn sam_stats(table: &DataTable, rows: &[u32]) -> String {
     )
 }
 
-fn sam_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<String, String> {
-    write_native(app, args, "sam", bang, |out| {
+fn sam_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<NativeExport, String> {
+    write_native(app, rows, args, "sam", bang, |out| {
         for line in app.table.meta_lines() {
             writeln!(out, "{line}")?;
         }
@@ -562,11 +620,7 @@ pub(super) fn sam(
     let result = match (verb, rest) {
         ("flag", flags) if range.is_none() => sam_flag_filter(app, flags)?,
         ("stats", "") => sam_stats(&app.table, rows),
-        ("write", path) => {
-            let message = sam_write(app, rows, path, bang)?;
-            mark_exact_native_export(app, range, true);
-            message
-        }
+        ("write", path) => sam_write(app, rows, path, bang)?.finish(app, range),
         _ => return Err(SAM_HELP.into()),
     };
     app.status_msg = Some(result);
@@ -655,20 +709,42 @@ pub(super) fn vcf_completions(
 
 pub(super) const VCF_HELP: &str = "Usage: :vcf filter [EXPR] | :vcf write FILE.vcf";
 
-fn vcf_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<String, String> {
+fn vcf_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<NativeExport, String> {
     let sample_count = crate::vcf_filter::header_samples(&app.table)?.len();
     let header = app.table.raw_vcf_header().expect("validated VCF header");
-    write_native(app, args, "vcf", bang, |out| {
+    write_native(app, rows, args, "vcf", bang, |out| {
         writeln!(out, "{header}")?;
         let mut source_order = rows.to_vec();
         source_order.sort_unstable();
+        let check_order = app.table.snapshot_cell_edits().values()
+            .any(|changes| changes.first().is_some_and(|(col, _)| *col <= 1));
+        let mut chromosomes = HashSet::new();
+        let mut last_chrom = String::new();
+        let mut last_pos = 0;
         for row in source_order {
-            let record = app.table.raw_arena_line(row as usize).ok_or_else(|| {
-                invalid_data(format!("VCF record {} has no unedited source row. Undo cell replacements or export TSV.", u64::from(row) + 1))
-            })?;
-            crate::vcf_filter::validate_source_record(record, sample_count).map_err(|error| {
-                invalid_data(format!("VCF record {}: {error}", u64::from(row) + 1))
-            })?;
+            let diagnostic = |why: String| {
+                invalid_data(format!("VCF record {}: {why}", u64::from(row) + 1))
+            };
+            let record = crate::vcf_filter::effective_record(&app.table, row as usize, sample_count)
+                .map_err(diagnostic)?;
+            if let Cow::Borrowed(raw) = &record {
+                crate::vcf_filter::validate_original(raw, sample_count)
+                    .map_err(|why| diagnostic(why.into()))?;
+            }
+            if check_order {
+                let mut fields = record.split('\t');
+                let chrom = fields.next().expect("validated CHROM");
+                let pos = fields.next().and_then(decimal).expect("validated POS");
+                if last_chrom != chrom {
+                    if !chromosomes.insert(chrom.to_owned()) {
+                        return Err(diagnostic("noncontiguous CHROM block".into()));
+                    }
+                    chrom.clone_into(&mut last_chrom);
+                } else if pos < last_pos {
+                    return Err(diagnostic("POS is out of order within CHROM".into()));
+                }
+                last_pos = pos;
+            }
             writeln!(out, "{record}")?;
         }
         Ok(rows.len())
@@ -699,9 +775,8 @@ pub(super) fn vcf(
         }
         "write" | "write!" => {
             let rows = row_scope(app, range)?;
-            let message = vcf_write(app, rows, rest, bang || verb == "write!")?;
-            mark_exact_native_export(app, range, true);
-            app.status_msg = Some(message);
+            let export = vcf_write(app, rows, rest, bang || verb == "write!")?;
+            app.status_msg = Some(export.finish(app, range));
         }
         _ => return Err(VCF_HELP.into()),
     }
@@ -842,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn vcf_native_write_rejects_edited_rows_without_replacing_the_destination() {
+    fn vcf_native_write_rejects_invalid_edits_without_replacing_the_destination() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.vcf");
         let path = dir.path().join("existing.vcf");
@@ -855,12 +930,32 @@ mod tests {
                 .unwrap_err()
                 .contains("in-place")
         );
-        execute_ex_command(&mut app, "s/cross-sample/edited/").unwrap();
-        assert!(
-            execute_ex_command(&mut app, &format!("vcf write! {}", path.display()))
-                .unwrap_err()
-                .contains("unedited source")
-        );
+        for (column, bad, expected) in [
+            (0, "#header", "incomplete VCF data record"),
+            (1, "invalid", "invalid POS"),
+            (1, "90", "out of order"),
+            (2, "id\tvalue", "invalid ID"),
+            (2, "id\nvalue", "invalid ID"),
+            (3, "!", "invalid REF"),
+            (4, "G,", "invalid ALT"),
+            (5, "bad", "invalid QUAL"),
+            (6, "PASS;LowQual", "FILTER"),
+            (7, "DP=text", "invalid Integer"),
+            (7, "DP=2;DP=3", "repeated INFO/DP"),
+            (7, "DB=1", "non-bare flag"),
+            (7, "AF=0.1,0.2", "Number"),
+            (7, "UNKNOWN=0", "undeclared"),
+            (8, "DP:GT", "FORMAT"),
+            (9, "0/2:1", "ALT count"),
+            (9, "0/1:1:2:3,4:5", "FORMAT width"),
+            (9, "0/1:1:2:3", "Number"),
+        ] {
+            app.commit_cell_changes(vec![(1, column, bad.to_string())], app.cursor, "Edit".into()).unwrap();
+            let err = execute_ex_command(&mut app, &format!("vcf write! {}", path.display())).unwrap_err();
+            assert!(err.contains("VCF record 2") && err.contains(expected), "{bad}: {err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
+            app.traverse_history(false);
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
         assert_eq!(std::fs::read_to_string(&source).unwrap(), VCF);
         let bad = VCF.replace("chr1\t101\t", "chr1\tnot-a-position\t");
@@ -872,6 +967,192 @@ mod tests {
             "{error}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
+    }
+
+    #[test]
+    fn vcf_snapshot_edits_are_independent_of_native_filter_and_export() {
+        let mut app = app(VCF, BioFormat::Vcf);
+        let dir = tempfile::tempdir().unwrap();
+        let vcf = dir.path().join("review.vcf");
+        let tsv = dir.path().join("review.tsv");
+        execute_ex_command(&mut app, "unpack +INFO:DP").unwrap();
+        let dp = app.table.base_num_cols();
+        assert_eq!(app.table.cell(0, dp), "25");
+        assert_eq!(app.table.numeric_col(dp)[0], 25.0);
+        let info = "DP=10;AF=0.12;AC=2;DB";
+        app.cursor = (0, 7);
+        app.paste_input(info);
+        assert_eq!(app.table.cell(0, 7), info);
+        assert_eq!(app.table.cell(0, dp), "25");
+        app.apply_filter_expr("$DP >= 25".to_string()).unwrap();
+        assert!(app.view().row_indices.contains(&0));
+        execute_ex_command(&mut app, "clear").unwrap();
+        app.apply_filter_expr(crate::vcf_filter::rule_text("INFO/DP >= 25")).unwrap();
+        assert!(!app.view().row_indices.contains(&0));
+        execute_ex_command(&mut app, &format!("vcf write {}", vcf.display())).unwrap();
+        assert!(!std::fs::read_to_string(&vcf).unwrap().contains("cross-sample"));
+        assert!(app.history.has_unsaved_export());
+        execute_ex_command(&mut app, "clear").unwrap();
+        app.cursor = (0, app.view().col_order.iter().position(|&c| c == dp).unwrap());
+        app.paste_input("99");
+        assert_eq!(app.table.cell(0, 7), info);
+        assert_eq!(app.table.numeric_col(dp)[0], 99.0);
+        assert_eq!(app.table.row_cells(0)[dp], "99");
+        execute_ex_command(&mut app, "cut ID,INFO").unwrap();
+        execute_ex_command(&mut app, &format!("vcf write! {}", vcf.display())).unwrap();
+        assert!(app.history.has_unsaved_export());
+        assert!(app.status_msg.as_ref().unwrap().contains("unsaved"));
+        let expected = VCF.replacen("DP=25", "DP=10", 1);
+        assert_eq!(std::fs::read_to_string(&vcf).unwrap(), expected);
+        let reopened = DataTable::from_path(&vcf, LoadOptions::default()).unwrap();
+        assert_eq!(reopened.cell(0, 7), info);
+        assert_eq!(reopened.num_cols(), dp);
+        assert!(execute_ex_command(&mut app, &format!("wq {}", tsv.display())).is_err());
+        assert!(!tsv.exists());
+        execute_ex_command(&mut app, "cut ID,INFO,DP").unwrap();
+        execute_ex_command(&mut app, &format!("w {}", tsv.display())).unwrap();
+        assert!(!app.history.has_unsaved_export());
+        let reopened = DataTable::from_path(&tsv, LoadOptions::default()).unwrap();
+        assert_eq!(reopened.row_cells(0), ["cross-sample", info, "99"]);
+    }
+
+    #[test]
+    fn native_vcf_checkpoint_excludes_filtered_edits_and_supports_undo() {
+        let mut app = app(VCF, BioFormat::Vcf);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.vcf");
+        let cmd = format!("vcf write! {}", path.display());
+        execute_ex_command(&mut app, "s/cross-sample/edited/").unwrap();
+        app.apply_filter_expr(crate::vcf_filter::rule_text("POS > 100")).unwrap();
+        execute_ex_command(&mut app, &cmd).unwrap();
+        assert!(app.history.has_unsaved_export());
+        app.traverse_history(false);
+        execute_ex_command(&mut app, &cmd).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), VCF.replace("cross-sample", "edited"));
+        assert!(!app.history.has_unsaved_export());
+        app.traverse_history(false);
+        execute_ex_command(&mut app, &cmd).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), VCF);
+    }
+
+    #[test]
+    fn bed_result_does_not_overwrite_the_parent_default_or_drop_unsaved_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.tsv");
+        let mut app = app("chr1\t1\t2\tfirst\nchr1\t3\t4\tsecond\n", BioFormat::Bed);
+        execute_ex_command(&mut app, &format!("saveas {}", path.display())).unwrap();
+        app.cursor = (1, 3);
+        app.paste_input("edited");
+        for command in ["1bed extend 1", "bed merge"] {
+            assert!(execute_ex_command(&mut app, command).unwrap_err().contains("omit edited"));
+            assert_eq!(app.table.cell(1, 3), "edited");
+        }
+        execute_ex_command(&mut app, "w").unwrap();
+        let full = std::fs::read_to_string(&path).unwrap();
+        assert!(full.contains("edited"));
+        execute_ex_command(&mut app, "1bed extend 1").unwrap();
+        assert_eq!(app.table.num_rows(), 1);
+        for command in ["w", "wq", "wq!"] {
+            assert!(execute_ex_command(&mut app, command).unwrap_err().contains("different BED"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), full);
+        execute_ex_command(&mut app, &format!("w {}", dir.path().join("new.tsv").display())).unwrap();
+        assert!(execute_ex_command(&mut app, "wq").is_err());
+        app.traverse_history(false);
+        execute_ex_command(&mut app, "w").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), full);
+    }
+
+    #[test]
+    fn native_bed_export_does_not_require_a_deleted_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remaining.bed");
+        let mut app = app("chr1\t1\t2\tfirst\nchr1\t3\t4\tsecond\n", BioFormat::Bed);
+        app.cursor.1 = 3;
+        app.paste_input("new");
+        app.remove_rows(0, 1);
+        execute_ex_command(&mut app, &format!("bed write {}", path.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "chr1\t3\t4\tsecond\n");
+        assert!(!app.history.has_unsaved_export());
+        assert_eq!(app.review_saved_path.as_ref(), Some(&path));
+    }
+
+    #[test]
+    fn native_bed_save_keeps_filtered_edits_dirty_and_protects_the_saved_copy() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved.bed");
+        let write = format!("bed write! {}", saved.display());
+        let input = "chr1\t1\t2\tfirst\nchr1\t3\t4\tsecond\n";
+        let mut left = app(input, BioFormat::Bed);
+        left.cursor = (0, 3);
+        left.paste_input("edited");
+        left.apply_filter_expr("$chromStart > 1".into()).unwrap();
+        execute_ex_command(&mut left, &write).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            "chr1\t3\t4\tsecond\n"
+        );
+        assert!(left.status_msg.as_deref().unwrap().contains("unsaved"));
+        assert!(execute_ex_command(&mut left, "q").is_err());
+
+        left.traverse_history(false);
+        left.open_comparison(
+            app(input, BioFormat::Bed),
+            &Default::default(),
+            false,
+            false,
+        )
+        .unwrap();
+        for ch in format!(":{write}").chars() {
+            left.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        left.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!left.history.has_unsaved_export());
+        let switch = |pane: &mut App| {
+            pane.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+            pane.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        };
+        switch(&mut left);
+        assert!(left.active_right());
+        assert!(execute_ex_command(left.active_table_mut(), &write).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            input.replace("first", "edited")
+        );
+        switch(&mut left);
+        execute_ex_command(&mut left, &format!("2{write}")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            "chr1\t3\t4\tsecond\n"
+        );
+        assert!(
+            execute_ex_command(&mut left, "diffself")
+                .unwrap_err()
+                .contains("overwritten")
+        );
+        assert!(execute_ex_command(&mut left, "q").is_err());
+    }
+
+    #[test]
+    fn mixed_bed_selection_allows_native_write_but_not_implicit_transform() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = app("track name=original\nchr1\t10\t20\nchr2\t20\t40\n", BioFormat::Bed);
+        for key in "kkVjj:".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        }
+        for op in ["merge", "extend 2"] {
+            let error = execute_ex_command(&mut app, &format!("'<,'>bed {op}")).unwrap_err();
+            assert!(error.contains("Deselect"), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.bed");
+        execute_ex_command(&mut app, &format!("'<,'>bed write {}", path.display())).unwrap();
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains("track name=original") && saved.contains("chr1\t10\t20"), "{saved}");
+        execute_ex_command(&mut app, "1bed extend 2").unwrap();
+        assert_eq!(app.table.cell(0, 1), "8");
     }
 
     #[test]
@@ -914,6 +1195,19 @@ mod tests {
         app.traverse_history(true);
         app.traverse_history(true);
         assert_eq!(app.table.cell(0, 2), "40");
+    }
+
+    #[test]
+    fn native_bed_write_rejects_a_record_that_would_be_read_as_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("previous.bed");
+        std::fs::write(&path, "previous").unwrap();
+        let mut app = app("chr1\t175\t200\texample\n", BioFormat::Bed);
+        app.commit_cell_changes(vec![(0, 0, "#chr1".into())], (0, 0), "edit".into()).unwrap();
+        let error = execute_ex_command(&mut app, &format!("bed write! {}", path.display())).unwrap_err();
+        assert!(error.contains("chromosome"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        assert!(app.history.has_unsaved_export());
     }
 
     #[test]
@@ -999,6 +1293,17 @@ mod tests {
         assert_eq!(loaded.bio_format(), BioFormat::Sam);
         assert_eq!(loaded.cell(0, 11), "NM:i:2\tZZ:Z:x:y\tXY:B:i,1,2");
         let mut app = App::new(loaded, None, None);
+        let saved = dir.path().join("saved.sam");
+        let write = format!("sam write! {}", saved.display());
+        execute_ex_command(&mut app, &write).unwrap();
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), data);
+        execute_ex_command(&mut app, &format!("1{write}")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            format!("{header}{first}")
+        );
+        assert!(execute_ex_command(&mut app, "q").is_err());
+        assert!(execute_ex_command(&mut app, "diffself").is_err());
         execute_ex_command(&mut app, "sam stats").unwrap();
         assert!(app.status_msg.as_deref().unwrap().contains("MAPQ n/a 1"));
         execute_ex_command(&mut app, "unpack +tags:NM,ZZ,XY").unwrap();

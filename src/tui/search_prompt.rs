@@ -37,7 +37,7 @@ pub(super) enum Focus {
 }
 
 impl Focus {
-    fn is_input(&self) -> bool {
+    pub(super) fn is_input(&self) -> bool {
         matches!(self, Self::Input | Self::InputAfterResize)
     }
 }
@@ -164,12 +164,17 @@ impl App {
                 KeyCode::Down if plain => self.open_recent(state, layout),
                 _ if history_prev => self.open_recent(state, layout),
                 _ if history_next => {}
-                KeyCode::Tab if plain && state.cursor == state.query.len() => {
-                    let items = self.search_suggestions(state);
+                KeyCode::Tab | KeyCode::BackTab if plain => {
+                    let items = self.search_suggestions_at_cursor(state);
                     if let [item] = items.as_slice() {
                         self.replace_search_query(state, item.query.clone());
                     } else if items.len() > 1 && layout.list_rows > 0 {
-                        state.focus = Focus::Completion { items, selected: 0 };
+                        let selected = if key.code == KeyCode::BackTab {
+                            items.len() - 1
+                        } else {
+                            0
+                        };
+                        state.focus = Focus::Completion { items, selected };
                     }
                 }
                 KeyCode::Right if plain && state.cursor == state.query.len() => {
@@ -312,6 +317,18 @@ impl App {
             .collect()
     }
 
+    fn search_suggestions_at_cursor(&self, state: &SearchState) -> Vec<Suggestion> {
+        if state.cursor == state.query.len() {
+            return self.search_suggestions(state);
+        }
+        let mut prefix = state.clone();
+        prefix.query.truncate(prefix.cursor);
+        let suffix = &state.query[state.cursor..];
+        let mut items = self.search_suggestions(&prefix);
+        items.retain(|item| item.query.ends_with(suffix) && item.query != state.query);
+        items
+    }
+
     fn search_ghost(&self, state: &SearchState) -> Option<String> {
         if state.query.is_empty() || state.cursor != state.query.len() {
             return None;
@@ -358,9 +375,16 @@ pub(super) fn draw_input(
     if left {
         spans.push(Span::styled("‹", Style::default().fg(theme.accent_yellow)));
     }
-    spans.push(Span::raw(before.into_owned()));
-    spans.push(Span::raw(
-        sanitize_single_line(&state.query[cur..end]).into_owned(),
+    let query_style = if !state.options.literal && !state.query.is_empty()
+        && app.cached_search_matcher(&state.query, false, state.options).is_literal_fallback()
+    {
+        Style::default().fg(theme.accent_yellow).add_modifier(Modifier::UNDERLINED)
+    } else {
+        Style::default()
+    };
+    spans.push(Span::styled(before.into_owned(), query_style));
+    spans.push(Span::styled(
+        sanitize_single_line(&state.query[cur..end]).into_owned(), query_style,
     ));
     if focused {
         frame.set_cursor_position((area.x + used.min(width.saturating_sub(1)) as u16, area.y));
@@ -439,6 +463,11 @@ pub(super) fn draw_popup(
         frame.render_widget(Paragraph::new(line), row(3 + offset as u16));
     }
     let hint = match (&state.focus, inner.width >= 57) {
+        (Focus::Input | Focus::InputAfterResize, _)
+            if app.view().transposed && state.scope == SearchScope::CurrentCol =>
+        {
+            "↑:scope  Enter:jump  :transpose then search a field to filter"
+        }
         (Focus::Input | Focus::InputAfterResize, false) if layout.list_rows > 0 => {
             "↑ ↓ Tab Enter Esc"
         }
@@ -560,10 +589,8 @@ fn match_line(app: &App, state: &SearchState, theme: Theme) -> Line<'static> {
         Span::raw(format!("{unit}: ")),
         Span::styled(
             count,
-            Style::default().fg(if state.preview_pending {
+            Style::default().fg(if state.preview_pending || state.match_count == 0 {
                 theme.fg_muted
-            } else if state.match_count == 0 {
-                theme.accent_red
             } else {
                 theme.accent_green
             }),

@@ -894,12 +894,15 @@ fn align_keys(
 
 pub(crate) fn record_values(table: &DataTable, position: RecordPosition) -> Vec<Cow<'_, str>> {
     match position {
-        RecordPosition::Header => table
-            .headers()
-            .unwrap_or_default()
-            .iter()
-            .map(|header| Cow::Borrowed(header.as_str()))
-            .collect(),
+        RecordPosition::Header => {
+            if table.headers().is_some() {
+                (0..table.num_cols())
+                    .map(|col| Cow::Borrowed(table.col_name(col).unwrap_or("")))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
         RecordPosition::Data(row) => table.row_cells(row),
     }
 }
@@ -1061,10 +1064,25 @@ pub fn parse_arguments(
 
 /// Reads quoted paths or key names in the command prompt. Shell arguments arrive already tokenized.
 pub(crate) fn parse_ex_arguments(input: &str) -> Result<Vec<String>, String> {
+    let (words, _, open) = scan_ex_words(input, None);
+    if open {
+        return Err("Unterminated quote in comparison arguments".into());
+    }
+    Ok(words)
+}
+
+/// Return preceding arguments and the whole editable word, tolerating an unfinished quote.
+pub(crate) fn ex_cursor_word(input: &str, cursor: usize) -> (Vec<String>, usize, usize) {
+    let (words, start, _) = scan_ex_words(input, Some(cursor));
+    (words, start.0, start.1)
+}
+
+fn scan_ex_words(input: &str, cursor: Option<usize>) -> (Vec<String>, (usize, usize), bool) {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
-    for ch in input.chars() {
+    let mut start = 0;
+    for (idx, ch) in input.char_indices() {
         if let Some(delimiter) = quote {
             if ch == delimiter {
                 quote = None;
@@ -1074,6 +1092,10 @@ pub(crate) fn parse_ex_arguments(input: &str) -> Result<Vec<String>, String> {
         } else if matches!(ch, '\'' | '"') && word.is_empty() {
             quote = Some(ch);
         } else if ch.is_whitespace() {
+            if cursor.is_some_and(|c| idx >= c) {
+                return (words, (start, idx), false);
+            }
+            start = idx + ch.len_utf8();
             if !word.is_empty() {
                 words.push(std::mem::take(&mut word));
             }
@@ -1081,13 +1103,10 @@ pub(crate) fn parse_ex_arguments(input: &str) -> Result<Vec<String>, String> {
             word.push(ch);
         }
     }
-    if quote.is_some() {
-        return Err("Unterminated quote in comparison arguments".into());
-    }
-    if !word.is_empty() {
+    if cursor.is_none() && !word.is_empty() {
         words.push(word);
     }
-    Ok(words)
+    (words, (start, input.len()), quote.is_some())
 }
 
 #[cfg(test)]

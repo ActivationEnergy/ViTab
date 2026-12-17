@@ -9,6 +9,35 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::theme::Theme;
 
+/// Style only the visible intersection of a diagnostic and an input window.
+/// All ranges refer to the original UTF-8 bytes, before terminal sanitization.
+pub(super) fn push_input(
+    spans: &mut Vec<Span<'_>>,
+    input: &str,
+    visible: std::ops::Range<usize>,
+    error: Option<&std::ops::Range<usize>>,
+    style: Style,
+    theme: Theme,
+) {
+    if visible.is_empty() { return; }
+    let mut push = |range, style| {
+        if let Some(text) = input.get(range).filter(|s: &&str| !s.is_empty()) {
+            spans.push(Span::styled(sanitize_single_line(text).into_owned(), style));
+        }
+    };
+    if let Some(error) = error {
+        let start = visible.start.max(error.start);
+        let end = visible.end.min(error.end);
+        if start < end && input.is_char_boundary(start) && input.is_char_boundary(end) {
+            push(visible.start..start, style);
+            push(start..end, style.fg(theme.accent_red).add_modifier(Modifier::UNDERLINED | Modifier::BOLD));
+            push(end..visible.end, style);
+            return;
+        }
+    }
+    push(visible, style);
+}
+
 /// Splits an unpacked column label into `(base, Option<dimmed_at_suffix>)`:
 /// - For a conflict-renamed unpacked column (`type@attributes` or `type@attributes_2`), splits
 ///   before `@` so the base key stays colored and `@attributes` is rendered muted (`fg_muted`).
@@ -316,6 +345,11 @@ pub(crate) fn modal_search_footer_line(
             ));
         }
     }
+    let hint = if ghost.is_none() {
+        hint.strip_prefix("Tab/→:complete  ").unwrap_or(hint)
+    } else {
+        hint
+    };
     spans.push(Span::styled(
         format!("  {hint}"),
         Style::default().fg(theme.fg_muted),

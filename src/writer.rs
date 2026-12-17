@@ -101,6 +101,21 @@ pub enum ExportScope {
         c2: usize,
     },
     Bookmarked,
+    /// Visual selection covering only file metadata and/or column headers (0 data rows).
+    FrontMatterOnly {
+        include_meta: bool,
+        include_header: bool,
+        c1: usize,
+        c2: usize,
+    },
+}
+
+impl ExportScope {
+    /// Markdown's generated column labels are not a header from the source.
+    pub(crate) fn includes_source_header(self, table: &DataTable, view: &TableView) -> bool {
+        !view.transposed && !view.col_order.is_empty() && table.headers().is_some()
+            && !matches!(self, Self::FrontMatterOnly { include_header: false, .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -118,9 +133,16 @@ enum DelimiterProtection {
     MarkFirstRecord,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetadataWrite {
+    None,
+    FullTableOnly,
+    ForceInclude,
+}
+
 enum FileOutput {
     Plain,
-    ReopenableTable { preserve_metadata: bool },
+    ReopenableTable { metadata: MetadataWrite },
 }
 
 impl DelimiterProtection {
@@ -141,7 +163,8 @@ pub fn write_delimited<W: Write>(
     scope: ExportScope,
     out_delim: u8,
 ) -> std::io::Result<usize> {
-    write_delimited_buffered(w, table, view, scope, out_delim, false, DelimiterProtection::None)
+    write_delimited_buffered(w, table, view, scope, out_delim, MetadataWrite::None, DelimiterProtection::None)
+        .map(|receipt| receipt.rows_written)
 }
 
 fn write_delimited_buffered<W: Write>(
@@ -150,12 +173,12 @@ fn write_delimited_buffered<W: Write>(
     view: &TableView,
     scope: ExportScope,
     out_delim: u8,
-    preserve_metadata: bool,
+    metadata: MetadataWrite,
     protection: DelimiterProtection,
-) -> io::Result<usize> {
+) -> io::Result<WriteReceipt> {
     let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, w);
     let written =
-        write_delimited_unbuffered(&mut writer, table, view, scope, out_delim, preserve_metadata, protection)?;
+        write_delimited_unbuffered(&mut writer, table, view, scope, out_delim, metadata, protection)?;
     writer.flush()?;
     Ok(written)
 }
@@ -166,13 +189,13 @@ fn write_delimited_unbuffered<W: Write>(
     view: &TableView,
     scope: ExportScope,
     out_delim: u8,
-    preserve_metadata: bool,
+    metadata: MetadataWrite,
     protection: DelimiterProtection,
-) -> std::io::Result<usize> {
+) -> std::io::Result<WriteReceipt> {
     if view.transposed {
-        write_delimited_transposed(writer, table, view, scope, out_delim, protection)
+        write_delimited_transposed(writer, table, view, scope, out_delim, protection).map(WriteReceipt::rows)
     } else {
-        write_delimited_normal(writer, table, view, scope, out_delim, preserve_metadata, protection)
+        write_delimited_normal(writer, table, view, scope, out_delim, metadata, protection)
     }
 }
 
@@ -200,6 +223,7 @@ pub fn check_supported_output_compression(path: &Path) -> io::Result<()> {
             || ext.eq_ignore_ascii_case("zstd")
             || ext.eq_ignore_ascii_case("bz2")
             || ext.eq_ignore_ascii_case("xz")
+            || ext.eq_ignore_ascii_case("zip")
             || ext.eq_ignore_ascii_case("bgz"))
     {
         return Err(io::Error::new(
@@ -227,6 +251,7 @@ pub fn write_to_path_with_policy(
     policy: OverwritePolicy,
 ) -> io::Result<usize> {
     write_table_to_path(path, table, view, scope, out_delim, policy, FileOutput::Plain)
+        .map(|receipt| receipt.rows_written)
 }
 
 fn write_table_to_path(
@@ -237,7 +262,7 @@ fn write_table_to_path(
     out_delim: Option<u8>,
     policy: OverwritePolicy,
     output: FileOutput,
-) -> io::Result<usize> {
+) -> io::Result<WriteReceipt> {
     check_supported_output_compression(path)?;
     let is_gzip = path
         .extension()
@@ -250,16 +275,22 @@ fn write_table_to_path(
                 "cannot write Markdown to .gz file — export to an uncompressed .md file instead",
             ));
         }
-        return commit_file_atomically(path, policy, |file| {
+        return commit_output(path, policy, |file| {
             let mut w = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
             let written = write_pretty_scope(&mut w, table, view, scope, PrettyStyle::Markdown)?;
             w.flush()?;
-            Ok(written)
+            Ok(WriteReceipt {
+                wrote_header: scope.includes_source_header(table, view),
+                ..WriteReceipt::rows(written)
+            })
         });
     }
     let delim = out_delim.unwrap_or_else(|| infer_output_delimiter(path, table.delimiter()));
     let suffix_delimiter = infer_output_delimiter(path, b'\t');
-    let preserve_metadata = matches!(output, FileOutput::ReopenableTable { preserve_metadata: true });
+    let metadata = match output {
+        FileOutput::ReopenableTable { metadata } => metadata,
+        FileOutput::Plain => MetadataWrite::None,
+    };
     let protection = if matches!(output, FileOutput::Plain) || table.bio_format() != BioFormat::Standard
         || path.metadata().is_ok_and(|meta| !meta.is_file())
     {
@@ -271,17 +302,17 @@ fn write_table_to_path(
     } else {
         DelimiterProtection::SingleColumn
     };
-    commit_file_atomically(path, policy, |file| {
+    commit_output(path, policy, |file| {
         if is_gzip {
             let buffer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
             let mut encoder = GzEncoder::new(buffer, Compression::default());
             let written = write_delimited_unbuffered(
-                &mut encoder, table, view, scope, delim, preserve_metadata, protection,
+                &mut encoder, table, view, scope, delim, metadata, protection,
             )?;
             encoder.finish()?.flush()?;
             Ok(written)
         } else {
-            write_delimited_buffered(file, table, view, scope, delim, preserve_metadata, protection)
+            write_delimited_buffered(file, table, view, scope, delim, metadata, protection)
         }
     })
 }
@@ -306,6 +337,21 @@ pub struct ExportReport {
     pub xlsx_sheet: Option<String>,
 }
 
+/// Internal result from the actual writer, including selections with no data rows.
+#[derive(Debug, Default)]
+pub(crate) struct WriteReceipt {
+    pub rows_written: usize,
+    pub xlsx_sheet: Option<String>,
+    pub wrote_metadata: bool,
+    pub wrote_header: bool,
+}
+
+impl WriteReceipt {
+    fn rows(rows_written: usize) -> Self {
+        Self { rows_written, ..Self::default() }
+    }
+}
+
 /// Unified file export entry point shared by CLI headless mode and TUI `:w` / `:saveas` / `:mw`:
 /// enforces native bio-format overwrite guards, unsupported compression checks, Excel workbook
 /// safety checks, `.xlsx` / `--pretty` / Markdown / gzip / delimited dispatch, and atomic commits.
@@ -315,7 +361,8 @@ pub fn export_to_path(
     view: &TableView,
     opts: ExportOptions<'_>,
 ) -> Result<ExportReport, String> {
-    export_to_path_with_metadata(target, table, view, opts, false)
+    let receipt = export_to_path_with_metadata(target, table, view, opts, MetadataWrite::None)?;
+    Ok(ExportReport { rows_written: receipt.rows_written, xlsx_sheet: receipt.xlsx_sheet })
 }
 
 pub(crate) fn export_to_path_with_metadata(
@@ -323,8 +370,8 @@ pub(crate) fn export_to_path_with_metadata(
     table: &DataTable,
     view: &TableView,
     opts: ExportOptions<'_>,
-    preserve_metadata: bool,
-) -> Result<ExportReport, String> {
+    metadata: MetadataWrite,
+) -> Result<WriteReceipt, String> {
     check_native_bio_overwrite(opts.source_path, opts.source_bio_format, target)?;
     match crate::table::detect_bio_format(target) {
         BioFormat::Bed => return Err("Use :bed write <file.bed> for native BED, or :w <file.tsv> for the table view".into()),
@@ -347,6 +394,13 @@ pub(crate) fn export_to_path_with_metadata(
                 .into(),
         );
     }
+    if matches!(opts.scope, ExportScope::FrontMatterOnly { include_header: false, .. })
+        && (crate::excel::is_xlsx_path(target)
+            || opts.pretty.is_some()
+            || (opts.out_delim.is_none() && is_markdown_path(target)))
+    {
+        return Err("Metadata-only selections require delimited text output (.tsv/.csv)".into());
+    }
     if crate::excel::is_xlsx_path(target) {
         if opts.pretty.is_some() {
             return Err(
@@ -364,9 +418,10 @@ pub(crate) fn export_to_path_with_metadata(
             opts.policy,
         )
         .map_err(|e| e.to_string())?;
-        return Ok(ExportReport {
-            rows_written: rows,
+        return Ok(WriteReceipt {
             xlsx_sheet: Some(crate::excel::sanitize_sheet_name(opts.excel_sheet_name)),
+            wrote_header: opts.scope.includes_source_header(table, view),
+            ..WriteReceipt::rows(rows)
         });
     }
     if let Some(style) = opts.pretty {
@@ -384,9 +439,9 @@ pub(crate) fn export_to_path_with_metadata(
             write_pretty_scope(file, table, view, opts.scope, style)
         })
         .map_err(|e| e.to_string())?;
-        return Ok(ExportReport {
-            rows_written: rows,
-            xlsx_sheet: None,
+        return Ok(WriteReceipt {
+            wrote_header: opts.scope.includes_source_header(table, view),
+            ..WriteReceipt::rows(rows)
         });
     }
     let out_delim = if is_markdown_path(target) {
@@ -394,7 +449,7 @@ pub(crate) fn export_to_path_with_metadata(
     } else {
         Some(output_delimiter(target, table.delimiter(), opts.source_path, opts.out_delim))
     };
-    let rows = write_table_to_path(
+    write_table_to_path(
         target,
         table,
         view,
@@ -402,15 +457,14 @@ pub(crate) fn export_to_path_with_metadata(
         out_delim,
         opts.policy,
         FileOutput::ReopenableTable {
-            preserve_metadata: preserve_metadata
-                && crate::table::detect_bio_format(target) == BioFormat::Standard,
+            metadata: if crate::table::detect_bio_format(target) == BioFormat::Standard {
+                metadata
+            } else {
+                MetadataWrite::None
+            },
         },
     )
-    .map_err(|e| e.to_string())?;
-    Ok(ExportReport {
-        rows_written: rows,
-        xlsx_sheet: None,
-    })
+    .map_err(|e| e.to_string())
 }
 
 enum TargetWritePlan {
@@ -422,41 +476,33 @@ enum TargetWritePlan {
 }
 
 fn plan_write_target(path: &Path) -> io::Result<TargetWritePlan> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(TargetWritePlan::Atomic {
-                actual_target: path.to_path_buf(),
-                existing_perms: None,
-            });
-        }
-        Err(e) => return Err(e),
-    };
-
-    if meta.file_type().is_symlink() {
-        let resolved = match std::fs::canonicalize(path) {
-            Ok(p) => p,
+    let mut actual_target = path.to_path_buf();
+    let meta = loop {
+        let meta = match std::fs::symlink_metadata(&actual_target) {
+            Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // Dangling symlink: write directly so the target is created without breaking the link.
-                return Ok(TargetWritePlan::Direct);
+                return Ok(TargetWritePlan::Atomic { actual_target, existing_perms: None });
             }
             Err(e) => return Err(e),
         };
-        let rmeta = std::fs::metadata(&resolved)?;
-        if !rmeta.is_file() {
-            return Ok(TargetWritePlan::Direct);
+        if !meta.is_symlink() {
+            break meta;
         }
-        if rmeta.permissions().readonly() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("cannot overwrite read-only file: {}", path.display()),
-            ));
+        match std::fs::canonicalize(&actual_target) {
+            Ok(resolved) => {
+                actual_target = resolved;
+                break std::fs::metadata(&actual_target)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Follow each dangling link relative to its own directory. Stage
+                // the write beside the final destination, never in the link itself.
+                let next = std::fs::read_link(&actual_target)?;
+                actual_target.pop();
+                actual_target.push(next);
+            }
+            Err(e) => return Err(e),
         }
-        return Ok(TargetWritePlan::Atomic {
-            actual_target: resolved,
-            existing_perms: Some(rmeta.permissions()),
-        });
-    }
+    };
 
     if !meta.is_file() {
         return Ok(TargetWritePlan::Direct);
@@ -470,7 +516,7 @@ fn plan_write_target(path: &Path) -> io::Result<TargetWritePlan> {
     }
 
     Ok(TargetWritePlan::Atomic {
-        actual_target: path.to_path_buf(),
+        actual_target,
         existing_perms: Some(meta.permissions()),
     })
 }
@@ -522,6 +568,14 @@ pub fn commit_file_atomically<F>(
 where
     F: FnOnce(File) -> io::Result<usize>,
 {
+    commit_output(path, policy, write_fn)
+}
+
+fn commit_output<T>(
+    path: &Path,
+    policy: OverwritePolicy,
+    write_fn: impl FnOnce(File) -> io::Result<T>,
+) -> io::Result<T> {
     if policy == OverwritePolicy::CreateNew {
         if std::fs::symlink_metadata(path).is_ok() {
             return Err(io::Error::new(
@@ -692,9 +746,9 @@ fn write_delimited_normal<W: Write>(
     view: &TableView,
     scope: ExportScope,
     out_delim: u8,
-    preserve_metadata: bool,
+    metadata: MetadataWrite,
     protection: DelimiterProtection,
-) -> std::io::Result<usize> {
+) -> std::io::Result<WriteReceipt> {
     if out_delim == b'"' {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -702,7 +756,8 @@ fn write_delimited_normal<W: Write>(
         ));
     }
     let cols = match scope {
-        ExportScope::RectBlock { c1, c2, .. } => {
+        ExportScope::RectBlock { c1, c2, .. }
+        | ExportScope::FrontMatterOnly { c1, c2, .. } => {
             &view.col_order[resolve_inclusive_range(c1, c2, view.col_order.len())]
         }
         ExportScope::AllVisible | ExportScope::RowRange(_, _) | ExportScope::Bookmarked => {
@@ -710,21 +765,46 @@ fn write_delimited_normal<W: Write>(
         }
     };
     let protect_hash = table.bio_format() == BioFormat::Standard;
-    let wrote_metadata = if preserve_metadata && protect_hash && scope == ExportScope::AllVisible {
-        let body_width = if table.headers().is_some() || !view.row_indices.is_empty() {
-            cols.len()
+    let should_write_meta = match scope {
+        ExportScope::FrontMatterOnly { include_meta, .. } => include_meta,
+        ExportScope::AllVisible => protect_hash && metadata != MetadataWrite::None,
+        ExportScope::RowRange(_, _) | ExportScope::RectBlock { .. } | ExportScope::Bookmarked => {
+            metadata == MetadataWrite::ForceInclude
+        }
+    };
+    let should_write_header = scope.includes_source_header(table, view);
+    let wrote_metadata = if should_write_meta {
+        if protect_hash {
+            let body_width = if should_write_header
+                || (!matches!(scope, ExportScope::FrontMatterOnly { .. })
+                    && !view.row_indices.is_empty())
+            {
+                cols.len()
+            } else {
+                0
+            };
+            write_standard_metadata(writer, table, out_delim, body_width)?
         } else {
-            0
-        };
-        write_standard_metadata(writer, table, out_delim, body_width)?
+            let meta = table.meta_lines();
+            for line in meta {
+                writer.write_all(line.as_bytes())?;
+                writer.write_all(b"\n")?;
+            }
+            !meta.is_empty()
+        }
     } else {
         false
     };
+    let mut receipt = WriteReceipt {
+        wrote_metadata,
+        wrote_header: should_write_header,
+        ..WriteReceipt::default()
+    };
     if cols.is_empty() {
-        return Ok(0);
+        return Ok(receipt);
     }
 
-    if table.headers().is_some() {
+    if should_write_header {
         let headers = cols.iter().map(|&c| table.col_name(c).unwrap_or(""));
         let first_quote = protection.quote_first(table.col_name(cols[0]).unwrap_or(""), cols.len(), true);
         write_delimited_row_with_first_quote(
@@ -735,6 +815,9 @@ fn write_delimited_normal<W: Write>(
             wrote_metadata,
             first_quote,
         )?;
+    }
+    if matches!(scope, ExportScope::FrontMatterOnly { .. }) {
+        return Ok(receipt);
     }
 
     let passthrough_ok = table.bio_format() != BioFormat::Sam && !table.has_quotes()
@@ -756,7 +839,7 @@ fn write_delimited_normal<W: Write>(
             && let Some(raw) = table.raw_arena_line(row_idx as usize)
         {
             let b = raw.as_bytes();
-            if (!protect_hash || !b.starts_with(b"#"))
+            if (!protect_hash || !needs_leading_quote(raw))
                 && (!protect_blank || !b.trim_ascii().is_empty())
                 && !protection.quote_first(raw, cols.len(), protect_hash)
                 && memchr::memchr3(b'"', b'\n', b'\r', b).is_none()
@@ -824,9 +907,11 @@ fn write_delimited_normal<W: Write>(
                 }
             }
         }
+        ExportScope::FrontMatterOnly { .. } => {}
     }
 
-    Ok(written)
+    receipt.rows_written = written;
+    Ok(receipt)
 }
 
 fn write_standard_metadata<W: Write>(
@@ -872,7 +957,7 @@ fn write_delimited_transposed<W: Write>(
         ExportScope::RowRange(r1, r2) | ExportScope::RectBlock { r1, r2, .. } => {
             &view.col_order[resolve_inclusive_range(r1, r2, view.col_order.len())]
         }
-        ExportScope::AllVisible | ExportScope::Bookmarked => &view.col_order[..],
+        ExportScope::AllVisible | ExportScope::Bookmarked | ExportScope::FrontMatterOnly { .. } => &view.col_order[..],
     };
     if trows.is_empty() {
         return Ok(0);
@@ -883,9 +968,10 @@ fn write_delimited_transposed<W: Write>(
         ExportScope::RectBlock { c1, c2, .. } => {
             &all_tcols[resolve_inclusive_range(c1, c2, all_tcols.len())]
         }
-        ExportScope::AllVisible | ExportScope::RowRange(_, _) | ExportScope::Bookmarked => {
-            &all_tcols[..]
-        }
+        ExportScope::AllVisible
+        | ExportScope::RowRange(_, _)
+        | ExportScope::Bookmarked
+        | ExportScope::FrontMatterOnly { .. } => &all_tcols[..],
     };
     if tcols.is_empty() {
         return Ok(0);
@@ -984,12 +1070,18 @@ where
     writer.write_all(b"\n")
 }
 
+// A literal U+FEFF exposed by a projection would be stripped as a file BOM.
+// Use the same rule for raw passthrough and re-encoded fields.
+fn needs_leading_quote(field: &str) -> bool {
+    field.starts_with(['#', '\u{feff}'])
+}
+
 fn write_delimited_field<W: Write>(
     writer: &mut W, field: &str, delim: u8, protect_hash: bool, protect_blank: bool, force_quote: bool,
 ) -> std::io::Result<()> {
     let bytes = field.as_bytes();
     // A projected or reclassified record can legitimately begin with a comment marker.
-    let needs_quote = force_quote || (protect_hash && bytes.starts_with(b"#"))
+    let needs_quote = force_quote || (protect_hash && needs_leading_quote(field))
         || (protect_blank && bytes.trim_ascii().is_empty())
         || memchr::memchr3(delim, b'"', b'\n', bytes).is_some()
         || memchr::memchr(b'\r', bytes).is_some();
@@ -1074,7 +1166,8 @@ fn write_pretty_normal<W: Write>(
     style: PrettyStyle,
 ) -> std::io::Result<usize> {
     let cols = match scope {
-        ExportScope::RectBlock { c1, c2, .. } => {
+        ExportScope::RectBlock { c1, c2, .. }
+        | ExportScope::FrontMatterOnly { c1, c2, .. } => {
             &view.col_order[resolve_inclusive_range(c1, c2, view.col_order.len())]
         }
         ExportScope::AllVisible | ExportScope::RowRange(_, _) | ExportScope::Bookmarked => {
@@ -1098,9 +1191,10 @@ fn write_pretty_normal<W: Write>(
                 .filter(|r| view.bookmarked_rows.contains(r))
                 .collect(),
         ),
+        ExportScope::FrontMatterOnly { .. } => Cow::Borrowed(&[]),
     };
 
-    let has_native_header = table.headers().is_some();
+    let has_native_header = scope.includes_source_header(table, view);
     if !has_native_header && selected_rows.is_empty() {
         return Ok(0);
     }
@@ -1199,7 +1293,7 @@ fn write_pretty_transposed<W: Write>(
         ExportScope::RowRange(r1, r2) | ExportScope::RectBlock { r1, r2, .. } => {
             &view.col_order[resolve_inclusive_range(r1, r2, view.col_order.len())]
         }
-        ExportScope::AllVisible | ExportScope::Bookmarked => &view.col_order[..],
+        ExportScope::AllVisible | ExportScope::Bookmarked | ExportScope::FrontMatterOnly { .. } => &view.col_order[..],
     };
     if trows.is_empty() {
         return Ok(0);
@@ -1209,9 +1303,10 @@ fn write_pretty_transposed<W: Write>(
         ExportScope::RectBlock { c1, c2, .. } => {
             &all_tcols[resolve_inclusive_range(c1, c2, all_tcols.len())]
         }
-        ExportScope::AllVisible | ExportScope::RowRange(_, _) | ExportScope::Bookmarked => {
-            &all_tcols[..]
-        }
+        ExportScope::AllVisible
+        | ExportScope::RowRange(_, _)
+        | ExportScope::Bookmarked
+        | ExportScope::FrontMatterOnly { .. } => &all_tcols[..],
     };
     if tcols.is_empty() {
         return Ok(0);
@@ -1525,6 +1620,32 @@ mod tests {
             String::from_utf8(tsv_out).unwrap(),
             "h1\th2\th3\nplain\thas,comma\t\"say \"\"hi\"\"\"\n\"multi\nline\"\t\t\n"
         );
+    }
+
+    #[test]
+    fn leading_bom_in_a_field_survives_projection_and_reopening() {
+        for (raw, has_header, skip) in [
+            ("\"\u{feff}id\"\tlabel\n1\tA\n", true, 0),
+            ("\"\u{feff}123\"\nsecond\n", false, 0),
+            ("first\t1\n\u{feff}#literal\t2\nlast\t3\n", false, 1),
+        ] {
+            let opts = LoadOptions { has_header, ..Default::default() };
+            let table = DataTable::from_reader(raw.as_bytes(), false, opts).unwrap();
+            let view = TableView::initial(&table);
+            let scope = if skip == 0 {
+                ExportScope::AllVisible
+            } else {
+                ExportScope::RowRange(skip, table.num_rows() - 1)
+            };
+            let mut bytes = Vec::new();
+            write_delimited(&mut bytes, &table, &view, scope, b'\t').unwrap();
+            let reopened = DataTable::from_reader(bytes.as_slice(), false, opts).unwrap();
+            assert_eq!(reopened.headers(), table.headers());
+            assert_eq!(reopened.num_rows(), table.num_rows() - skip);
+            for row in 0..reopened.num_rows() {
+                assert_eq!(reopened.row_cells(row), table.row_cells(row + skip));
+            }
+        }
     }
 
     #[test]
@@ -1955,6 +2076,38 @@ mod tests {
         let out = String::from_utf8(md).unwrap();
         let first_line = out.lines().next().unwrap();
         assert_eq!(first_line, r"| col_1 | ID | Name | a\|b |");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_preserves_symlink_chains_even_when_the_destination_does_not_exist() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("export.tsv");
+        let folder = dir.path().join("output");
+        std::fs::create_dir(&folder).unwrap();
+        let intermediate = folder.join("latest.tsv");
+        let file = folder.join("result.tsv");
+        symlink("output/latest.tsv", &link).unwrap();
+        symlink("result.tsv", &intermediate).unwrap();
+        for before in [None, Some("previous\n")] {
+            if let Some(text) = before {
+                std::fs::write(&file, text).unwrap();
+            }
+            let err = commit_file_atomically(&link, OverwritePolicy::Replace, |mut writer| {
+                writer.write_all(b"partial")?;
+                Err(io::Error::other("simulated disk full"))
+            }).unwrap_err();
+            assert!(err.to_string().contains("simulated disk full"));
+            assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), before);
+            commit_file_atomically(&link, OverwritePolicy::Replace, |mut writer| {
+                writer.write_all(b"complete\n")?;
+                Ok(1)
+            }).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "complete\n");
+            assert!(link.is_symlink() && intermediate.is_symlink());
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        }
     }
 
     #[test]

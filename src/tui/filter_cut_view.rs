@@ -16,33 +16,6 @@ use crate::tui::widgets::{
 };
 use crate::tui::{App, next_char_boundary};
 
-fn push_filter_source(
-    spans: &mut Vec<Span<'_>>,
-    expr: &str,
-    range: std::ops::Range<usize>,
-    error_pos: Option<usize>,
-    style: Style,
-    error_color: ratatui::style::Color,
-) {
-    if range.is_empty() {
-        return;
-    }
-    if let Some(pos) = error_pos.filter(|&pos| range.contains(&pos) && expr.is_char_boundary(pos)) {
-        let end = next_char_boundary(expr, pos);
-        for (text, style) in [
-            (&expr[range.start..pos], style),
-            (&expr[pos..end], style.fg(error_color).add_modifier(Modifier::UNDERLINED)),
-            (&expr[end..range.end], style),
-        ] {
-            if !text.is_empty() {
-                spans.push(Span::styled(sanitize_single_line(text).into_owned(), style));
-            }
-        }
-    } else {
-        spans.push(Span::styled(sanitize_single_line(&expr[range]).into_owned(), style));
-    }
-}
-
 pub(crate) fn draw_filter_modal(frame: &mut Frame, area: Rect, fm: &FilterModalState, theme: Theme) {
     let modal = centered_rect(84, 78, area);
     frame.render_widget(Clear, modal);
@@ -94,7 +67,7 @@ pub(crate) fn draw_filter_modal(frame: &mut Frame, area: Rect, fm: &FilterModalS
         let mut lines = Vec::new();
         for (idx, rule) in fm.rules.iter().enumerate().skip(start).take(vp) {
             let is_cur = idx == fm.cursor;
-            let chk = if rule.enabled { "[x]" } else { "[ ]" };
+            let chk = if fm.suspended.get(idx).is_some() { "[!]" } else if rule.enabled { "[x]" } else { "[ ]" };
             let dd = if rule.is_drilldown { "[D] " } else { "" };
             let show_and = rule.enabled && enabled_seen_before > 0;
             if rule.enabled {
@@ -131,9 +104,9 @@ pub(crate) fn draw_filter_modal(frame: &mut Frame, area: Rect, fm: &FilterModalS
                 theme.fg_muted
             };
             let avail_w = (rules_area.width as usize).saturating_sub(prefix_w);
-            let error_pos = fm.error_byte_pos.filter(|_| fm.error_rule_idx == Some(idx));
+            let error = fm.error_span.as_ref().filter(|_| fm.error_rule_idx == Some(idx));
             let push_source = |spans: &mut Vec<Span<'_>>, range, style| {
-                push_filter_source(spans, &rule.expr, range, error_pos, style, theme.accent_red);
+                super::widgets::push_input(spans, &rule.expr, range, error, style, theme);
             };
 
             if is_cur && fm.edit_mode == FilterEditMode::Insert {
@@ -451,12 +424,16 @@ pub(crate) fn draw_filter_modal(frame: &mut Frame, area: Rect, fm: &FilterModalS
             }
             Line::from(spans)
         }
-        Err(_) if let Some(hint) = live_input_hint && fm.error_rule_idx == Some(fm.cursor) => {
+        Err(_) if let Some(hint) = live_input_hint && fm.error_rule_idx == Some(fm.cursor) && fm.error_span.is_none() => {
             Line::from(Span::styled(hint, Style::default().fg(theme.accent_cyan)))
+        }
+        Err(_) if fm.error_span.is_none() && fm.edit_mode == FilterEditMode::Insert
+            && fm.error_rule_idx == Some(fm.cursor) && fm.status_msg.is_none() => {
+            Line::styled("Continue typing the expression…", Style::default().fg(theme.fg_muted))
         }
         Err(err) => {
             let column = fm.error_rule_idx.and_then(|idx| fm.rules.get(idx))
-                .and_then(|rule| rule.expr.get(..fm.error_byte_pos?))
+                .and_then(|rule| rule.expr.get(..fm.error_span.as_ref()?.start))
                 .map(|prefix| {
                     let column = sanitize_single_line(prefix).width() + 1;
                     match fm.error_rule_idx {
@@ -478,6 +455,8 @@ pub(crate) fn draw_filter_modal(frame: &mut Frame, area: Rect, fm: &FilterModalS
             sanitize_single_line(msg).into_owned(),
             Style::default().fg(theme.accent_red),
         )
+    } else if fm.suspended.get(fm.cursor).is_some() && fm.edit_mode == FilterEditMode::Normal {
+        Span::styled("[!] Restore the field or press S to replace this rule", Style::default().fg(theme.accent_yellow))
     } else if fm.pending_insert_ctrl_r {
         Span::styled(
             "[^r] Press Ctrl+w:insert current col  or  \":paste yanked rule",
@@ -1140,7 +1119,11 @@ fn draw_cut_checklist(
         }
         let visible_spec = sanitize_single_line(&cut.spec_input[win_start..win_end]).into_owned();
         let used_w = prefix_w + usize::from(has_left) + UnicodeWidthStr::width(visible_spec.as_str());
-        spans.push(Span::styled(visible_spec, spec_bg.fg(theme.fg_primary)));
+        let preview = ex::diagnostic::cut_preview(app, cut.spec_input.trim());
+        let input_style = if preview.is_err() {
+            spec_bg.fg(theme.accent_red).add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+        } else { spec_bg.fg(theme.fg_primary) };
+        spans.push(Span::styled(visible_spec, input_style));
         if has_right {
             spans.push(Span::styled("›", spec_bg.fg(theme.accent_yellow)));
         } else if let Some(ref g) = spec_ghost {
@@ -1165,9 +1148,14 @@ fn draw_cut_checklist(
         if spec_area.height >= 2 {
             let mut strip_spans: Vec<Span<'static>> = Vec::new();
             let trimmed = cut.spec_input.trim();
-            if !trimmed.is_empty() {
-                match ex::preview_cut_spec_col_count(app, trimmed) {
-                    Ok(ncols) => {
+            if let Err(error) = &preview {
+                strip_spans.push(Span::styled(
+                    format!("✗ {}  ", sanitize_single_line(error)),
+                    Style::default().fg(theme.accent_red),
+                ));
+            } else if !trimmed.is_empty() {
+                match preview {
+                    Ok(Some(ncols)) => {
                         strip_spans.push(Span::styled(
                             format!(" → {ncols} cols "),
                             Style::default()
@@ -1176,7 +1164,7 @@ fn draw_cut_checklist(
                         ));
                         strip_spans.push(Span::styled("│ ", Style::default().fg(theme.fg_muted)));
                     }
-                    Err(_) => {
+                    _ => {
                         strip_spans.push(Span::styled(
                             " … │ ",
                             Style::default().fg(theme.fg_muted),

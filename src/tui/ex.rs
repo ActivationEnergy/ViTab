@@ -1,3 +1,5 @@
+pub(super) mod paths;
+pub(super) mod diagnostic;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +12,10 @@ use crate::ops::{
     PipelineOp, SortKey, TableView, apply_cut, apply_unpack_detailed, clean_empty_columns,
     format_clean_report, invert_cut_spec, parse_cut_spec, parse_sort_spec,
 };
-use crate::summary::{AggFn, GroupAggSpec};
+use crate::analysis::{
+    parse_group_aggs, resolve_column as resolve_ex_col, split_arguments as split_unpack_args,
+    unknown_col_msg,
+};
 use crate::table::DataTable;
 use crate::tui::{App, AppAction, CommandState, build_search_filter_expr};
 use crate::writer::{ExportScope, PrettyStyle, write_pretty_scope};
@@ -24,6 +29,21 @@ pub struct CommandSpec {
 }
 
 const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "Explore",
+        aliases: &["Ex", "explore", "ex"],
+        desc: "Browse the current directory or ZIP archive",
+    },
+    CommandSpec {
+        name: "edit",
+        aliases: &["e"],
+        desc: "Open a file, directory or ZIP archive",
+    },
+    CommandSpec {
+        name: "diffself",
+        aliases: &[],
+        desc: "Review changes since the last save or :diffself opened",
+    },
     CommandSpec {
         name: "vi",
         aliases: &["vim"],
@@ -87,7 +107,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "clear",
         aliases: &["nf", "nofilter", "unfilter"],
-        desc: "Clear all active filter rules (undoable with u)",
+        desc: "Clear editable filter rules (fixed steps remain)",
     },
     CommandSpec {
         name: "cut",
@@ -122,7 +142,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "unpack",
         aliases: &["kv"],
-        desc: "Unpack KV column into columns (e.g. :unpack +attributes:gene,Name or :unpack -s ,: +Dbxref:GeneID)",
+        desc: "Unpack visible keys (e.g. :unpack +attributes:* or :unpack +attributes:gene,Name)",
     },
     CommandSpec {
         name: "nohlsearch",
@@ -135,13 +155,43 @@ const COMMANDS: &[CommandSpec] = &[
         desc: "Open summary statistics modal",
     },
     CommandSpec {
+        name: "addcol",
+        aliases: &[],
+        desc: "Append a new column, e.g. :addcol grade = upper(trim($group))",
+    },
+    CommandSpec {
+        name: "addcol!",
+        aliases: &[],
+        desc: "In gm, include filtered parent rows when adding a new column",
+    },
+    CommandSpec {
+        name: "mutate",
+        aliases: &[],
+        desc: "Preview updates, e.g. :mutate group = upper(trim(value()))",
+    },
+    CommandSpec {
+        name: "dedup",
+        aliases: &[],
+        desc: "Keep the first visible row per exact key, e.g. :dedup id,batch",
+    },
+    CommandSpec {
+        name: "crosstab",
+        aliases: &[],
+        desc: "Count by two columns, e.g. :crosstab group status",
+    },
+    CommandSpec {
         name: "group",
         aliases: &["grp"],
         desc: "Group rows by column with optional numeric aggregations",
     },
     CommandSpec {
         name: "diffsplit",
-        aliases: &["vertical diffsplit"],
+        aliases: &[
+            "vertical diffsplit",
+            "vert diffsplit",
+            "horizontal diffsplit",
+            "hor diffsplit",
+        ],
         desc: "Compare two tables in synchronized panes. Optional --key COLUMN.",
     },
     CommandSpec {
@@ -163,6 +213,16 @@ const COMMANDS: &[CommandSpec] = &[
         name: "diffcolumns",
         aliases: &[],
         desc: "Inspect paired columns and column changes",
+    },
+    CommandSpec {
+        name: "marked",
+        aliases: &[],
+        desc: "Review a snapshot of the bookmarked records (gm)",
+    },
+    CommandSpec {
+        name: "refresh",
+        aliases: &[],
+        desc: "Recompute the view and remove unmarked rows from gm (gr)",
     },
     CommandSpec {
         name: "cmp",
@@ -197,12 +257,12 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "pin",
         aliases: &[],
-        desc: "Pin first N columns",
+        desc: "Pin the first N columns or through the cursor (Shift+Space or g Space to toggle)",
     },
     CommandSpec {
         name: "unpin",
         aliases: &[],
-        desc: "Unpin all pinned columns",
+        desc: "Unpin N columns from the right of the pinned area, or all if omitted",
     },
     CommandSpec {
         name: "set",
@@ -340,8 +400,15 @@ pub(super) fn history_input(raw: &str) -> std::borrow::Cow<'_, str> {
 pub fn execute_ex_command(app: &mut App, input: &str) -> Result<AppAction, String> {
     let leading = input.trim_start().trim_start_matches(':').trim_start();
     if let Some((range, body)) = substitution_command(leading) {
+        // A failed address, malformed expression or aborted confirmation must
+        // not replay a previous deletion. Only a completed count is a query.
+        let previous = app.last_table_edit.take();
         let scope = range.map(|range| resolve_substitute_range(app, range)).transpose()?;
-        super::substitute::execute(app, body, scope)?;
+        if matches!(super::substitute::execute(app, body, scope)?, super::substitute::Execution::Counted)
+            && range != Some("'<,'>")
+        {
+            app.last_table_edit = previous;
+        }
         return Ok(AppAction::Continue);
     }
     let raw = leading.trim_end();
@@ -356,7 +423,7 @@ pub fn execute_ex_command(app: &mut App, input: &str) -> Result<AppAction, Strin
         return jump_to_last_row(app);
     }
     if raw.starts_with('$') && !raw.starts_with("$,") {
-        return dispatch_command(app, "filter", false, raw, None);
+        return dispatch_command(app, "filter", false, raw, None, false);
     }
     if raw == "." {
         return Ok(AppAction::Continue);
@@ -369,14 +436,22 @@ pub fn execute_ex_command(app: &mut App, input: &str) -> Result<AppAction, Strin
     }
 
     let (range_prefix, rest) = split_range_syntax(raw);
+    let is_visual_range = range_prefix == Some("'<,'>");
+    let rest = rest.trim_start();
+    let (cmd_name, bang, args) = split_command_and_args(rest);
+    // Resolve the verb first: a bad range can fail before dispatch. Keep live
+    // diagnostics, command completion, searches and view-only actions read-only.
+    if matches!(cmd_name, "vi" | "vim" | "mutate" | "addcol" | "dedup" | "unpack" | "kv") {
+        app.last_table_edit = None;
+    }
     let scope = match range_prefix {
         Some(rp) => Some(resolve_range(app, rp)?),
         None => None,
     };
 
-    let rest = rest.trim_start();
     if rest.is_empty() {
         if let Some(ExportScope::RowRange(r1, _)) = scope {
+            app.table_focus = super::TableFocus::Data;
             app.cursor.0 = r1;
             app.clamp_cursor_and_scroll();
         }
@@ -388,8 +463,7 @@ pub fn execute_ex_command(app: &mut App, input: &str) -> Result<AppAction, Strin
         reject_range(scope, verb)?;
     }
 
-    let (cmd_name, bang, args) = split_command_and_args(rest);
-    dispatch_command(app, cmd_name, bang, args, scope)
+    dispatch_command(app, cmd_name, bang, args, scope, is_visual_range)
 }
 
 fn check_vim_grep_suffix(body: &str, exclude: bool) -> Result<(), String> {
@@ -484,6 +558,7 @@ fn jump_to_row_1based(app: &mut App, raw: &str) -> Result<AppAction, String> {
     if vis_rows == 0 {
         return Err("Table has no visible rows".to_string());
     }
+    app.table_focus = super::TableFocus::Data;
     app.cursor.0 = n.saturating_sub(1).min(vis_rows - 1);
     app.clamp_cursor_and_scroll();
     app.status_msg = None;
@@ -495,6 +570,7 @@ fn jump_to_last_row(app: &mut App) -> Result<AppAction, String> {
     if vis_rows == 0 {
         return Err("Table has no visible rows".to_string());
     }
+    app.table_focus = super::TableFocus::Data;
     app.cursor.0 = vis_rows - 1;
     app.clamp_cursor_and_scroll();
     app.status_msg = None;
@@ -552,9 +628,12 @@ fn scan_substitute_addr(input: &str) -> Option<usize> {
 fn resolve_substitute_range(app: &App, range: &str) -> Result<ExportScope, String> {
     match range {
         "%" => return Ok(ExportScope::AllVisible),
-        "'<,'>" => return app.current_visual_export_scope()
-            .or_else(|| app.last_visual_export_scope())
-            .ok_or_else(|| "No visual selection for this view. Select the cells or rows again".into()),
+        "'<,'>" => {
+            app.require_visual_data()?;
+            return app.current_visual_export_scope()
+                .or_else(|| app.last_visual_export_scope())
+                .ok_or_else(|| "No visual selection for this view. Select the cells or rows again".into());
+        }
         _ => {}
     }
     let (count, _) = app.visible_dims();
@@ -648,6 +727,9 @@ fn resolve_range(app: &App, range: &str) -> Result<ExportScope, String> {
         return Err("Table has no visible rows".to_string());
     }
 
+    if app.table_focus != super::TableFocus::Data && range.split(',').any(|addr| addr == ".") {
+        return Err("Move to a data row before using a relative address".into());
+    }
     if let Some((a, b)) = range.split_once(',') {
         let r1 = resolve_addr(a, vis_rows, app.cursor.0)?;
         let r2_raw = resolve_addr(b, vis_rows, app.cursor.0)?;
@@ -728,26 +810,85 @@ fn reject_trailing_args(args: &str, cmd: &str) -> Result<(), String> {
     }
 }
 
+pub(super) fn resolve_ex_path(path: &str) -> Result<PathBuf, String> {
+    if let Some(rest) = paths::home_suffix(path) {
+        return std::env::home_dir()
+            .map(|home| home.join(rest))
+            .ok_or_else(|| "Home directory unavailable · enter an absolute path".into());
+    }
+    Ok(path.into())
+}
+
+fn requires_data_selection(cmd: &str, args: &str) -> bool {
+    matches!(cmd, "vi" | "vim" | "mutate")
+        || (cmd == "bed" && matches!(args.split_whitespace().next(), Some("merge" | "extend")))
+}
+
 fn dispatch_command(
     app: &mut App,
     cmd: &str,
     bang: bool,
     args: &str,
     range: Option<ExportScope>,
+    is_visual_range: bool,
 ) -> Result<AppAction, String> {
+    if is_visual_range && requires_data_selection(cmd, args) {
+        app.require_visual_data()?;
+    }
     match cmd {
+        "Explore" | "Ex" | "explore" | "ex" | "edit" | "e" => {
+            reject_range(range, cmd)?;
+            reject_bang(bang, cmd)?;
+            let path = parse_path_arg(args)?;
+            if matches!(cmd, "edit" | "e") && let Some(path) = path {
+                app.open_linked_path(path)?;
+            } else {
+                app.explore(path)?;
+            }
+            Ok(AppAction::Continue)
+        }
+        "diffself" => {
+            reject_range(range, cmd)?;
+            reject_bang(bang, cmd)?;
+            app.start_review(args)?;
+            Ok(AppAction::Continue)
+        }
         "vi" | "vim" => {
             reject_bang(bang, cmd)?;
+            if range.is_none() && matches!(args.trim(), "--cell" | "--insert") {
+                if super::editor::needs_mapping(app) {
+                    return Err("Projected data needs stable positions · use F2 for mapped fields or o to insert".into());
+                }
+                let scope = if args.trim() == "--cell" {
+                    let (row, col) = app.edit_anchor()?;
+                    app.editable_column(app.view().col_order[col])?;
+                    super::VimScope::CompareEdit { row, col }
+                } else {
+                    if app.excel_meta.is_some() {
+                        return Err("Use o or O to add worksheet rows directly in ViTab".into());
+                    }
+                    let (at, _, _) = app.row_insert_anchor(false)?;
+                    super::VimScope::CompareInsert { at }
+                };
+                return Ok(AppAction::EditInVim { scope, line: None });
+            }
             super::editor::check_buffer(app)?;
-            let (scope, line) = super::editor::parse_args(args, range)?;
+            let (mut scope, line) = super::editor::parse_args(args, range)?;
+            if matches!(range, None | Some(ExportScope::AllVisible))
+                && !args.split_whitespace().any(|arg| arg.starts_with("--"))
+            {
+                scope = super::editor::default_scope(app)?;
+            } else if let super::VimScope::Selection(sel) = scope {
+                scope = super::editor::selection_scope(app, sel)?;
+            }
             Ok(AppAction::EditInVim { scope, line })
         }
         "w" | "write" => {
-            execute_write(app, range, args, bang, false)?;
+            execute_write(app, range, is_visual_range, args, bang, false)?;
             Ok(AppAction::Continue)
         }
         "saveas" | "sav" => {
-            execute_saveas(app, range, args, bang)?;
+            execute_saveas(app, range, is_visual_range, args, bang)?;
             Ok(AppAction::Continue)
         }
         "mw" => {
@@ -759,14 +900,22 @@ fn dispatch_command(
             if app.history.has_unsaved_export() && range.is_some_and(|s| s != ExportScope::AllVisible) {
                 return Err("Unsaved view changes. Use :wq <file> to export the full view, or :w <file> to export just the range.".into());
             }
-            execute_write(app, range, args, bang, true)?;
+            execute_write(app, range, is_visual_range, args, bang, true)?;
             Ok(AppAction::Quit)
         }
         "q" | "quit" | "qa" | "qall" | "quitall" => {
             reject_range(range, cmd)?;
             reject_trailing_args(args, cmd)?;
-            if app.comparison_member && matches!(cmd, "qa" | "qall" | "quitall") {
-                return Ok(AppAction::QuitAll { force: bang });
+            if matches!(cmd, "qa" | "qall" | "quitall") {
+                if app.comparison_member {
+                    return Ok(AppAction::QuitAll { force: bang });
+                }
+                if !app.files.is_empty() {
+                    if !bang && (app.history.has_unsaved_export() || app.files.has_unsaved()) {
+                        return Err("Unsaved changes in an open table. Save first or use :qa! to discard all.".into());
+                    }
+                    return Ok(AppAction::QuitAll { force: bang });
+                }
             }
             if !bang && app.history.has_unsaved_export() {
                 return Err("Unsaved view changes. Use :w <file> to export or :q! to discard.".into());
@@ -809,10 +958,9 @@ fn dispatch_command(
                 .any(|op| !matches!(op, crate::ops::PipelineOp::Transpose));
             if app.view().filter_rules.is_empty() {
                 app.status_msg = Some(if has_fixed_prefix {
-                    "No editable filters to clear (fixed prefix steps still active; press u to undo)"
-                        .to_string()
+                    "No editable filters to clear (fixed prefix steps still active)".into()
                 } else {
-                    "Cleared all filters (u to undo)".to_string()
+                    "No editable filters to clear".into()
                 });
                 return Ok(AppAction::Continue);
             }
@@ -887,6 +1035,30 @@ fn dispatch_command(
             execute_group(app, args)?;
             Ok(AppAction::Continue)
         }
+        _ if let Some(kind) = crate::analysis::Operation::from_name(cmd) => {
+            reject_range(range, cmd)?;
+            if kind != crate::analysis::Operation::AddColumn || app.view().marked_parent.is_none() {
+                reject_bang(bang, cmd)?;
+            }
+            super::analysis::execute(app, kind, args, bang)?;
+            Ok(AppAction::Continue)
+        }
+        "mutate" => {
+            reject_bang(bang, cmd)?;
+            super::analysis::preview(app, args, range)?;
+            Ok(AppAction::Continue)
+        }
+        "marked" | "refresh" => {
+            reject_range(range, cmd)?;
+            reject_bang(bang, cmd)?;
+            reject_trailing_args(args, cmd)?;
+            if cmd == "marked" {
+                app.open_marked_rows()?;
+            } else {
+                app.refresh_view()?;
+            }
+            Ok(AppAction::Continue)
+        }
         "cmp" | "compare" => {
             reject_range(range, cmd)?;
             reject_bang(bang, cmd)?;
@@ -895,7 +1067,7 @@ fn dispatch_command(
             Ok(AppAction::Continue)
         }
         "tomd" => {
-            execute_tomd(app, range, args, bang)?;
+            execute_tomd(app, range, args, bang, is_visual_range)?;
             Ok(AppAction::Continue)
         }
         "sort" => {
@@ -918,20 +1090,26 @@ fn dispatch_command(
             });
             Ok(AppAction::Continue)
         }
-        "pin" => {
+        "pin" | "unpin" => {
             reject_range(range, cmd)?;
             reject_bang(bang, cmd)?;
-            execute_pin(app, args)?;
-            Ok(AppAction::Continue)
-        }
-        "unpin" => {
-            reject_range(range, cmd)?;
-            reject_bang(bang, cmd)?;
-            reject_trailing_args(args, cmd)?;
-            let mut next = app.view().clone();
-            next.pinned_cols = 0;
-            app.push_view(next);
-            app.status_msg = Some("Unpinned columns".to_string());
+            let count = if args.trim().is_empty() {
+                None
+            } else {
+                Some(args.trim().parse::<usize>().map_err(|_| {
+                    format!("Invalid {cmd} count '{}' (expected a non-negative integer)", args.trim())
+                })?)
+            };
+            let n = if cmd == "unpin" {
+                count.map_or(0, |n| app.view().visible_pins(app.table.headers().is_some()).saturating_sub(n))
+            } else {
+                count.map_or_else(|| pin_boundary(app), |n| n.min(app.visible_dims().1))
+            };
+            if cmd == "unpin" && count == Some(0) {
+                app.status_msg = Some("No columns released".into());
+            } else {
+                set_pinned_columns(app, n);
+            }
             Ok(AppAction::Continue)
         }
         "diffsplit" | "vertical" | "vert" | "horizontal" | "hor" => {
@@ -955,6 +1133,17 @@ fn dispatch_command(
             let [path] = path.as_slice() else {
                 return Err("Use :diffsplit <file> [--key column]".into());
             };
+            let resolved = resolve_ex_path(path.to_str().ok_or("Invalid comparison path")?)?;
+            let path = &resolved;
+            if app.files.protects(path)
+                || app
+                    .protected_output_paths()
+                    .any(|p| crate::writer::is_same_path(p, path))
+            {
+                return Err(
+                    "That file is already open or used as a save target in this session".into(),
+                );
+            }
             let explicit_delimiter = config.explicit_delimiter || app.explicit_delimiter;
             let (table, excel_meta) = crate::file_diff::load_diff_input(path, config.load, explicit_delimiter)?;
             let mut other = App::new(table, Some(path.clone()), None);
@@ -1003,26 +1192,18 @@ fn dispatch_command(
             app.open_help_modal();
             Ok(AppAction::Continue)
         }
-        _ => {
-            let mut all_cmds: Vec<&str> = Vec::new();
-            for spec in COMMANDS {
-                all_cmds.push(spec.name);
-                for &alias in spec.aliases {
-                    if !alias.ends_with('!') {
-                        all_cmds.push(alias);
-                    }
-                }
-            }
-            if let Some(sugg) = crate::did_you_mean(cmd, all_cmds) {
-                Err(format!(
-                    "Unknown command: {cmd} — did you mean ':{sugg}'? (type :help for all commands)"
-                ))
-            } else {
-                Err(format!(
-                    "Unknown command: {cmd} (type :help for all commands)"
-                ))
-            }
-        }
+        _ => Err(unknown_command(cmd)),
+    }
+}
+
+fn unknown_command(cmd: &str) -> String {
+    let names = COMMANDS.iter().flat_map(|spec| {
+        std::iter::once(spec.name).chain(spec.aliases.iter().copied().filter(|alias| !alias.ends_with('!')))
+    });
+    if let Some(sugg) = crate::did_you_mean(cmd, names) {
+        format!("Unknown command: {cmd} — did you mean ':{sugg}'? (type :help for all commands)")
+    } else {
+        format!("Unknown command: {cmd} (type :help for all commands)")
     }
 }
 
@@ -1042,12 +1223,24 @@ pub(super) fn check_write_target_policy(
     allow_save_target: bool,
     allow_xlsx: bool,
 ) -> Result<crate::writer::OverwritePolicy, String> {
-    if app.comparison_peer_path.as_deref().is_some_and(|peer| crate::writer::is_same_path(target, peer))
-        && !app.source_path.as_deref().is_some_and(|source| crate::writer::is_same_path(target, source))
+    if app.member.is_some() && app.source_path.as_deref()
+        .is_some_and(|source| crate::writer::is_same_path(target, source))
     {
-        return Err("The other pane is using that source file. Save from its own pane.".into());
+        return Err("ZIP archives are read-only. Use :saveas copy.tsv to save separately.".into());
+    }
+    if app.files.protects(target) {
+        return Err("Another open table is using that path. Save from its own table.".into());
+    }
+    if app.comparison_peer_path.as_deref().is_some_and(|peer| crate::writer::is_same_path(target, peer))
+    {
+        return Err("The other pane is using that source file. Save to a different path.".into());
     }
     crate::writer::check_supported_output_compression(target).map_err(|e| e.to_string())?;
+    if app.excel_meta.is_some()
+        && app.source_path.as_deref().is_some_and(|source| crate::writer::is_same_path(target, source))
+    {
+        return Err("Keep the original workbook. Use :w! copy.xlsx for a data-only sheet or :w view.tsv".into());
+    }
     if crate::excel::is_legacy_excel_path(target) {
         return Err(
             "Writing legacy Excel formats (.xlsm/.xls/.xlsb/.ods) is not supported — use :w! <file.xlsx> or :w <file.tsv>"
@@ -1073,7 +1266,20 @@ pub(super) fn check_write_target_policy(
         app.source_bio_format,
         target,
     )?;
-    if !bang
+    // Atomic writes follow symlinks, while the encoder uses the supplied
+    // filename. Never let a different suffix corrupt a known gzip copy.
+    let gzip = |path: &Path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    if app.source_path.as_deref().into_iter().chain(app.protected_output_paths())
+        .any(|known| gzip(known) != gzip(target) && crate::writer::is_same_path(known, target))
+    {
+        return Err("Compression differs from the open or saved path. Use its original filename.".into());
+    }
+    let is_existing_save_target = allow_save_target
+        && app.save_target.as_deref().is_some_and(|st| crate::writer::is_same_path(target, st));
+    let editing_saved_copy = is_existing_save_target && app.save_target.as_deref()
+        .zip(app.source_path.as_deref())
+        .is_some_and(|(saved, source)| crate::writer::is_same_path(saved, source));
+    if !bang && !editing_saved_copy
         && app
             .source_path
             .as_deref()
@@ -1084,11 +1290,6 @@ pub(super) fn check_write_target_policy(
             target.display()
         ));
     }
-    let is_existing_save_target = allow_save_target
-        && app
-            .save_target
-            .as_deref()
-            .is_some_and(|st| crate::writer::is_same_path(target, st));
     if !bang && target.exists() && !is_existing_save_target {
         return Err(format!(
             "File exists: {} (use :{cmd_name}! {} to overwrite)",
@@ -1131,22 +1332,58 @@ pub(crate) fn write_target_with_policy(
     cmd_name: &str,
     delimiter: Option<u8>,
 ) -> Result<String, String> {
+    write_target_with_visual(app, target, scope, bang, cmd_name, delimiter, false)
+}
+
+fn row_count(rows: usize) -> String {
+    let unit = if rows == 1 { "row" } else { "rows" };
+    format!("{rows} {unit}")
+}
+
+fn write_target_with_visual(
+    app: &mut App,
+    target: &Path,
+    scope: ExportScope,
+    bang: bool,
+    cmd_name: &str,
+    delimiter: Option<u8>,
+    is_visual_range: bool,
+) -> Result<String, String> {
     let out_delim = write_delimiter(app, target, delimiter);
     if delimiter.is_some() && out_delim.is_none() {
         return Err("Delimiter options apply to delimited text output".into());
     }
-    let is_save_target = app.save_target.as_deref()
-        .is_some_and(|path| crate::writer::is_same_path(path, target));
     let policy = check_write_target_policy(app, target, bang, cmd_name, true, true)?;
     let save_gap = edit_save_gap(app, target, scope);
     if cmd_name == "wq" && let Some(gap) = &save_gap {
         return Err(gap.clone());
     }
-    let overwrites_checkpoint = app.history.is_saved_edit_target(target);
+    let destination = super::review::ExportTarget::new(app, target);
+    let full_checkpoint = is_full_table_checkpoint(app, target, scope);
+    if destination.other_bed_result(app) && (cmd_name == "wq" || !bang) {
+        return Err("That file belongs to a different BED result. Use :saveas new.tsv or :w! separately.".into());
+    }
+    if !full_checkpoint && destination.protects_full_copy(app) && (cmd_name == "wq" || !bang) {
+        return Err("Partial view would replace a full copy. Use :w new.tsv or :w! separately to replace it.".into());
+    }
     let sheet_name = app
         .excel_meta
         .as_ref()
         .map_or("Sheet1", |m| m.active_sheet_name());
+    let metadata_write = match scope {
+        ExportScope::FrontMatterOnly { include_meta: true, .. } => {
+            crate::writer::MetadataWrite::ForceInclude
+        }
+        ExportScope::FrontMatterOnly { include_meta: false, .. } => {
+            crate::writer::MetadataWrite::None
+        }
+        ExportScope::RowRange(_, _) | ExportScope::RectBlock { .. }
+            if is_visual_range && app.visual_export_force_meta(scope) =>
+        {
+            crate::writer::MetadataWrite::ForceInclude
+        }
+        _ => crate::writer::MetadataWrite::FullTableOnly,
+    };
     let report = crate::writer::export_to_path_with_metadata(
         target,
         &app.table,
@@ -1158,80 +1395,232 @@ pub(crate) fn write_target_with_policy(
             policy,
             source_path: app.source_path.as_deref(),
             source_bio_format: app.source_bio_format,
-            source_is_excel: !bang && app.excel_meta.is_some(),
+            source_is_excel: app.excel_meta.is_some(),
             excel_sheet_name: sheet_name,
         },
-        true,
+        metadata_write,
     )
     .map_err(|e| format!("Write failed: {e}"))?;
+    app.ex_live_caches.borrow_mut().clear_io_caches();
     if cmd_name == "saveas" {
         app.save_target = Some(target.to_path_buf());
         app.save_target_delimiter = out_delim;
-    } else if is_save_target && delimiter.is_some() {
+    } else if destination.default && delimiter.is_some() {
         app.save_target_delimiter = out_delim;
     }
-    if scope == ExportScope::AllVisible && save_gap.is_none() {
-        app.history.mark_file_saved(target);
-    } else if overwrites_checkpoint {
-        app.history.invalidate_file_save();
-    }
-    let sheet_note = report.xlsx_sheet.map_or_else(String::new, |name| format!(" (sheet: {name})"));
-    let verb = if cmd_name == "saveas" { "Saved" } else { "Wrote" };
-    let row_qualifier = if scope == ExportScope::Bookmarked { " bookmarked" } else { "" };
+    destination.finish(app, target, out_delim, full_checkpoint,
+        scope == ExportScope::AllVisible && save_gap.is_none());
+    let sheet_note = report.xlsx_sheet.as_ref().map_or_else(String::new, |name| format!(" (sheet: {name})"));
+    let verb = if cmd_name == "saveas" && save_gap.is_none() { "Saved" } else { "Wrote" };
     let format_note = out_delim.map_or_else(String::new, |d| format!(" · Delimiter: {}", crate::table::delimiter_label(d)));
-    let written = format!(
-        "{verb} {}{row_qualifier} rows to {}{sheet_note}{format_note}",
-        report.rows_written, target.display()
-    );
-    Ok(if let Some(gap) = save_gap { format!("{gap} — {written}") } else { written })
+    let contents = match scope {
+        ExportScope::Bookmarked => {
+            let marks = app.bookmark_counts();
+            let unit = if marks.visible == 1 { "row" } else { "rows" };
+            let transposed = if app.view().transposed { " (transposed)" } else { "" };
+            format!("{} bookmarked {unit}{transposed}{}", marks.visible, marks.exclusions())
+        }
+        ExportScope::FrontMatterOnly { .. } => {
+            match (report.wrote_metadata, report.wrote_header) {
+                (true, true) => "metadata and header".to_string(),
+                (true, false) => "metadata".to_string(),
+                (false, true) => "header".to_string(),
+                _ => "no metadata".to_string(),
+            }
+        }
+        _ => {
+            let mut contents = row_count(report.rows_written);
+            if is_visual_range && !app.view().transposed {
+                if report.wrote_header {
+                    contents.push_str(" + header");
+                }
+                if report.wrote_metadata {
+                    contents.push_str(" + metadata");
+                }
+            }
+            contents
+        }
+    };
+    let omitted = if metadata_write == crate::writer::MetadataWrite::ForceInclude && !report.wrote_metadata {
+        " · file comments omitted"
+    } else {
+        ""
+    };
+    let written = format!("{verb} {contents}{omitted} to {}{sheet_note}{format_note}", target.display());
+    Ok(if let Some(gap) = save_gap {
+        format!("{gap} — {written}")
+    } else if app.editable_vcf_export().is_some_and(|p| crate::writer::is_same_path(p, target)) {
+        if matches!(out_delim, Some(b',' | b'\t')) {
+            format!("{written} · o/O: add a row in the exported copy")
+        } else {
+            format!("{written} · for row insertion use :saveas -t fresh.tsv")
+        }
+    } else {
+        written
+    })
+}
+
+/// Returns `true` only when the exported view represents the complete, lossless table
+/// suitable for rebasing the `:diffself` saved checkpoint.
+fn is_full_table_checkpoint(app: &App, target: &Path, scope: ExportScope) -> bool {
+    let view = app.view();
+    scope == ExportScope::AllVisible
+        && !view.transposed
+        && !crate::writer::is_markdown_path(target)
+        && !crate::excel::is_xlsx_path(target)
+        && crate::table::detect_bio_format(target) == crate::table::BioFormat::Standard
+        && view.row_indices.len() + view.removed_records.len() == app.table.num_rows()
+        && view.col_order.len() == app.table.num_cols()
+        && (view.col_order.iter().copied().eq(0..app.table.num_cols())
+            || view.col_order.iter().collect::<std::collections::HashSet<_>>().len() == app.table.num_cols())
 }
 
 /// A full ordinary delimited view can represent all edited fields, including restored values.
 fn edit_save_gap(app: &App, target: &Path, scope: ExportScope) -> Option<String> {
-    let mut required = app.history.cells_required_for_save().peekable();
-    required.peek()?;
+    if app.table.has_source_record_layout() && app.history.lost_structure_checkpoint()
+        && !is_full_table_checkpoint(app, target, scope)
+    {
+        return Some("Structure still unsaved · restore the full table and save as TSV or CSV".into());
+    }
+    let mut required = app.history.cells_required_for_save(&app.table).peekable();
+    let buffer = app.history.buffer_edits();
+    let fm_dirty = app.history.front_matter_dirty(&app.table);
+    let cross_buffer_save = app.history.saved_in_different_buffer();
+    let mut restored = app.history.restored_records(&app.table).peekable();
+    let has_cell_or_buf = buffer.is_some() || required.peek().is_some() || cross_buffer_save
+        || restored.peek().is_some();
+    if !has_cell_or_buf && fm_dirty.is_empty() {
+        return None;
+    }
+    // A data-only worksheet can carry an ordinary rename, but not a
+    // preamble or a change that removes the header used when reopening it.
+    let has_preamble = app.table.has_source_record_layout()
+        && app.table.standard_metadata_records().len() != 0;
+    let needs_delimited_only = has_cell_or_buf || fm_dirty.meta_dirty
+        || has_preamble || app.table.headers().is_none() || !fm_dirty.new_data.is_empty();
     if app.view().transposed
         || crate::writer::is_markdown_path(target)
-        || crate::excel::is_xlsx_path(target)
+        || (needs_delimited_only && crate::excel::is_xlsx_path(target))
         || crate::table::detect_bio_format(target) != crate::table::BioFormat::Standard
     {
-        return Some("Edits still unsaved. Export an ordinary TSV or CSV view to save the edited fields".into());
+        return Some(if !has_cell_or_buf {
+            "Header or metadata edits still unsaved · save the table as TSV or CSV".into()
+        } else {
+            "Edits still unsaved. Export an ordinary TSV or CSV view to save the edited fields".into()
+        });
     }
     if scope != ExportScope::AllVisible {
-        return Some("Range exported. Write the full view to save all edits".into());
+        return Some("Range omits edits · write the full view to save all edits".into());
     }
-    let required: Vec<_> = required.collect();
+    if app.view().row_indices.len() == app.table.num_rows()
+        && app.view().col_order.iter().copied().eq(0..app.table.num_cols())
+    {
+        return None;
+    }
     let start = app.table.row_layout().data_start;
-    let mut omitted_rows: std::collections::HashSet<_> = required.iter().map(|&(row, _)| row).collect();
+    let removed = &app.view().removed_records;
+    let is_removed = |record: usize| {
+        record
+            .checked_sub(start)
+            .and_then(|r| u32::try_from(r).ok())
+            .is_some_and(|id| removed.contains(&id))
+    };
+    let mut omitted_rows = std::collections::HashSet::new();
+    let mut omitted_cols = std::collections::HashSet::new();
+    omitted_cols.extend(fm_dirty.edited_header_cols.iter().copied());
+    for record in restored {
+        omitted_rows.insert(record);
+        omitted_cols.extend(0..app.table.source_record_width(record));
+    }
+    if cross_buffer_save {
+        omitted_cols.extend(0..app.table.num_cols());
+    }
+    for (record, col) in required {
+        if is_removed(record) {
+            continue;
+        }
+        omitted_rows.insert(record);
+        omitted_cols.insert(col);
+    }
+    // A rectangular export covers every edit iff it covers both axes. For a full
+    // buffer replacement, use the compact row mask instead of hashing every row.
+    let mut missing = Vec::new();
+    if cross_buffer_save {
+        missing = vec![true; app.table.num_rows()];
+        for (i, changed) in missing.iter_mut().enumerate() {
+            if is_removed(start + i) {
+                *changed = false;
+            }
+        }
+    } else if let Some((edits, offset)) = buffer {
+        // Index the union by current data row, even when a role change has
+        // exposed records preceding the original buffer's first data row.
+        missing.resize(offset.saturating_sub(start), false);
+        missing.extend_from_slice(edits.rows.get(start.saturating_sub(offset)..).unwrap_or_default());
+        let had_dirty_rows = missing.iter().any(|&dirty| dirty);
+        for (i, changed) in missing.iter_mut().enumerate() {
+            if *changed && is_removed(start + i) {
+                *changed = false;
+            }
+        }
+        let has_surviving_dirty_rows = missing.iter().any(|&dirty| dirty);
+        use crate::ops::ColumnEdit;
+        omitted_cols.extend(edits.cols.iter().take(app.table.num_cols()).enumerate()
+            .filter_map(|(col, &changed)| {
+                let required = match changed {
+                    ColumnEdit::Clean => false,
+                    ColumnEdit::Value(row) => offset + row >= start && !is_removed(offset + row),
+                    ColumnEdit::MultipleRows => !had_dirty_rows || has_surviving_dirty_rows,
+                    ColumnEdit::Structural => true,
+                };
+                required.then_some(col)
+            }));
+    }
+    if !fm_dirty.new_data.is_empty() {
+        let count = fm_dirty.new_data.len();
+        missing.resize(missing.len().max(count), false);
+        let mut width = 0;
+        for record in fm_dirty.new_data {
+            if !is_removed(record) {
+                missing[record - start] = true;
+                width = width.max(app.table.source_record_width(record));
+            }
+        }
+        omitted_cols.extend(0..width);
+    }
     for &row in app.view().row_indices.iter() {
-        omitted_rows.remove(&(start + row as usize));
-        if omitted_rows.is_empty() {
+        let record = start + row as usize;
+        omitted_rows.remove(&record);
+        if let Some(value) = missing.get_mut(row as usize) {
+            *value = false;
+        }
+        if missing.is_empty() && omitted_rows.is_empty() {
             break;
         }
     }
-    let visible_cols: std::collections::HashSet<_> = app.view().col_order.iter().copied().collect();
-    let omitted_cols = required.iter()
-        .filter_map(|&(_, col)| (!visible_cols.contains(&col)).then_some(col))
-        .collect::<std::collections::HashSet<_>>();
-    if omitted_rows.is_empty() && omitted_cols.is_empty() {
+    for col in &app.view().col_order {
+        omitted_cols.remove(col);
+    }
+    let missing_rows = omitted_rows.len() + missing.iter().enumerate()
+        .filter(|&(row, &changed)| changed && !omitted_rows.contains(&(start + row))).count();
+    if missing_rows == 0 && omitted_cols.is_empty() {
         return None;
     }
-    let omitted_cells = required.iter().filter(|(row, col)| omitted_rows.contains(row) || omitted_cols.contains(col)).count();
-    let hint = match (omitted_rows.is_empty(), omitted_cols.is_empty()) {
+    let hint = match (missing_rows == 0, omitted_cols.is_empty()) {
         (false, false) => "show the edited rows and columns first",
-        (false, true) if app.view().has_manual_row_hides => "bring back manually hidden rows with undo",
         (false, true) => "show the edited rows first (try :clear)",
         _ => "show the edited columns first (press _)",
     };
     Some(format!(
-        "Edits still unsaved ({omitted_cells} cells, {} excluded rows, {} hidden columns). {hint}",
-        omitted_rows.len(), omitted_cols.len()
+        "Edits still unsaved ({missing_rows} excluded rows, {} hidden columns). {hint}",
+        omitted_cols.len()
     ))
 }
 
 fn execute_write(
     app: &mut App,
     range: Option<ExportScope>,
+    is_visual_range: bool,
     args: &str,
     bang: bool,
     exiting: bool,
@@ -1259,7 +1648,7 @@ fn execute_write(
     };
 
     let cmd = if exiting { "wq" } else { "w" };
-    let msg = write_target_with_policy(app, &target, scope, bang, cmd, delimiter)?;
+    let msg = write_target_with_visual(app, &target, scope, bang, cmd, delimiter, is_visual_range)?;
     app.status_msg = Some(msg);
     Ok(())
 }
@@ -1267,6 +1656,7 @@ fn execute_write(
 fn execute_saveas(
     app: &mut App,
     range: Option<ExportScope>,
+    is_visual_range: bool,
     args: &str,
     bang: bool,
 ) -> Result<(), String> {
@@ -1274,7 +1664,15 @@ fn execute_saveas(
     let target = parse_path_arg(path)?
         .ok_or_else(|| "Usage: :saveas <file>".to_string())?;
     let scope = range.unwrap_or(ExportScope::AllVisible);
-    let msg = write_target_with_policy(app, &target, scope, bang, "saveas", delimiter)?;
+    let msg = write_target_with_visual(
+        app,
+        &target,
+        scope,
+        bang,
+        "saveas",
+        delimiter,
+        is_visual_range,
+    )?;
     app.status_msg = Some(msg);
     Ok(())
 }
@@ -1416,33 +1814,77 @@ fn execute_sort(app: &mut App, args: &str, bang: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn execute_pin(app: &mut App, args: &str) -> Result<(), String> {
-    let col_count = app.view().col_order.len();
-    let trimmed = args.trim();
-    let n = if trimmed.is_empty() {
-        if col_count == 0 {
-            0
-        } else if app.view().transposed {
-            1
-        } else {
-            (app.cursor.1 + 1).min(col_count)
-        }
-    } else {
-        trimmed
-            .parse::<usize>()
-            .map_err(|_| {
-                format!(
-                    "Invalid pin count '{trimmed}' (expected non-negative integer 0..={col_count}, or bare :pin)"
-                )
-            })?
-            .min(col_count)
-    };
-    let mut next = app.view().clone();
-    next.pinned_cols = n;
-    app.push_view(next);
-    app.status_msg = Some(format!("Pinned {n} column{}", if n == 1 { "" } else { "s" }));
-    Ok(())
+fn pin_boundary(app: &App) -> usize {
+    (app.cursor.1 + 1).min(app.visible_dims().1)
 }
+
+pub(super) fn toggle_pin(app: &mut App) {
+    app.clear_prefixes();
+    let through = pin_boundary(app);
+    let current = app.view().visible_pins(app.table.headers().is_some());
+    set_pinned_columns(app, if through == current { 0 } else { through });
+}
+
+fn set_pinned_columns(app: &mut App, n: usize) {
+    let view = app.view();
+    let previous = if view.transposed { view.transposed_pinned_cols } else { view.pinned_cols };
+    // A no-op should not consume an undo step or discard a redo branch.
+    if previous != n {
+        let mut next = app.view().clone();
+        if next.transposed {
+            next.transposed_pinned_cols = n;
+        } else {
+            next.pinned_cols = n;
+        }
+        app.push_view(next);
+    }
+    app.status_msg = Some(match n {
+        0 if app.view().transposed && app.table.headers().is_some() =>
+            "No manual pins · field names stay visible in transpose".into(),
+        0 if previous == 0 => "No pinned columns".into(),
+        0 => "Unpinned all columns".into(),
+        _ if app.view().transposed && app.table.headers().is_some() =>
+            format!("Pinned {n} · field names + {} records", n - 1),
+        1 => "Pinned 1 column".into(),
+        _ => format!("Pinned {n} columns"),
+    });
+}
+
+/// Enumerate only the decimal intervals matching the typed prefix. A
+/// transposed table may have millions of columns, even for a two-field TSV.
+fn pin_candidates(query: &str, minimum: usize, maximum: usize, current: usize, cursor: usize) -> Vec<usize> {
+    const LIMIT: usize = 48;
+    let mut result = Vec::new();
+    if query.is_empty() {
+        result.extend((minimum..=maximum).take(LIMIT));
+    } else if query == "0" && minimum == 0 {
+        result.push(0);
+    } else if !query.starts_with('0') && query.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(mut start) = query.parse::<usize>()
+    {
+        let mut end = start;
+        while start <= maximum && result.len() < LIMIT {
+            result.extend((start..=end.min(maximum)).take(LIMIT - result.len()));
+            let Some(next) = start.checked_mul(10) else { break };
+            start = next;
+            end = end.saturating_mul(10).saturating_add(9);
+        }
+    }
+    for n in [current, cursor, maximum] {
+        if (minimum..=maximum).contains(&n) && n.to_string().starts_with(query) && !result.contains(&n) {
+            result.push(n);
+        }
+    }
+    result.sort_unstable();
+    result
+}
+
+const VALID_SET_OPTS: &[&str] = &[
+    "wrap", "nowrap", "wrap!", "invwrap", "number", "nonumber", "number!", "nu", "nonu",
+    "nu!", "invnumber", "invnu", "colwidth=", "cw=", "bar", "nobar", "bar!", "invbar",
+    "semantic", "nosemantic", "semantic!", "invsemantic", "light", "dark", "theme=light",
+    "theme=dark", "mono", "theme=mono", "align", "noalign", "theme=auto",
+];
 
 fn execute_set(app: &mut App, args: &str) -> Result<(), String> {
     let opts: Vec<&str> = args.split_whitespace().collect();
@@ -1518,33 +1960,6 @@ fn execute_set(app: &mut App, args: &str) -> Result<(), String> {
             "align" => next_align = true,
             "noalign" => next_align = false,
             _ => {
-                const VALID_SET_OPTS: &[&str] = &[
-                    "wrap",
-                    "nowrap",
-                    "wrap!",
-                    "number",
-                    "nonumber",
-                    "number!",
-                    "nu",
-                    "nonu",
-                    "colwidth=",
-                    "cw=",
-                    "bar",
-                    "nobar",
-                    "bar!",
-                    "semantic",
-                    "nosemantic",
-                    "semantic!",
-                    "light",
-                    "dark",
-                    "theme=light",
-                    "theme=dark",
-                    "mono",
-                    "theme=mono",
-                    "align",
-                    "noalign",
-                    "theme=auto",
-                ];
                 let hint = crate::did_you_mean(opt, VALID_SET_OPTS)
                     .map(|s| format!(" — did you mean '{s}'?"))
                     .unwrap_or_default();
@@ -1581,6 +1996,12 @@ fn execute_set(app: &mut App, args: &str) -> Result<(), String> {
 
 fn execute_group(app: &mut App, args: &str) -> Result<(), String> {
     let tokens = split_unpack_args(args);
+    if tokens.first().is_some_and(|key| {
+        let parts = crate::ops::split_brace_aware_commas(key);
+        parts.len() > 1 && parts.iter().all(|part| split_unpack_col_and_keys(part).is_none())
+    }) {
+        return super::analysis::execute(app, crate::analysis::Operation::Group, args, false);
+    }
     if tokens.is_empty() {
         let group_col = app
             .current_phys_col()
@@ -1607,123 +2028,32 @@ fn execute_group(app: &mut App, args: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_group_aggs(
-    tokens: &[&str],
-    table: &DataTable,
-    view: &TableView,
-) -> Result<Vec<GroupAggSpec>, String> {
-    let mut aggs = Vec::new();
-    for &tok in tokens {
-        for raw_part in crate::ops::split_brace_aware_commas(tok) {
-            let part = raw_part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let (col_str, fn_str) = part.rsplit_once(':').ok_or_else(|| {
-                format!(
-                    "Invalid aggregation '{part}': expected <col>:<mean|median|min|max|sum>"
-                )
-            })?;
-            let phys_col = resolve_ex_col(col_str.trim(), table, view)?;
-            let func = AggFn::parse(fn_str).ok_or_else(|| {
-                let hint = crate::did_you_mean(fn_str, ["mean", "median", "min", "max", "sum"])
-                    .map(|s| format!(" — did you mean '{s}'?"))
-                    .unwrap_or_default();
-                format!(
-                    "Unknown aggregation function '{fn_str}'{hint} (use mean, median, min, max, sum)"
-                )
-            })?;
-            let label = table
-                .col_name(phys_col)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| col_str.trim().to_string());
-            aggs.push(GroupAggSpec {
-                phys_col,
-                label,
-                func,
-            });
-        }
-    }
-    Ok(aggs)
-}
-
-fn resolve_ex_col(tok: &str, table: &DataTable, view: &TableView) -> Result<usize, String> {
-    let t = tok.trim();
-    if t.is_empty() {
-        return Err("Column reference cannot be empty".to_string());
-    }
-    if let Some(inner) = t.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        let mut unescaped = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\'
-                && let Some(next) = chars.next()
-            {
-                unescaped.push(next);
-                continue;
-            }
-            unescaped.push(ch);
-        }
-        return table
-            .resolve_col_by_name(&unescaped, &view.col_order)
-            .ok_or_else(|| unknown_col_msg(&unescaped, table));
-    }
-    if let Some(rest) = t.strip_prefix('$') {
-        if rest == "NF" {
-            return view
-                .col_order
-                .last()
-                .copied()
-                .ok_or_else(|| "No visible columns".to_string());
-        }
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            let idx = rest
-                .parse::<usize>()
-                .map_err(|_| format!("Invalid column index: {t}"))?;
-            if idx == 0 || idx > view.col_order.len() {
-                return Err(format!(
-                    "Column index ${idx} out of bounds (visible columns: {})",
-                    view.col_order.len()
-                ));
-            }
-            return Ok(view.col_order[idx - 1]);
-        }
-        return table
-            .resolve_col_by_name(rest, &view.col_order)
-            .ok_or_else(|| unknown_col_msg(rest, table));
-    }
-
-    if let Some(phys) = table.resolve_col_by_name(t, &view.col_order) {
-        return Ok(phys);
-    }
-    if t.bytes().all(|b| b.is_ascii_digit()) {
-        let idx = t
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid column index: {t}"))?;
-        if idx >= 1 && idx <= view.col_order.len() {
-            return Ok(view.col_order[idx - 1]);
-        }
-        return Err(format!(
-            "Column index {idx} out of bounds (visible columns: {}; indices are 1-based)",
-            view.col_order.len()
-        ));
-    }
-    Err(unknown_col_msg(t, table))
-}
-
 fn execute_tomd(
     app: &mut App,
     range: Option<ExportScope>,
     args: &str,
     bang: bool,
+    is_visual_range: bool,
 ) -> Result<(), String> {
     let scope = range.unwrap_or(ExportScope::AllVisible);
+    if matches!(scope, ExportScope::FrontMatterOnly { include_header: false, .. }) {
+        return Err("Select table columns or rows for :tomd".to_string());
+    }
     let path_arg = parse_path_arg(args)?;
     let mut buf = Vec::new();
     let rows = write_pretty_scope(&mut buf, &app.table, app.view(), scope, PrettyStyle::Markdown)
         .map_err(|e| format!("Markdown export failed: {e}"))?;
     let md = String::from_utf8(buf).map_err(|e| e.to_string())?;
+    let contents = if matches!(scope, ExportScope::FrontMatterOnly { include_header: true, .. }) {
+        "header".to_owned()
+    } else {
+        row_count(rows)
+    };
+    let omitted = if is_visual_range && app.visual_export_force_meta(scope) {
+        " · file comments omitted"
+    } else {
+        ""
+    };
     if let Some(path) = path_arg {
         // Strict policy for `:tomd`: never silently overwrite `save_target` without `!`, never
         // write Markdown into `.xlsx` or `.gz` even with `!`, and emit `:tomd!` in collision hints (F01/C1).
@@ -1738,53 +2068,64 @@ fn execute_tomd(
             );
         }
         let policy = check_write_target_policy(app, &path, bang, "tomd", false, false)?;
-        let overwrites_checkpoint = app.history.is_saved_edit_target(&path);
+        let destination = super::review::ExportTarget::new(app, &path);
         crate::writer::commit_file_atomically(&path, policy, |mut file| {
             std::io::Write::write_all(&mut file, md.as_bytes())?;
             Ok(rows)
         })
         .map_err(|e| format!("Write failed: {e}"))?;
-        if overwrites_checkpoint {
-            app.history.invalidate_file_save();
-        }
-        let clip_res = copy_to_clipboard(&md);
-        app.last_yanked = Some(md);
+        app.ex_live_caches.borrow_mut().clear_io_caches();
+        destination.finish(app, &path, None, false, false);
+        let clip_res = app.copy_text_only(md);
         let clip_note = match clip_res {
             ClipboardResult::NativeCopied => "and copied to clipboard",
             ClipboardResult::Osc52Sent => "and sent via OSC52",
             ClipboardResult::Failed => "(clipboard unavailable)",
         };
         app.status_msg = Some(format!(
-            "Wrote Markdown table ({rows} rows) to {} {clip_note}",
+            "Wrote Markdown table ({contents}){omitted} to {} {clip_note}",
             path.display()
         ));
     } else {
-        let clip_res = copy_to_clipboard(&md);
-        app.last_yanked = Some(md);
+        let clip_res = app.copy_text_only(md);
         app.status_msg = Some(format_clipboard_status(
             clip_res,
-            format!("Markdown table ({rows} rows) to clipboard"),
+            format!("Markdown table ({contents}){omitted} to clipboard"),
         ));
     }
     Ok(())
 }
 
+const RESTORED_COLUMNS: &str = "Cannot replay these restored columns after the fixed CLI steps. Export the view with :w <file>.";
+
+fn cut_replays(table: &DataTable, view: &TableView, expected: &[usize], cut: &crate::ops::CutSpec) -> bool {
+    parse_cut_spec(&crate::ops::format_cut_spec(cut))
+        .and_then(|spec| apply_cut(&spec, table, expected))
+        .is_ok_and(|order| order == view.col_order)
+}
+
 fn execute_cli(app: &mut App) -> Result<(), String> {
+    if app.member.is_some() {
+        return Err("ZIP entries are interactive only. Export the table and reopen it before :cli.".into());
+    }
+    if app.view().marked_parent.is_some() {
+        return Err("Marked row snapshots cannot be replayed. Export with :w <file>.".into());
+    }
     if app.table.has_cell_edits() {
         return Err("Cell replacements require an export. Use :w <file> to save the edited view.".into());
     }
     if app.table.is_genomic_result() || app.table.bio_format() == crate::table::BioFormat::Bed
         && (app.table.base_num_cols()..app.table.num_cols()).any(|col| {
-            app.table.col_name(col) == Some("length_bp") && app.table.unpack_origin(col).is_none()
+            app.table.extra_col_kind(col) == Some(crate::table::ExtraColumnKind::BedLength)
         })
     {
         return Err("This genomic transform has no CLI replay. Export the current view with :w.".into());
     }
     if app.history.has_edited_buffer() {
-        return Err("Cannot replay Vim edits from the original input. Export this table with :w <file>.".into());
+        return Err("Cannot replay table edits from the original input. Export this table with :w <file>.".into());
     }
-    if app.table.row_layout().edited {
-        return Err("Cannot generate equivalent CLI for a manually changed header. Export this table with :w <file>.".into());
+    if app.table.row_layout().edited || app.table.has_edited_front_matter() {
+        return Err("Cannot generate equivalent CLI for a manually changed header or metadata. Export this table with :w <file>.".into());
     }
     if app.view().has_manual_row_hides {
         return Err(
@@ -1805,12 +2146,14 @@ fn execute_cli(app: &mut App) -> Result<(), String> {
         }
     }
     let expected = crate::cli::compute_expected_col_order(&app.table, view);
-    if view.col_order != expected {
-        let spec = crate::cli::format_col_order_as_cut_spec(&app.table, &view.col_order, &expected);
-        let replayed = parse_cut_spec(&spec).and_then(|cut| apply_cut(&cut, &app.table, &expected));
-        if replayed.as_ref().ok() != Some(&view.col_order) {
-            return Err("Cannot replay these restored columns after the fixed CLI steps. Export the view with :w <file>.".into());
-        }
+    if let Some(reason) = view.cli_replay_gap {
+        return Err(reason.into());
+    }
+    if view.col_order != expected && !cut_replays(
+        &app.table, view, &expected,
+        &crate::cli::col_order_as_cut_spec(&app.table, &view.col_order, &expected),
+    ) {
+        return Err(RESTORED_COLUMNS.into());
     }
     let file_str = app
         .source_path
@@ -1839,8 +2182,7 @@ fn execute_cli(app: &mut App) -> Result<(), String> {
         &app.table,
         app.view(),
     );
-    let clip_res = copy_to_clipboard(&cli_cmd);
-    app.last_yanked = Some(cli_cmd.clone());
+    let clip_res = app.copy_text_only(cli_cmd.clone());
     app.status_msg = Some(format_clipboard_status(
         clip_res,
         if app.source_path.is_none() {
@@ -2082,48 +2424,6 @@ fn resolve_dollar_col_token(
         .ok_or_else(|| format!("Unknown column '{body}'"))
 }
 
-fn split_unpack_args(args: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    let len = args.len();
-    let mut i = 0;
-    while i < len {
-        while i < len && args[i..].chars().next().is_some_and(char::is_whitespace) {
-            i += args[i..].chars().next().map_or(1, char::len_utf8);
-        }
-        if i >= len {
-            break;
-        }
-        let start = i;
-        let mut in_braces = false;
-        while i < len {
-            let Some(ch) = args[i..].chars().next() else {
-                break;
-            };
-            if !in_braces && ch == '$' && args[i..].starts_with("${") {
-                in_braces = true;
-                i += 2;
-                continue;
-            }
-            if in_braces {
-                i += ch.len_utf8();
-                if ch == '\\'
-                    && let Some(next_ch) = args[i..].chars().next()
-                {
-                    i += next_ch.len_utf8();
-                } else if ch == '}' {
-                    in_braces = false;
-                }
-            } else if ch.is_whitespace() {
-                break;
-            } else {
-                i += ch.len_utf8();
-            }
-        }
-        tokens.push(&args[start..i]);
-    }
-    tokens
-}
-
 /// Splits a unified `:unpack` token into `(col_part, keys_part)` at the first `:` outside `${...}`.
 fn split_unpack_col_and_keys(tok: &str) -> Option<(&str, &str)> {
     if let Some(after_open) = tok.strip_prefix("${") {
@@ -2145,20 +2445,6 @@ fn split_unpack_col_and_keys(tok: &str) -> Option<(&str, &str)> {
         return None;
     }
     tok.split_once(':')
-}
-
-fn unknown_col_msg(name: &str, table: &DataTable) -> String {
-    let candidates = (0..table.num_cols()).filter_map(|c| table.col_name(c));
-    if let Some(sugg) = crate::did_you_mean(name, candidates) {
-        format!("Unknown column '{name}' — did you mean '{sugg}'?")
-    } else if table.headers().is_none() && table.extra_col_count() == 0 {
-        format!(
-            "Unknown column '{name}' (table has no headers — use $1..${})",
-            table.num_cols()
-        )
-    } else {
-        format!("Unknown column '{name}'")
-    }
 }
 
 /// Resolves a `:unpack` column token (with or without leading `$`, e.g. `$attributes`, `${my col}`,
@@ -2278,6 +2564,41 @@ fn strip_tui_sep_quotes(s: &str) -> &str {
     }
 }
 
+/// Freeze earlier operations in order for :cli replay before a stage changes
+/// the visible columns or binds derived data to today's input rows.
+pub(super) fn freeze_view(app: &App) -> TableView {
+    let mut view = app.view().clone();
+    // A later edit may restore the input but leave a derived snapshot or
+    // frozen row order that was computed from the intermediate values.
+    if app.table.has_cell_edits() {
+        view.cli_replay_gap = Some("A fixed step used edited values. Export the view with :w <file>.");
+    }
+    let expected = crate::cli::compute_expected_col_order(&app.table, &view);
+    if view.col_order != expected {
+        let cut = crate::cli::col_order_as_cut_spec(&app.table, &view.col_order, &expected);
+        if !cut_replays(&app.table, &view, &expected, &cut) {
+            view.cli_replay_gap = Some(RESTORED_COLUMNS);
+        }
+        view.cli_prefix_ops.push(PipelineOp::Cut(cut));
+    }
+    for rule in view.filter_rules.iter().filter(|rule| rule.enabled) {
+        view.cli_prefix_ops.push(PipelineOp::Filter(rule.expr.clone()));
+    }
+    if let Some(keys) = view.sort_spec.take().filter(|keys| !keys.is_empty()) {
+        view.cli_prefix_ops.push(PipelineOp::Sort(keys));
+    }
+    view.base_row_indices = view.row_indices.clone();
+    view.clear_filter_rules();
+    view
+}
+
+pub(super) fn note_marked_columns(view: &mut TableView) {
+    if let Some(parent) = &mut view.marked_parent {
+        std::sync::Arc::make_mut(parent).view.cli_replay_gap =
+            Some("Columns created in marked rows cannot be replayed. Export the view with :w <file>.");
+    }
+}
+
 fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
     if app.view().transposed {
         return Err("Unpack is unavailable in transposed view".to_string());
@@ -2289,6 +2610,7 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
     let mut explicit_sep: Option<(u8, u8)> = None;
     let mut target_phys_col: Option<usize> = None;
     let mut raw_keys: Vec<String> = Vec::new();
+    let mut all_keys = false;
 
     let tokens = split_unpack_args(args);
     let mut idx = 0usize;
@@ -2329,6 +2651,9 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
             keep_source = true;
             continue;
         }
+        if all_keys {
+            return Err("Use :* alone without additional key names".into());
+        }
 
         // Unified CLI/TUI syntax: leading `+` keeps the source column (e.g. `:unpack +attributes:gene`,
         // `:unpack +attributes`, `:unpack +$NF:gene`, `:unpack +:gene`).
@@ -2351,13 +2676,9 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
                 target_phys_col =
                     Some(resolve_unpack_col_token(col_part, &app.table, &view.col_order)?);
             }
-            let before_len = raw_keys.len();
-            push_comma_keys(&mut raw_keys, keys_part);
-            if raw_keys.len() == before_len {
-                return Err(
-                    "Expected at least one key name after ':' (e.g. :unpack +attributes:gene)"
-                        .to_string(),
-                );
+            match crate::kv::parse_unpack_keys(keys_part)? {
+                Some(keys) => raw_keys = keys,
+                None => all_keys = true,
             }
             continue;
         }
@@ -2393,6 +2714,9 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
             continue;
         }
 
+        if body.contains('*') {
+            return Err("Use :* alone to unpack all keys, or specify a list of key names".into());
+        }
         push_comma_keys(&mut raw_keys, body);
     }
 
@@ -2421,23 +2745,7 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
         Some(ColRef::Index(phys_col + 1))
     };
 
-    // Flush prior :cut / :filter / :sort into cli_prefix_ops and freeze row_indices
-    // before unpacking, matching run_pipeline semantics while keeping prior history intact for `u`.
-    let mut pre_unpack_view = view.clone();
-    let expected = crate::cli::compute_expected_col_order(&app.table, &view);
-    if view.col_order != expected {
-        let cut = crate::cli::col_order_as_cut_spec(&app.table, &view.col_order, &expected);
-        pre_unpack_view.cli_prefix_ops.push(PipelineOp::Cut(cut));
-    }
-    for rule in view.filter_rules.iter().filter(|rule| rule.enabled) {
-        pre_unpack_view.cli_prefix_ops.push(PipelineOp::Filter(rule.expr.clone()));
-    }
-    if let Some(keys) = view.sort_spec.as_ref().filter(|keys| !keys.is_empty()) {
-        pre_unpack_view.cli_prefix_ops.push(PipelineOp::Sort(keys.clone()));
-    }
-    pre_unpack_view.base_row_indices = std::sync::Arc::clone(&view.row_indices);
-    pre_unpack_view.filter_rules.clear();
-    pre_unpack_view.sort_spec = None;
+    let pre_unpack_view = freeze_view(app);
 
     let requested = if raw_keys.is_empty() {
         None
@@ -2445,6 +2753,7 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
         Some(raw_keys.as_slice())
     };
     let prev_extra_len = app.table.extra_col_count();
+    let prev_num_cols = app.table.num_cols();
     let outcome = apply_unpack_detailed(
         &mut app.table,
         &pre_unpack_view,
@@ -2457,6 +2766,23 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
     let mut next_view = outcome.view;
     let created = outcome.col_names;
     let newly_created = app.table.extra_col_count().saturating_sub(prev_extra_len);
+    if newly_created > 0 {
+        if let Some(parent) = &mut next_view.marked_parent {
+            let parent = std::sync::Arc::make_mut(parent);
+            parent.view.flag_disabled_projection_filters(&app.table);
+            for col in prev_num_cols..app.table.num_cols() {
+                if !parent.view.col_order.contains(&col) {
+                    parent.view.col_order.push(col);
+                }
+                if let Some(prefix) = &mut parent.view.prefix_col_order
+                    && !prefix.contains(&col)
+                {
+                    prefix.push(col);
+                }
+            }
+        }
+        note_marked_columns(&mut next_view);
+    }
     let reused = created.len().saturating_sub(newly_created);
     let unpack_op = PipelineOp::Unpack {
         col: unpack_col_ref,
@@ -2467,6 +2793,9 @@ fn execute_unpack(app: &mut App, args: &str) -> Result<(), String> {
     next_view.cli_prefix_ops.push(unpack_op);
     next_view.prefix_col_order = Some(next_view.col_order.clone());
     app.push_view(next_view);
+    if newly_created > 0 {
+        app.last_table_edit = None;
+    }
     let sep_note = match outcome.used_sep {
         Some((p, k)) => format!("sep {}; ", format_sep_pair(p, k)),
         None => String::new(),
@@ -2512,7 +2841,7 @@ pub(super) fn parse_path_arg(args: &str) -> Result<Option<PathBuf>, String> {
     if unquoted.is_empty() {
         return Err("File path cannot be empty".to_string());
     }
-    Ok(Some(PathBuf::from(unquoted)))
+    Ok(Some(resolve_ex_path(unquoted)?))
 }
 
 /// Returns true when `Ctrl+f` in `:` mode should escalate to `CutModal` instead of `FilterModal`.
@@ -2615,7 +2944,7 @@ fn completion_range_syntax(raw: &str) -> (Option<&str>, &str) {
 
 /// Returns whether a command name accepts an explicit line range prefix (e.g. `'<,'>`).
 fn is_range_capable_command(name: &str) -> bool {
-    matches!(name, "w" | "w!" | "saveas" | "wq" | "tomd" | "tomd!" | "bed" | "sam" | "vcf" | "vi" | "substitute")
+    matches!(name, "w" | "w!" | "saveas" | "wq" | "tomd" | "tomd!" | "bed" | "sam" | "vcf" | "vi" | "substitute" | "mutate")
 }
 
 /// Formats the insertion text for a command chosen from the Ex Command Palette
@@ -2656,6 +2985,7 @@ pub(crate) fn is_zero_arg_command(name: &str) -> bool {
     matches!(
         name,
         "transpose"
+            | "Explore"
             | "clean"
             | "clear"
             | "cli"
@@ -2669,6 +2999,8 @@ pub(crate) fn is_zero_arg_command(name: &str) -> bool {
             | "qa!"
             | "wq"
             | "stat"
+            | "marked"
+            | "refresh"
             | "cmp"
             | "unpin"
             | "nohlsearch"
@@ -2818,6 +3150,7 @@ pub(crate) fn format_at_file_insert(path: &str, is_complete_file: bool) -> Strin
                     | '\\'
                     | ','
                     | ':'
+                    | '#'
                     | ';'
                     | '='
                     | '<'
@@ -3078,24 +3411,11 @@ pub(crate) fn list_fs_path_candidates(prefix: &str) -> Vec<String> {
     } else {
         Path::new(dir_part)
     };
-    let Ok(entries) = std::fs::read_dir(dir_path) else {
-        return Vec::new();
-    };
-    let mut matches: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            if !name.starts_with(file_prefix) {
-                return None;
-            }
-            let is_dir = entry.file_type().ok().is_some_and(|ft| ft.is_dir());
-            Some(if is_dir { format!("{name}/") } else { name })
-        })
-        .collect();
-    matches.sort();
-    matches
+    paths::read_directory(dir_path)
+        .unwrap_or_default()
         .into_iter()
-        .map(|chosen| format!("{dir_part}{chosen}"))
+        .filter(|s| s.starts_with(file_prefix))
+        .map(|s| format!("{dir_part}{s}"))
         .collect()
 }
 
@@ -3165,14 +3485,134 @@ pub(crate) struct ExArgPalette {
     pub is_fs_path: bool,
 }
 
-fn attach_cursor_tail(mut pal: ExArgPalette, tail: &str) -> ExArgPalette {
-    if !tail.is_empty() {
-        for cand in &mut pal.candidates {
-            cand.cursor_pos = cand.full_input.len();
-            cand.full_input.push_str(tail);
+/// Finish an external path without consuming its sheet, column or expression.
+pub(super) fn at_file_edit(name: &str, raw_prefix: &str, tail: &str) -> Option<(String, usize)> {
+    let mut insert = format_at_file_insert(name, true);
+    if tail.is_empty() {
+        return Some((insert, 0));
+    }
+    let q = raw_prefix
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|b| matches!(b, b'\'' | b'"'));
+    let (end, suffix) = if let Some(q) = q {
+        let joined = format!("{raw_prefix}{tail}");
+        match super::modals::scan_quoted_end(joined.as_bytes(), 0) {
+            Some(close) if close < raw_prefix.len() => (0, String::new()),
+            Some(close) => {
+                let end = close - raw_prefix.len();
+                let suffix = unquote_at_file_prefix(&format!(
+                    "{}{rest}",
+                    char::from(q),
+                    rest = &tail[..end]
+                ));
+                (end + 1, suffix)
+            }
+            None => {
+                let suffix = unquote_at_file_prefix(&format!("{}{tail}", char::from(q)));
+                (tail.len(), suffix)
+            }
+        }
+    } else {
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ':' | '#' | ')' | ']' | ',' | '&' | '|' | '<' | '>' | '=' | '!'
+                    )
+            })
+            .unwrap_or(tail.len());
+        (end, tail[..end].to_owned())
+    };
+    if let Some((segment, subpath)) = suffix.split_once('/') {
+        let dir = name.strip_suffix('/')?;
+        if !dir.ends_with(segment) {
+            return None;
+        }
+        insert = format_at_file_insert(&format!("{dir}/{subpath}"), true);
+    } else if !name.trim_end_matches('/').ends_with(&suffix) {
+        return None;
+    }
+    if tail[end..].starts_with([':', '#']) {
+        insert.truncate(insert.strip_suffix(":$")?.len());
+    }
+    Some((insert, end))
+}
+
+fn attach_cursor_tail(mut pal: ExArgPalette, head: &str, tail: &str) -> ExArgPalette {
+    if tail.is_empty() {
+        return pal;
+    }
+    if pal.is_fs_path
+        && let Some(super::modals::AtContext::Path { at_pos, raw_prefix }) =
+            super::modals::inspect_at_context(head, head.len())
+    {
+        pal.candidates.retain_mut(|cand| {
+            let Some((insert, skip)) = at_file_edit(&cand.label, &raw_prefix, tail) else {
+                return false;
+            };
+            cand.full_input = format!("{}{insert}{}", &head[..at_pos], &tail[skip..]);
+            cand.cursor_pos = at_pos + insert.len();
+            cand.full_input != format!("{head}{tail}")
+        });
+        if pal.candidates.is_empty() {
+            pal.syntax_hint = "No matching path at the cursor · edit the filename".into();
+        }
+        return pal;
+    }
+    let end = completion_atom_end(head, tail);
+    for cand in &mut pal.candidates {
+        if end > 0 && cand.full_input.ends_with(' ') && tail[end..].starts_with(char::is_whitespace)
+        {
+            cand.full_input.pop();
+        }
+        cand.cursor_pos = cand.full_input.len();
+        cand.full_input.push_str(&tail[end..]);
+    }
+    pal.candidates
+        .retain(|c| c.full_input != format!("{head}{tail}"));
+    pal
+}
+
+/// Find the right boundary of the atom being edited. Quotes and braced columns
+/// can contain spaces, whereas a plain atom stops before the next operator.
+pub(super) fn completion_atom_end(head: &str, tail: &str) -> usize {
+    let mut chars = head.char_indices();
+    let mut group = None;
+    while let Some((pos, ch)) = chars.next() {
+        match group {
+            Some(end) if ch == end => group = None,
+            Some(_) if ch == '\\' => {
+                chars.next();
+            }
+            None if matches!(ch, '\'' | '"') => group = Some(ch),
+            None if ch == '{' && head[..pos].ends_with('$') => group = Some('}'),
+            _ => {}
         }
     }
-    pal
+    if let Some(end) = group {
+        let mut chars = tail.char_indices();
+        while let Some((pos, ch)) = chars.next() {
+            if ch == end {
+                return pos + ch.len_utf8();
+            }
+            if ch == '\\' {
+                chars.next();
+            }
+        }
+        return tail.len();
+    }
+    if head.ends_with(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | '[')) {
+        return 0;
+    }
+    let operator = |c| matches!(c, '=' | '!' | '<' | '>' | '&' | '|');
+    if head.ends_with(operator) {
+        return tail.find(|c| !operator(c)).unwrap_or(tail.len());
+    }
+    tail.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .unwrap_or(tail.len())
 }
 
 fn col_sample_preview(table: &DataTable, view: &TableView, phys_col: usize) -> String {
@@ -3206,8 +3646,9 @@ fn col_position_badge(view: &TableView, phys_col: usize) -> String {
 
 fn format_unpack_col_target(name: &str, plus: bool, dollar: bool) -> String {
     let needs_braces = name == "NF"
+        || name.starts_with(['+', '-'])
         || name.bytes().all(|b| b.is_ascii_digit())
-        || name.contains(['$', '{', '}', ':'])
+        || name.contains(['$', '{', '}', ':', '\\'])
         || name.chars().any(char::is_whitespace);
     let p = if plus { "+" } else { "" };
     let suffix = if dollar { "" } else { ":" };
@@ -3234,7 +3675,16 @@ fn build_at_ref_candidates(
         AtContext::Path { at_pos, raw_prefix } => {
             let path_prefix = unquote_at_file_prefix(&raw_prefix);
             let before_at = &expr_str[..at_pos];
-            let paths = app.cached_fs_path_candidates(&path_prefix);
+            let paths = match app.path_matches(&path_prefix) {
+                Ok(items) if items.is_empty() => {
+                    return Some(paths::hint(
+                        "External file",
+                        "No matching file · edit the path",
+                    ));
+                }
+                Ok(items) => items,
+                Err(e) => return Some(paths::hint("External file", &e)),
+            };
             let cands = paths
                 .into_iter()
                 .map(|p| {
@@ -3624,7 +4074,21 @@ fn build_filter_arg_palette(
     }
 }
 
-fn build_unpack_arg_palette(app: &App, prefix: &str, arg_prefix: &str) -> ExArgPalette {
+fn unpack_star_palette(valid: bool) -> ExArgPalette {
+    let hint = if valid {
+        "All keys in visible rows · Enter:unpack"
+    } else {
+        "Use :* alone without additional key names"
+    };
+    ExArgPalette {
+        title: " Unpack KV Keys ".into(),
+        syntax_hint: hint.into(),
+        candidates: Vec::new(),
+        is_fs_path: false,
+    }
+}
+
+fn build_unpack_arg_palette(app: &App, prefix: &str, arg_prefix: &str, at_end: bool) -> ExArgPalette {
     let view = app.view();
     if view.transposed {
         return ExArgPalette {
@@ -3672,6 +4136,11 @@ fn build_unpack_arg_palette(app: &App, prefix: &str, arg_prefix: &str) -> ExArgP
                 Some(r) => (true, r),
                 None => (false, tok),
             };
+            if let Some((_, keys)) = split_unpack_col_and_keys(rest)
+                && keys.contains('*')
+            {
+                return unpack_star_palette(keys == "*" && last_tok.is_empty());
+            }
             if tok_plus {
                 keep_flag = true;
             }
@@ -3788,6 +4257,9 @@ fn build_unpack_arg_palette(app: &App, prefix: &str, arg_prefix: &str) -> ExArgP
                 is_fs_path: false,
             };
         };
+        if keys_part.contains('*') {
+            return unpack_star_palette(keys_part == "*");
+        }
         let col_display = table
             .col_name(phys_col)
             .filter(|s| !s.is_empty())
@@ -3833,7 +4305,7 @@ fn build_unpack_arg_palette(app: &App, prefix: &str, arg_prefix: &str) -> ExArgP
             && table
                 .col_name(phys_col)
                 .is_some_and(|n| n.eq_ignore_ascii_case("INFO"));
-        let candidates: Vec<ExArgCandidate> = matched_names
+        let mut candidates: Vec<ExArgCandidate> = matched_names
             .into_iter()
             .filter_map(|k| {
                 let s = by_key.get(k.as_str())?;
@@ -3874,6 +4346,14 @@ fn build_unpack_arg_palette(app: &App, prefix: &str, arg_prefix: &str) -> ExArgP
             })
             .collect();
 
+        if at_end && keys_part.is_empty() {
+            candidates.insert(0, ExArgCandidate::new(
+                "*",
+                "all keys",
+                "Expand all attributes found across visible rows",
+                format!("{prefix}{arg_prefix}*"),
+            ));
+        }
         let trimmed_q = key_query.trim();
         let syntax_hint = if summaries.is_empty() {
             let scope = if view.row_indices.len() > 200 {
@@ -4181,7 +4661,12 @@ pub(super) fn preview_grep_pattern(input: &str) -> Option<(&str, bool)> {
     (!parsed.0.is_empty()).then_some(parsed)
 }
 
-fn build_grep_arg_palette(app: &App, leading_ws: &str, raw_cmd: &str) -> ExArgPalette {
+fn build_grep_arg_palette(
+    app: &App,
+    leading_ws: &str,
+    raw_cmd: &str,
+    cursor: usize,
+) -> ExArgPalette {
     let trimmed_cmd = raw_cmd.trim_end();
     let is_exclude = trimmed_cmd.starts_with("v/");
     let verb = if is_exclude { "v" } else { "g" };
@@ -4198,22 +4683,6 @@ fn build_grep_arg_palette(app: &App, leading_ws: &str, raw_cmd: &str) -> ExArgPa
     let syntax_hint = if let Err(msg) = check_vim_grep_suffix(after_slash, is_exclude) {
         msg
     } else if pat.is_empty() {
-        // Offer top values from current column as instant pattern starters!
-        if let Some(p) = app.current_phys_col() {
-            for (v, cnt) in app.cached_col_top_values(p).into_iter().take(12) {
-                let escaped_v = v.replace('/', "\\/");
-                candidates.push(ExArgCandidate::new(
-                    v,
-                    format!("{cnt} rows"),
-                    if is_exclude {
-                        "exclude rows matching value"
-                    } else {
-                        "keep rows matching value"
-                    },
-                    format!("{leading_ws}{verb}/{escaped_v}/"),
-                ));
-            }
-        }
         if is_exclude {
             "Syntax: :v/regex/[i] — exclude rows matching pattern across visible columns (smart-case)"
                 .to_string()
@@ -4255,6 +4724,60 @@ fn build_grep_arg_palette(app: &App, leading_ws: &str, raw_cmd: &str) -> ExArgPa
         }
     };
 
+    let field_cursor = cursor.saturating_sub(2);
+    if check_vim_grep_suffix(after_slash, is_exclude).is_ok()
+        && cursor >= 2
+        && field_cursor <= pat.len()
+    {
+        let mut patterns = Vec::new();
+        if let Some(col) = app.current_phys_col() {
+            patterns.extend(
+                app.cached_col_top_values(col)
+                    .into_iter()
+                    .take(12)
+                    .filter(|(v, _)| {
+                        !v.is_empty() && !v.chars().any(crate::is_unsafe_terminal_char)
+                    })
+                    .map(|(v, n)| {
+                        (
+                            regex::escape(&v).replace('/', "\\/"),
+                            format!("{n} sampled rows"),
+                        )
+                    }),
+            );
+        }
+        if let Some(last) = &app.last_search
+            && !last.query.is_empty()
+            && !last.query.chars().any(crate::is_unsafe_terminal_char)
+        {
+            let pattern = if last.exact_cell || last.options.literal {
+                regex::escape(&last.query)
+            } else {
+                last.query.clone()
+            };
+            // Preserve existing escape boundaries. A history pattern containing
+            // a slash can still be used through the ordinary search prompt.
+            if !pattern.contains('/') {
+                patterns.push((pattern, "Previous search".into()));
+            }
+        }
+        for (value, detail) in patterns {
+            if value.starts_with(&pat[..field_cursor])
+                && value.ends_with(&pat[field_cursor..])
+                && value != pat
+            {
+                let ending = if force_ci { "/i" } else { "/" };
+                let full = format!("{leading_ws}{verb}/{value}{ending}");
+                if !candidates.iter().any(|c| c.full_input == full) {
+                    candidates.push(ExArgCandidate::new(&value, "pattern", detail, full));
+                }
+            }
+        }
+    }
+    if cursor < raw_cmd.len() {
+        candidates.retain(|item| item.badge == "pattern");
+    }
+
     ExArgPalette {
         title: if is_exclude {
             " Exclude Matching Rows (:v/pat/) ".to_string()
@@ -4281,6 +4804,29 @@ fn vcf_filter_palette(app: &App, prefix: &str, expression: &str) -> ExArgPalette
     }
 }
 
+/// Keep one path listing shared between redraw, ghost, navigation and acceptance.
+/// Entering a new prompt clears the snapshot. Execution always checks the target again.
+pub(super) fn live_palette(
+    app: &App,
+    input: &str,
+    cursor: usize,
+) -> Option<std::sync::Arc<ExArgPalette>> {
+    let cache = paths::owns_input(input);
+    if cache
+        && let Some((seed, offset, palette)) = &app.ex_live_caches.borrow().path_palette
+        && seed == input
+        && *offset == cursor
+    {
+        return Some(palette.clone());
+    }
+    let palette = std::sync::Arc::new(build_ex_arg_palette(app, input, cursor)?);
+    if cache {
+        app.ex_live_caches.borrow_mut().path_palette =
+            Some((input.into(), cursor, palette.clone()));
+    }
+    Some(palette)
+}
+
 /// Builds a live contextual argument drawer (`ExArgPalette`) whenever `input` is in Ex argument
 /// mode (`:unpack ...`, `:cut ...`, `:sort ...`, `:group ...`, `:in ...`, `:filter ...`, `:$...`,
 /// `:w ...`, `:sheet ...`, `:set ...`, `:pin ...`, `:g/...`, `:v/...`, line jumps/ranges, or
@@ -4301,7 +4847,31 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
     // `:g/pat/` or `:v/pat/` checked FIRST (before range splitting) and inspected on full input so
     // editing mid-regex still shows live match-count preview!
     if raw_full.starts_with("g/") || raw_full.starts_with("v/") {
-        return Some(build_grep_arg_palette(app, leading_ws_full, raw_full));
+        return Some(build_grep_arg_palette(
+            app,
+            leading_ws_full,
+            raw_full,
+            cur.saturating_sub(leading_ws_full.len()),
+        ));
+    }
+
+    if let Some((_, "")) = substitution_command(raw_full) {
+        return Some(ExArgPalette {
+            title: " Replace text ".into(),
+            syntax_hint: "Choose a delimiter · pattern, replacement and optional g/c/n/i/I".into(),
+            candidates: ["/", "#"]
+                .into_iter()
+                .map(|d| {
+                    ExArgCandidate::new(
+                        d,
+                        "delimiter",
+                        "Start a Vim pattern",
+                        format!("{}{d}", input.trim_end()),
+                    )
+                })
+                .collect(),
+            is_fs_path: false,
+        });
     }
 
     if let Some((range, body)) = substitution_command(raw_full)
@@ -4331,7 +4901,23 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
         return Some(ExArgPalette {
             title: " Replace text ".to_string(),
             syntax_hint,
-            candidates: Vec::new(),
+            candidates: {
+                let start = input.len() - body.len();
+                cur.checked_sub(start)
+                    .into_iter()
+                    .flat_map(|offset| super::substitute::cursor_completions(app, body, offset))
+                    .map(|(edited, offset, detail)| {
+                        let mut candidate = ExArgCandidate::new(
+                            &edited,
+                            "insert",
+                            detail,
+                            format!("{}{edited}", &input[..start]),
+                        );
+                        candidate.cursor_pos = start + offset;
+                        candidate
+                    })
+                    .collect()
+            },
             is_fs_path: false,
         });
     }
@@ -4372,6 +4958,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
     if raw.starts_with('$') && raw != "$" && !raw.starts_with("$,") {
         return Some(attach_cursor_tail(
             build_filter_arg_palette(app, leading_ws, raw),
+            head,
             tail,
         ));
     }
@@ -4529,7 +5116,8 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
         }
         let lead = format!("{leading_ws}{ws_before_cmd}");
         return Some(attach_cursor_tail(
-            build_grep_arg_palette(app, &lead, cmd_and_args),
+            build_grep_arg_palette(app, &lead, cmd_and_args, cmd_and_args.len()),
+            head,
             tail,
         ));
     }
@@ -4537,10 +5125,19 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
     // Complete range without command yet (e.g. `:1,10`, `:'<,'>`, `:%`)
     if !range_str.is_empty() && cmd_and_args.is_empty() && tail.is_empty() {
         let (total, _) = app.visible_dims();
-        let syntax_hint = format!(
-            "Range '{range_str}' (rows 1..{total}) │ append w <file> or tomd <file> to export"
-        );
-        let candidates = vec![
+        let selection = (range_str == "'<,'>").then(|| app.visual_command_selection()).flatten();
+        let syntax_hint = if let Some(sel) = selection {
+            let mut parts = Vec::new();
+            if sel.include_meta { parts.push("metadata".to_owned()); }
+            if sel.include_header { parts.push("header".to_owned()); }
+            if let Some((first, last)) = sel.data_rows {
+                parts.push(format!("rows {}..{}", first + 1, last + 1));
+            }
+            format!("{} · w <file> to export", parts.join(" + "))
+        } else {
+            format!("Range '{range_str}' (rows 1..{total}) │ append w <file> or tomd <file> to export")
+        };
+        let mut candidates = vec![
             ExArgCandidate::new(
                 "w ",
                 "export",
@@ -4554,6 +5151,10 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 format!("{leading_ws}{range_str}tomd "),
             ),
         ];
+        if selection.is_some_and(|s| s.include_meta && s.data_rows.is_none() && !s.include_header) {
+            candidates.truncate(1);
+            candidates[0].detail = "Export metadata to .tsv/.csv".to_owned();
+        }
         return Some(ExArgPalette {
             title: format!(" Range Action (:{range_str}) "),
             syntax_hint,
@@ -4565,6 +5166,34 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
     let space_idx = cmd_and_args.find(char::is_whitespace)?;
     let cmd_tok = &cmd_and_args[..space_idx];
     let base_cmd = cmd_tok.trim_end_matches('!');
+    if cmd_tok.ends_with('!')
+        && !matches!(
+            base_cmd,
+            "w" | "write"
+                | "wq"
+                | "x"
+                | "addcol"
+                | "saveas"
+                | "sav"
+                | "mw"
+                | "tomd"
+                | "sort"
+                | "sheet"
+                | "bed"
+                | "sam"
+                | "vcf"
+                | "q"
+                | "quit"
+                | "qa"
+                | "qall"
+                | "quitall"
+        )
+    {
+        return Some(paths::hint(
+            cmd_tok,
+            "This command does not accept ! · remove it",
+        ));
+    }
     let after_cmd = &cmd_and_args[space_idx..];
     let arg_ws_len = after_cmd.len() - after_cmd.trim_start().len();
     let arg_ws = &after_cmd[..arg_ws_len];
@@ -4577,17 +5206,50 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
     if !range_str.is_empty()
         && !matches!(
             base_cmd,
-            "w" | "write" | "saveas" | "sav" | "wq" | "x" | "tomd" | "bed" | "sam" | "vcf"
+            "w" | "write"
+                | "saveas"
+                | "sav"
+                | "wq"
+                | "x"
+                | "tomd"
+                | "bed"
+                | "sam"
+                | "vcf"
+                | "vi"
+                | "vim"
+                | "mutate"
         )
     {
         return Some(ExArgPalette {
             title: format!(" Range Not Supported for :{base_cmd} "),
             syntax_hint: format!(
-                "Range '{range_str}' only applies to export commands (:w, :tomd) — remove range prefix for :{base_cmd}"
+                "Range '{range_str}' is not supported by :{base_cmd} — remove the range"
             ),
             candidates: Vec::new(),
             is_fs_path: false,
         });
+    }
+
+    use crate::table::BioFormat;
+    if base_cmd == "vcf"
+        && (!range_str.is_empty() || cmd_tok.ends_with('!'))
+        && arg_prefix.starts_with("filter ")
+    {
+        return Some(paths::hint("VCF", "filter does not accept a range or !"));
+    }
+    let required_format = match base_cmd {
+        "bed" => Some((BioFormat::Bed, "Open a BED table to use this command")),
+        "sam" => Some((BioFormat::Sam, "Open a SAM table to use this command")),
+        "vcf" => Some((BioFormat::Vcf, "Open a VCF table to use this command")),
+        _ => None,
+    };
+    if let Some((format, message)) = required_format
+        && table.bio_format() != format
+    {
+        return Some(paths::hint(cmd_tok, message));
+    }
+    if base_cmd == "sam" && !range_str.is_empty() && arg_prefix.starts_with("flag ") {
+        return Some(paths::hint("SAM flag", "flag does not accept a range"));
     }
 
     let pal = match base_cmd {
@@ -4604,29 +5266,34 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                     ("merge", "Merge overlapping and adjacent intervals"),
                     ("extend", "Extend intervals on both sides"),
                     ("write", "Export native BED"),
+                    ("write!", "Replace an existing BED export where allowed"),
                 ])
             } else if base_cmd == "vcf" {
                 (super::genomic::VCF_HELP, &[
                     ("filter", "Preview a typed VCF filter"),
                     ("write", "Export the selected records as native VCF"),
+                    ("write!", "Replace an existing VCF export where allowed"),
                 ])
             } else {
                 (super::genomic::SAM_HELP, &[
                     ("flag", "Filter by named alignment flags"),
                     ("stats", "Count alignment records by flag"),
                     ("write", "Export native SAM"),
+                    ("write!", "Replace an existing SAM export where allowed"),
                 ])
             };
             ExArgPalette {
                 title: format!(" :{base_cmd} "),
                 syntax_hint: help.into(),
-                candidates: options.iter().filter(|(verb, _)| verb.starts_with(arg_prefix))
+                candidates: options.iter().filter(|&(verb, _)| verb.starts_with(arg_prefix)
+                    && (!cmd_tok.ends_with('!') || *verb == "write")
+                    && (range_str.is_empty() || !matches!(*verb, "length" | "len" | "filter" | "flag")))
                     .map(|&(verb, desc)| ExArgCandidate::new(verb, "", desc, format!("{prefix}{verb} ")))
                     .collect(),
                 is_fs_path: false,
             }
         }
-        "unpack" | "kv" => build_unpack_arg_palette(app, &prefix, arg_prefix),
+        "unpack" | "kv" => build_unpack_arg_palette(app, &prefix, arg_prefix, tail.is_empty()),
         "filter" | "f" => build_filter_arg_palette(app, &prefix, arg_prefix),
         "cut" | "c" => {
             let trimmed = arg_prefix.trim_start();
@@ -4819,7 +5486,45 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 is_fs_path: false,
             }
         }
-        "group" | "grp" => {
+        "addcol" | "mutate" => {
+            let mut candidates = Vec::new();
+            let query = arg_prefix.trim_start();
+            let assignment = query.contains('=') || !range_str.is_empty();
+            let last_reference = query.rfind('$').filter(|&index| {
+                query[index + 1..].chars().all(|c| c == '_' || c.is_alphanumeric())
+            });
+            if let Some(index) = last_reference.or_else(||
+                (base_cmd == "mutate" && !assignment).then_some(0)
+            ) {
+                let partial = query[index..].trim_start_matches('$');
+                for &column in &view.col_order {
+                    let Some(reference) = format_col_expr_ref(column, table, &view.col_order) else { continue };
+                    let name = table.col_name(column).unwrap_or(&reference).trim_start_matches('$');
+                    if !name.starts_with(partial) { continue; }
+                    let suffix = if assignment { "" } else { " = " };
+                    candidates.push(ExArgCandidate::new(
+                        &reference, "column", col_sample_preview(table, view, column),
+                        format!("{prefix}{}{reference}{suffix}", &query[..index]),
+                    ));
+                }
+            }
+            let hint = match (base_cmd, range_str.is_empty()) {
+                ("addcol", _) if cmd_tok.ends_with('!') && view.marked_parent.is_none() =>
+                    "Use :addcol without ! outside marked rows",
+                ("addcol", _) if cmd_tok.ends_with('!') =>
+                    "Include filtered parent rows · name must be new",
+                ("addcol", _) => ":addcol name = expression · e.g. grade = upper($group)",
+                (_, false) => "Preview selected fields · e.g. upper(trim(value())) · Enter:preview",
+                _ => ":mutate column = expression · value() reads the original cell · Enter:preview",
+            };
+            ExArgPalette {
+                title: format!(" :{base_cmd} "),
+                syntax_hint: hint.into(),
+                candidates,
+                is_fs_path: false,
+            }
+        }
+        "group" | "grp" | "dedup" | "crosstab" => {
             let (tok_prefix, last_tok) = split_last_ws_token(arg_prefix);
             // Split on `,` FIRST, THEN check `:` on the trailing segment!
             // Also works for 1-arg `:group maf:` (groups on current column, aggregates `maf`)!
@@ -4827,7 +5532,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 Some(pos) => (&last_tok[..=pos], &last_tok[pos + 1..]),
                 None => ("", last_tok),
             };
-            let candidates = if let Some(colon_pos) = last_seg.rfind(':') {
+            let candidates = if let Some(colon_pos) = last_seg.rfind(':') && base_cmd != "dedup" {
                 let col_part = &last_seg[..colon_pos];
                 let fn_q = last_seg[colon_pos + 1..].to_lowercase();
                 [
@@ -4868,11 +5573,14 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                     })
                     .collect()
             };
+            let (title, hint) = match base_cmd {
+                "dedup" => (" Deduplicate ", ":dedup key[,key] · keep first visible row"),
+                "crosstab" => (" Crosstab ", ":crosstab group status [score:mean] · Enter:open"),
+                _ => (" Group & Aggregate (:group) ", "Syntax: :group key[,key] [column:mean|median|min|max|sum,...]"),
+            };
             ExArgPalette {
-                title: " Group & Aggregate (:group) ".to_string(),
-                syntax_hint:
-                    "Syntax: :group <group_col> [agg_col:mean|median|min|max|sum,...]"
-                        .to_string(),
+                title: title.into(),
+                syntax_hint: hint.into(),
                 candidates,
                 is_fs_path: false,
             }
@@ -4881,7 +5589,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
             if arg_prefix.trim_start().starts_with('@')
                 && let Some(pal) = build_at_ref_candidates(app, &prefix, arg_prefix)
             {
-                return Some(attach_cursor_tail(pal, tail));
+                return Some(attach_cursor_tail(pal, head, tail));
             }
             let cur_col = app.current_phys_col();
             let col_name = cur_col
@@ -4958,144 +5666,17 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 is_fs_path: false,
             }
         }
+        "Explore" | "Ex" | "explore" | "ex" | "edit" | "e" => {
+            return Some(paths::open(app, &prefix, arg_prefix, tail));
+        }
         "w" | "write" | "saveas" | "sav" | "mw" | "wq" | "x" | "tomd" => {
-            let (delimiter, path_prefix) = if base_cmd == "tomd" {
-                (None, arg_prefix)
-            } else {
-                match split_write_args(arg_prefix) {
-                    Ok(args) => args,
-                    Err(err) => return Some(ExArgPalette {
-                        title: format!(" Export Path (:{cmd_tok}) "),
-                        syntax_hint: err,
-                        candidates: Vec::new(),
-                        is_fs_path: false,
-                    }),
-                }
-            };
-            let flags = &arg_prefix[..arg_prefix.len() - path_prefix.len()];
-            let mut prefix = format!("{prefix}{flags}");
-            if !flags.is_empty() && !flags.ends_with(char::is_whitespace) {
-                prefix.push(' ');
-            }
-            let clean_prefix = path_prefix.trim_start_matches(['"', '\'']);
-            let mut candidates: Vec<ExArgCandidate> = Vec::new();
-            let mut is_fs_path = true;
-            let force_overwrite = cmd_tok.ends_with('!');
-
-            // Extension suggestions when user typed `out.` (trailing dot with non-empty stem)
-            if let Some(stem) = clean_prefix.strip_suffix('.')
-                && !stem.is_empty()
-                && !stem.ends_with('/')
-                && !stem.ends_with('.')
-            {
-                let xlsx_desc = if force_overwrite {
-                    "Excel workbook"
-                } else {
-                    "Excel workbook (use :w! to overwrite)"
-                };
-                let exts: &[(&str, &str)] = if base_cmd == "tomd" {
-                    &[("md", "Markdown table"), ("txt", "Plain text Markdown")]
-                } else {
-                    &[
-                        ("tsv", "Tab-separated"),
-                        ("csv", "Comma-separated"),
-                        ("tsv.gz", "Gzipped TSV"),
-                        ("csv.gz", "Gzipped CSV"),
-                        ("xlsx", xlsx_desc),
-                        ("md", "Markdown table"),
-                    ]
-                };
-                for (ext, desc) in exts {
-                    let full_path = format!("{clean_prefix}{ext}");
-                    let formatted = if full_path.starts_with('-') || full_path.chars().any(char::is_whitespace) {
-                        format!("\"{full_path}\"")
-                    } else {
-                        full_path.clone()
-                    };
-                    candidates.push(ExArgCandidate::new(
-                        format!(".{ext}"),
-                        "ext",
-                        *desc,
-                        format!("{prefix}{formatted}"),
-                    ));
-                }
-                is_fs_path = false;
-            } else {
-                let paths = app.cached_fs_path_candidates(clean_prefix);
-                for p in paths {
-                    let is_dir = p.ends_with('/');
-                    let formatted = if p.starts_with('-') || p.chars().any(char::is_whitespace) {
-                        if is_dir {
-                            format!("\"{p}")
-                        } else {
-                            format!("\"{p}\"")
-                        }
-                    } else {
-                        p.clone()
-                    };
-                    let detail = if is_dir {
-                        "Tab to browse".to_string()
-                    } else if force_overwrite {
-                        "existing file (overwrites on Enter)".to_string()
-                    } else {
-                        format!("existing file (use :{base_cmd}! to overwrite)")
-                    };
-                    candidates.push(ExArgCandidate::new(
-                        p,
-                        if is_dir { "dir" } else { "exists" },
-                        detail,
-                        format!("{prefix}{formatted}"),
-                    ));
-                }
-            }
-
-            let (mut title, syntax_hint) = if base_cmd == "tomd" {
-                (
-                    format!(" Export Markdown (:{cmd_tok}) "),
-                    "Formats: .md  .txt (Markdown table)  │  Tab/↑↓:pick path".to_string(),
-                )
-            } else if base_cmd == "mw" {
-                let vis_bm = app.cached_visible_bookmark_count();
-                (
-                    format!(" Export Marked Rows — {vis_bm} marked (:{cmd_tok}) "),
-                    if vis_bm == 0 {
-                        "No bookmarked rows yet (press Space in table to mark rows first)".to_string()
-                    } else {
-                        format!(
-                            "Exports {vis_bm} bookmarked row(s) │ Formats: .tsv .csv .tsv.gz .csv.gz .xlsx .md"
-                        )
-                    },
-                )
-            } else {
-                (
-                    format!(" Export Path (:{cmd_tok}) "),
-                    "Suffix sets format · -t:Tab · -d <sep>:custom · Tab/↑↓:pick path"
-                        .to_string(),
-                )
-            };
-            if base_cmd != "tomd" {
-                let path = parse_path_arg(path_prefix).ok().flatten();
-                let target = path.as_deref().or(app.save_target.as_deref());
-                let output = match target {
-                    Some(path) => write_delimiter(app, path, delimiter),
-                    None => delimiter,
-                };
-                if let Some(output) = output {
-                    let label = crate::table::delimiter_label(output);
-                    if output != table.delimiter() {
-                        let input = crate::table::delimiter_label(table.delimiter());
-                        title.push_str(&format!("· {input} → {label} "));
-                    } else {
-                        title.push_str(&format!("· Delimiter: {label} "));
-                    }
-                }
-            }
-            ExArgPalette {
-                title,
-                syntax_hint,
-                candidates,
-                is_fs_path,
-            }
+            return Some(paths::write(app, &prefix, cmd_tok, arg_prefix, tail));
+        }
+        "diffsplit" | "vertical" | "vert" | "horizontal" | "hor" => {
+            return Some(paths::diff(app, &prefix, base_cmd, arg_prefix, tail));
+        }
+        "bed" | "sam" | "vcf" => {
+            return Some(paths::native(app, &prefix, cmd_tok, arg_prefix, tail));
         }
         "sheet" => {
             let (syntax_hint, candidates) = if let Some(ref meta) = app.excel_meta {
@@ -5112,17 +5693,19 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                             || name.to_lowercase().contains(&q)
                             || (idx + 1).to_string().starts_with(&q)
                     })
-                    .map(|(idx, name)| {
+                    .filter(|(_, name)| !name.chars().any(crate::is_unsafe_terminal_char))
+                    .flat_map(|(idx, name)| {
                         let is_pos_int = !name.is_empty()
-                            && !name.starts_with('0')
+                            && (name == "0" || !name.starts_with('0'))
                             && name.bytes().all(|b| b.is_ascii_digit());
-                        let formatted = if name.chars().any(char::is_whitespace) || is_pos_int {
+                        let formatted = if name.chars().any(char::is_whitespace) || is_pos_int
+                            || name.starts_with(['"', '\'']) {
                             format!("\"{name}\"")
                         } else {
                             name.clone()
                         };
                         let active = idx == meta.active_index;
-                        ExArgCandidate::new(
+                        let named = ExArgCandidate::new(
                             name.clone(),
                             if active {
                                 format!("#{} · active", idx + 1)
@@ -5135,12 +5718,26 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                                 "Enter to switch"
                             },
                             format!("{prefix}{formatted}"),
-                        )
+                        );
+                        let index = (idx + 1).to_string();
+                        let by_number = (!q.is_empty() && index.starts_with(&q)
+                            && (name != &index || is_pos_int)).then(|| {
+                            ExArgCandidate::new(
+                                index.clone(), "index", format!("Sheet {name}"),
+                                format!("{prefix}{index}"),
+                            )
+                        });
+                        std::iter::once(named).chain(by_number)
                     })
                     .collect();
                 (
-                    "Syntax: :sheet <name | 1-based index>  │  Switch active Excel worksheet"
-                        .to_string(),
+                    if app.history.has_unsaved_export() && !cmd_tok.ends_with('!') {
+                        "Unsaved changes · save first or use :sheet! <name | index>".into()
+                    } else if cmd_tok.ends_with('!') {
+                        "Choose a name or 1-based index · discards unsaved changes".into()
+                    } else {
+                        "Switch worksheet · enter its name or 1-based index, or open the picker".into()
+                    },
                     cands,
                 )
             } else {
@@ -5192,7 +5789,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                         candidates,
                         is_fs_path: false,
                     },
-                    tail,
+                    head, tail,
                 ));
             }
             let on_off = |b: bool| if b { "ON" } else { "OFF" };
@@ -5255,17 +5852,23 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 is_fs_path: false,
             }
         }
-        "pin" => {
-            let max_pin = view.col_order.len();
+        "pin" | "unpin" => {
+            let unpin = base_cmd == "unpin";
+            let headers = table.headers().is_some();
+            let active = view.visible_pins(headers);
+            let max_pin = if unpin { active } else { app.visible_dims().1 };
             let q = arg_prefix.trim();
             let mut candidates = Vec::new();
-            for n in 0..=max_pin {
+            for n in pin_candidates(q, usize::from(unpin), max_pin, active, pin_boundary(app)) {
                 let s = n.to_string();
-                if !q.is_empty() && !s.starts_with(q) {
-                    continue;
-                }
-                let detail = if n == 0 {
-                    "Unpin all columns".to_string()
+                let detail = if unpin {
+                    format!("Unpin {n} from the right · {} remain pinned", max_pin - n)
+                } else if n == 0 {
+                    "Unpin all manual columns".to_string()
+                } else if view.transposed && headers {
+                    format!("Field names + {} records", n - 1)
+                } else if view.transposed {
+                    format!("First {n} records")
                 } else {
                     let col_lbl = view
                         .col_order
@@ -5278,17 +5881,20 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 };
                 candidates.push(ExArgCandidate::new(
                     s.clone(),
-                    if n == view.pinned_cols { "active" } else { "" },
+                    if !unpin && n == active { "active" } else { "" },
                     detail,
                     format!("{prefix}{s}"),
                 ));
             }
             ExArgPalette {
-                title: " Pin Columns (:pin) ".to_string(),
-                syntax_hint: format!(
-                    "Syntax: :pin <N> │ Freeze first N visible columns (currently pinned: {})",
-                    view.pinned_cols
-                ),
+                title: if unpin { " Unpin Columns (:unpin) " } else { " Pin Columns (:pin) " }.into(),
+                syntax_hint: if view.transposed && headers {
+                    format!(":{base_cmd} [N] · Field names stay visible and count as column 1 · {active} pinned")
+                } else if unpin {
+                    format!(":unpin [N] · Release N from the right or all if omitted · {max_pin} pinned")
+                } else {
+                    format!(":pin [N] · First N visible columns or through cursor · {active} pinned")
+                },
                 candidates,
                 is_fs_path: false,
             }
@@ -5304,22 +5910,45 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
         "clear" | "nf" | "nofilter" | "unfilter" => ExArgPalette {
             title: " Clear Filters (:clear) ".to_string(),
             syntax_hint: format!(
-                "Press Enter to clear all active filters ({} currently active)",
-                view.filter_rules.iter().filter(|r| r.enabled).count()
+                "Clear {} editable filter(s) · {} fixed step(s) remain",
+                view.filter_rules.len(),
+                view.cli_prefix_ops.iter().filter(|op| !matches!(op, crate::ops::PipelineOp::Transpose)).count()
             ),
             candidates: Vec::new(),
             is_fs_path: false,
         },
+        "marked" | "refresh" => ExArgPalette {
+            title: " View ".into(),
+            syntax_hint: if view.marked_parent.is_some() {
+                "Refresh the snapshot and drop unmarked rows · q returns".into()
+            } else if cmd_tok == "marked" {
+                let marks = app.bookmark_counts();
+                if view.transposed {
+                    "Return to the original orientation with :transpose first".into()
+                } else if marks.available == 0 {
+                    format!("No marked rows available{} · Space to mark", marks.exclusions())
+                } else {
+                    format!("Review {} marked rows · {} visible{} · q returns", marks.available, marks.visible, marks.exclusions())
+                }
+            } else {
+                "Press Enter to recompute the view from the in-memory table".into()
+            },
+            candidates: Vec::new(),
+            is_fs_path: false,
+        },
         "cmp" | "compare" => {
-            let vis_bm = app.cached_visible_bookmark_count();
+            let marks = app.bookmark_counts();
+            let vis_bm = marks.visible;
             ExArgPalette {
                 title: " Compare Rows (:cmp) ".to_string(),
-                syntax_hint: if vis_bm >= 2 {
-                    format!("Press Enter to compare {vis_bm} bookmarked rows side-by-side")
+                syntax_hint: if view.transposed {
+                    "Row compare unavailable in transposed view".to_string()
+                } else if let Err(message) = App::check_compare_limit(vis_bm) {
+                    format!("{message}{}", marks.exclusions())
+                } else if vis_bm >= 2 {
+                    format!("Press Enter to compare {vis_bm} visible marked rows{}", marks.exclusions())
                 } else {
-                    format!(
-                        "Mark 2+ rows with Space first ({vis_bm} marked) — or use V visual line selection"
-                    )
+                    format!("{vis_bm} visible marked rows{} · mark 2–6 with Space or use V", marks.exclusions())
                 },
                 candidates: Vec::new(),
                 is_fs_path: false,
@@ -5330,15 +5959,6 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
             syntax_hint: format!(
                 "Press Enter to toggle transposed view (currently: {})",
                 if view.transposed { "ON" } else { "OFF" }
-            ),
-            candidates: Vec::new(),
-            is_fs_path: false,
-        },
-        "unpin" => ExArgPalette {
-            title: " Unpin Columns (:unpin) ".to_string(),
-            syntax_hint: format!(
-                "Press Enter to unpin all frozen columns (currently pinned: {})",
-                view.pinned_cols
             ),
             candidates: Vec::new(),
             is_fs_path: false,
@@ -5374,18 +5994,20 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 is_fs_path: false,
             }
         }
-        "vi" | "vim" => ExArgPalette {
-            title: " Edit Table in Vim (:vi) ".to_string(),
-            syntax_hint: "[:vi --view|--all] [+LINE] · With a range, replace the selected cells.".to_string(),
-            candidates: Vec::new(),
-            is_fs_path: false,
-        },
+        "vi" | "vim" => paths::vim(&prefix, arg_prefix, !range_str.is_empty()),
+        "diffself" => paths::hint(cmd_tok, "Enter: review changes since save · opened: compare original"),
+        "diffonly" | "diffcolumns" | "diffdetail" | "diffmeta" => paths::hint(cmd_tok,
+            if app.comparison_member { "Enter: inspect differences" } else { "Open a comparison with :diffsplit <file> first" }),
+        "nohlsearch" | "noh" | "nohls" => paths::hint(cmd_tok, "Enter: clear highlighting · n/N: resume"),
+        "qa" | "qall" | "quitall" => paths::hint(cmd_tok, if cmd_tok.ends_with('!') { "Discard changes and quit all panes" } else { "Quit all panes" }),
         "q" | "quit" => ExArgPalette {
             title: " Quit (:q) ".to_string(),
-            syntax_hint: if app.comparison_member {
-                "Press Enter to close the current pane"
-            } else {
-                "Press Enter to exit ViTab"
+            syntax_hint: match (app.comparison_member, cmd_tok.ends_with('!'), app.history.has_unsaved_export()) {
+                (true, true, _) => "Discard changes and close this pane",
+                (false, true, _) => "Discard changes and exit ViTab",
+                (_, false, true) => "Unsaved changes · use :w <file> to save first",
+                (true, false, false) => "Press Enter to close the current pane",
+                (false, false, false) => "Press Enter to exit ViTab",
             }
             .to_string(),
             candidates: Vec::new(),
@@ -5394,7 +6016,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
         _ => return None,
     };
 
-    Some(attach_cursor_tail(pal, tail))
+    Some(attach_cursor_tail(pal, head, tail))
 }
 
 /// Completes `cmd.input` in `:` mode using `app`'s live argument drawer as the single source of truth.
@@ -5405,7 +6027,7 @@ pub(crate) fn complete_command_input_for_app(
 ) {
     // 1. If user explicitly highlighted a candidate in the live argument drawer with ↑/↓, accept it!
     if cmd.palette_navigated
-        && let Some(pal) = build_ex_arg_palette(app, &cmd.input, cmd.cursor)
+        && let Some(pal) = live_palette(app, &cmd.input, cmd.cursor)
         && !pal.candidates.is_empty()
     {
         let idx = cmd.selected.min(pal.candidates.len() - 1);
@@ -5429,19 +6051,24 @@ pub(crate) fn complete_command_input_for_app(
     }
 
     // 2. Unified single source of truth: `build_ex_arg_palette` drives Drawer, Tab, and Ghost!
-    if let Some(pal) = build_ex_arg_palette(app, &seed_input, seed_cursor) {
+    if let Some(pal) = live_palette(app, &seed_input, seed_cursor) {
         if pal.candidates.is_empty() {
             return;
         }
         // Preserve shell-like longest common prefix expansion for filesystem paths on first Tab.
-        if pal.is_fs_path && !is_continuing && pal.candidates.len() > 1 {
+        if pal.is_fs_path
+            && !is_continuing
+            && seed_cursor == seed_input.len()
+            && !backward
+            && pal.candidates.len() > 1
+        {
             let heads: Vec<String> = pal
                 .candidates
                 .iter()
                 .map(|c| c.full_input[..c.cursor_pos].to_string())
                 .collect();
             let lcp = longest_common_prefix(&heads);
-            if lcp.len() > seed_cursor {
+            if lcp.len() > seed_cursor && lcp.starts_with(&seed_input) {
                 let tail = &seed_input[seed_cursor..];
                 cmd.input = format!("{lcp}{tail}");
                 cmd.cursor = lcp.len();
@@ -5450,8 +6077,8 @@ pub(crate) fn complete_command_input_for_app(
             }
         }
         if pal.candidates.len() == 1 {
-            if let Some(cand) = pal.candidates.into_iter().next() {
-                cmd.input = cand.full_input;
+            if let Some(cand) = pal.candidates.first() {
+                cmd.input = cand.full_input.clone();
                 cmd.cursor = cand.cursor_pos;
                 cmd.clear_arg_complete();
             }
@@ -5502,7 +6129,13 @@ pub(crate) fn complete_command_input_for_app(
     let Some(&chosen) = pick_candidate(&hits, cmd.selected, backward) else {
         return;
     };
-    let mut inserted = format_palette_command_insert(chosen.name);
+    let mut inserted = if chosen.name == "diffsplit"
+        && matches!(cmd_tok, "vert" | "vertical" | "hor" | "horizontal")
+    {
+        format!("{cmd_tok} diffsplit ")
+    } else {
+        format_palette_command_insert(chosen.name)
+    };
     // Avoid double space when completing a command name before an existing argument tail.
     if tail.starts_with(char::is_whitespace) && inserted.ends_with(' ') {
         inserted.pop();
@@ -5513,8 +6146,7 @@ pub(crate) fn complete_command_input_for_app(
     cmd.selected = 0;
 }
 
-/// Computes Fish-style inline ghost autosuggestion using history first, then `app`'s live argument
-/// drawer (`build_ex_arg_palette`) so Drawer, Tab, and inline ghost never disagree.
+/// Prefer live file completions over history when editing a path.
 pub(crate) fn compute_ghost_suggestion_for_app(
     app: &App,
     cmd: &CommandState,
@@ -5526,6 +6158,19 @@ pub(crate) fn compute_ghost_suggestion_for_app(
         || cmd.palette_navigated
     {
         return None;
+    }
+
+    // Argument completion and Tab operate on the same draft and candidate order.
+    if let Some(pal) = live_palette(app, &cmd.input, cmd.cursor) {
+        let (cand, rest) = pal.candidates.iter().find_map(|cand| {
+            let rest = cand.full_input.strip_prefix(&cmd.input)?;
+            (!rest.is_empty()).then_some((cand, rest))
+        })?;
+        return (!rest.is_empty()).then(|| GhostSuggestion {
+            full: cand.full_input.clone(),
+            suffix: rest.to_owned(),
+            source: GhostSource::Completion,
+        });
     }
 
     // 1. Prefer most recent matching command history (case-sensitive prefix, then case-insensitive).
@@ -5548,31 +6193,6 @@ pub(crate) fn compute_ghost_suggestion_for_app(
                 source: GhostSource::History,
             });
         }
-    }
-
-    // 2. Argument drawer candidates (single source of truth when in argument mode).
-    if let Some(pal) = build_ex_arg_palette(app, &cmd.input, cmd.cursor) {
-        for cand in &pal.candidates {
-            if let Some(rest) = cand.full_input.strip_prefix(&cmd.input)
-                && !rest.is_empty()
-            {
-                return Some(GhostSuggestion {
-                    full: cand.full_input.clone(),
-                    suffix: rest.to_string(),
-                    source: GhostSource::Completion,
-                });
-            }
-        }
-        for cand in &pal.candidates {
-            if let Some(rest) = strip_prefix_ci(&cand.full_input, &cmd.input) {
-                return Some(GhostSuggestion {
-                    full: cand.full_input.clone(),
-                    suffix: rest.to_string(),
-                    source: GhostSource::Completion,
-                });
-            }
-        }
-        return None;
     }
 
     // 3. Command-name completion (strict prefix match against Ex commands).
@@ -5637,6 +6257,86 @@ mod tests {
         .unwrap()
     }
 
+    fn after_row_removal() -> App {
+        let mut app = App::new(make_table(b"id\tvalue\nA\t1\nB\t2\nC\t3\n"), None, None);
+        for _ in 0..2 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        }
+        assert_eq!(app.view().row_indices.as_ref(), &[1, 2]);
+        app
+    }
+
+    #[test]
+    fn rejected_edit_commands_disarm_dot_before_range_and_argument_checks() {
+        for command in [
+            ":999mutate id = \"new\"", "999 vi", "999vim", "999addcol x = 1",
+            "999s/B/C/", "999substitute#B#C#", "'<,'>mutate 1", "vi!", "vim --bad",
+            "mutate missing = 1", "addcol broken", "addcol! broken", "dedup missing",
+            "unpack --bad", "kv --bad", "s/[/x/", "substitute#B#X#bad", "s/B/X/nnz",
+            "s B X", "substitute 中文", "999s B X", ".+1substitute invalid",
+        ] {
+            let mut app = after_row_removal();
+            let step = app.history.step_position();
+            assert!(execute_ex_command(&mut app, command).is_err(), "{command}");
+            app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+            assert_eq!(app.view().row_indices.as_ref(), &[1, 2], "{command}");
+            assert_eq!(app.history.step_position(), step, "{command}");
+        }
+    }
+
+    #[test]
+    fn counts_queries_and_cancelled_command_drafts_preserve_dot() {
+        for command in [
+            "s#B#x#gn", ":1,$substitute/B/x/n", "s/B/none/nic", "s/absent/x/n",
+            "filter $value > 1", "sort id", "stat value", "group id", "crosstab id value",
+        ] {
+            let mut app = after_row_removal();
+            execute_ex_command(&mut app, command).unwrap();
+            if !matches!(app.mode, Mode::Normal) {
+                app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
+            assert_eq!(app.table.cell(1, 0), "B", "{command}");
+            app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+            assert_eq!(app.view().row_indices.as_ref(), &[2], "{command}");
+        }
+        let mut app = after_row_removal();
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        app.paste_input("s/B/changed/");
+        assert!(app.substitute_preview("s/B/changed/").unwrap().is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+        assert_eq!(app.view().row_indices.as_ref(), &[2]);
+    }
+
+    #[test]
+    fn substitution_cancel_and_literal_n_never_restore_a_previous_delete() {
+        for command in ["s/B/X/c", "s/not_found/X/", "s/B/n", "s#B#n", "s/B/B/"] {
+            let mut app = after_row_removal();
+            execute_ex_command(&mut app, command).unwrap();
+            if command.ends_with("/c") {
+                assert!(matches!(app.mode, Mode::Substitute(_)));
+                app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+            }
+            let expected = if command.ends_with('n') { "n" } else { "B" };
+            assert_eq!(app.table.cell(1, 0), expected, "{command}");
+            let step = app.history.step_position();
+            app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+            assert_eq!(app.view().row_indices.as_ref(), &[1, 2], "{command}");
+            assert_eq!(app.history.step_position(), step, "{command}");
+        }
+        let mut app = after_row_removal();
+        for ch in "kVj:".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(execute_ex_command(&mut app, "'<,'>s/B/X/n").is_err());
+        for _ in 0..2 {
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        execute_ex_command(&mut app, "s/B/X/n").unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+        assert_eq!(app.view().row_indices.as_ref(), &[1, 2]);
+    }
+
     #[test]
     fn cli_replay_rejects_external_lists_in_active_rules_and_frozen_cli_prefixes() {
         let temp = tempfile::tempdir().unwrap();
@@ -5671,6 +6371,81 @@ mod tests {
         let mut app = App::new(t, Some("orig.tsv".into()), None);
         let err = execute_ex_command(&mut app, "w").unwrap_err();
         assert!(err.contains("saveas") || err.contains("w!"));
+    }
+
+    #[test]
+    fn transposed_pins_follow_the_display_axis_without_changing_normal_pins() {
+        let mut app = App::new(make_table(b"id\tv\nA\t1\nB\t2\nC\t3\nD\t4\nE\t5\n"), None, None);
+        execute_ex_command(&mut app, "pin 2").unwrap();
+        execute_ex_command(&mut app, "transpose").unwrap();
+        assert_eq!(app.view().visible_pins(true), 0);
+        execute_ex_command(&mut app, "pin 5").unwrap();
+        assert_eq!(app.view().visible_pins(true), 5);
+        assert_eq!(app.view().pinned_cols, 2);
+        app.traverse_history(false);
+        assert_eq!(app.view().visible_pins(true), 0);
+        app.traverse_history(true);
+        assert_eq!(app.view().visible_pins(true), 5);
+        execute_ex_command(&mut app, "filter $v <= 2").unwrap();
+        assert_eq!(app.view().visible_pins(true), 3);
+        execute_ex_command(&mut app, "clear").unwrap();
+        assert_eq!(app.view().visible_pins(true), 5);
+        execute_ex_command(&mut app, "unpin 2").unwrap();
+        assert_eq!(app.view().visible_pins(true), 3);
+        app.cursor.1 = 2;
+        for ch in "g ".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.view().visible_pins(true), 0);
+        execute_ex_command(&mut app, "pin").unwrap();
+        assert_eq!(app.view().visible_pins(true), 3);
+        execute_ex_command(&mut app, "transpose").unwrap();
+        assert_eq!(app.view().visible_pins(true), 2);
+        execute_ex_command(&mut app, "unpin").unwrap();
+        execute_ex_command(&mut app, "transpose").unwrap();
+        assert_eq!(app.view().visible_pins(true), 3);
+        execute_ex_command(&mut app, "pin 999").unwrap();
+        assert_eq!(app.view().visible_pins(true), 6);
+
+        let input = b"A\t1\t2\t3\t4\t5\nB\t6\t7\t8\t9\t10\n";
+        let opts = LoadOptions { has_header: false, ..LoadOptions::default() };
+        let mut app = App::new(DataTable::from_reader(&input[..], false, opts).unwrap(), None, None);
+        execute_ex_command(&mut app, "transpose").unwrap();
+        execute_ex_command(&mut app, "pin 5").unwrap();
+        assert_eq!(app.view().visible_pins(false), 2);
+        assert_eq!(app.view().pinned_cols, 0);
+        execute_ex_command(&mut app, "filter $1 == absent").unwrap();
+        assert_eq!(app.view().visible_pins(false), 0);
+        execute_ex_command(&mut app, "unpin").unwrap();
+        execute_ex_command(&mut app, "clear").unwrap();
+        assert_eq!(app.view().visible_pins(false), 0);
+    }
+
+    #[test]
+    fn unpin_releases_rightmost_columns_and_preserves_redo_on_noop() {
+        let mut app = App::new(make_table(b"a\tb\tc\td\te\n1\t2\t3\t4\t5\n"), None, None);
+        execute_ex_command(&mut app, "pin 5").unwrap();
+        let palette = build_ex_arg_palette(&app, "unpin ", 6).unwrap();
+        assert_eq!(palette.candidates.len(), 5);
+        assert_eq!(palette.candidates[1].full_input, "unpin 2");
+        assert!(palette.candidates[1].detail.contains("3 remain pinned"));
+        execute_ex_command(&mut app, "unpin 2").unwrap();
+        assert_eq!(app.view().pinned_cols, 3);
+        app.traverse_history(false);
+        assert_eq!(app.view().pinned_cols, 5);
+        let step = app.history.step_position();
+        for invalid in ["unpin -1", "unpin 1 2", "unpin!", "1unpin 1"] {
+            assert!(execute_ex_command(&mut app, invalid).is_err(), "{invalid}");
+        }
+        execute_ex_command(&mut app, "unpin 0").unwrap();
+        execute_ex_command(&mut app, "pin 5").unwrap();
+        assert_eq!(app.history.step_position(), step);
+        app.traverse_history(true);
+        assert_eq!(app.view().pinned_cols, 3);
+        execute_ex_command(&mut app, "unpin 9").unwrap();
+        assert_eq!(app.view().pinned_cols, 0);
+        assert!(!app.history.has_unsaved_export());
+        assert_eq!(app.view().col_order, [0, 1, 2, 3, 4]);
     }
 
     #[test]
@@ -5710,6 +6485,513 @@ mod tests {
         assert!(matches!(&app.mode, Mode::FilterModal(state) if state.rules[0].expr == "$id == \" 01 \""));
         execute_ex_command(&mut app, &command).unwrap();
         assert_eq!(app.view().row_indices.as_ref(), &[1]);
+    }
+
+    #[test]
+    fn partial_write_quit_checks_destination_before_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full.tsv");
+        let input = b"id\tvalue\nA\t1\nB\t2\nC\t3\n";
+        let mut app = App::new(make_table(input), None, None);
+        execute_ex_command(&mut app, &format!("saveas {}", full.display())).unwrap();
+        // A clean history is not permission to truncate the saved table.
+        for cmd in ["1,1wq", "1,1wq!", "1,1x"] {
+            assert!(execute_ex_command(&mut app, cmd).is_err(), "{cmd}");
+            assert_eq!(std::fs::read(&full).unwrap(), input);
+        }
+        execute_ex_command(&mut app, "filter $value > 1").unwrap();
+        let subset = dir.path().join("subset.tsv");
+        assert_eq!(execute_ex_command(&mut app, &format!("wq {}", subset.display())).unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read_to_string(&subset).unwrap(), "id\tvalue\nB\t2\nC\t3\n");
+        let position = app.history.step_position();
+        for cmd in ["w", "wq", "wq!", "x", "x!"] {
+            assert!(execute_ex_command(&mut app, cmd).is_err(), "{cmd}");
+        }
+        for _ in 0..2 {
+            assert_eq!(app.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE)), AppAction::Continue);
+        }
+        assert!(app.status_msg.as_deref().unwrap().contains("full copy"));
+        assert_eq!(std::fs::read(&full).unwrap(), input);
+        assert_eq!(app.history.step_position(), position);
+        assert_eq!(app.review_saved_path.as_ref(), Some(&full));
+        assert_eq!(app.history.saved_edit_target(), Some(subset.as_path()));
+        execute_ex_command(&mut app, "clear").unwrap();
+        execute_ex_command(&mut app, "cut 1,1").unwrap();
+        assert!(execute_ex_command(&mut app, "wq").is_err());
+        app.traverse_history(false);
+        execute_ex_command(&mut app, "cut 2,1").unwrap();
+        execute_ex_command(&mut app, "sort value:n").unwrap();
+        assert_eq!(execute_ex_command(&mut app, "wq").unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read_to_string(full).unwrap(), "value\tid\n1\tA\n2\tB\n3\tC\n");
+    }
+
+    #[test]
+    fn marked_save_checks_actual_coverage_before_replacing_the_full_copy() {
+        for count in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("full.tsv");
+            let original = b"id\tvalue\nA\t1\nB\t2\n";
+            let mut app = App::new(make_table(original), None, None);
+            execute_ex_command(&mut app, &format!("saveas {}", path.display())).unwrap();
+            app.history.update_bookmarks(|marks| marks.extend(0..count));
+            app.open_marked_rows().unwrap();
+            let result = execute_ex_command(&mut app, "wq");
+            if count == 2 {
+                assert_eq!(result.unwrap(), AppAction::Quit);
+            } else {
+                assert!(result.unwrap_err().contains("Partial view"));
+            }
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_copy_cannot_be_reencoded_through_a_conflicting_gzip_alias() {
+        for (name, link) in [("full.tsv.gz", "alias.tsv"), ("full.tsv", "alias.tsv.gz")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            let alias = dir.path().join(link);
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            let mut app = App::new(make_table(b"id\tvalue\nA\t1\nB\t2\n"), None, None);
+            execute_ex_command(&mut app, &format!("saveas {}", path.display())).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            app.paste_input("edited");
+            let err = execute_ex_command(&mut app, &format!("wq {}", alias.display())).unwrap_err();
+            assert!(err.contains("Compression differs"), "{err}");
+            assert!(app.history.has_unsaved_export());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_source_comparison_cannot_write_through_an_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.bed");
+        let alias = dir.path().join("alias.tsv");
+        let original = b"chr1\t0\t1\nchr2\t2\t3\nchr3\t4\t5\n";
+        std::fs::write(&source, original).unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let mut app = App::new(make_table(original), Some(alias.clone()), None);
+        app.comparison_peer_path = Some(source.clone());
+        let err = execute_ex_command(&mut app, &format!("1w! {}", alias.display())).unwrap_err();
+        assert!(err.contains("other pane"), "{err}");
+        assert_eq!(std::fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn deleted_value_column_is_not_required_by_an_unrelated_insert() {
+        let mut app = App::new(make_table(b"id\tvalue\nA\t1\nB\t2\n"), None, None);
+        app.cursor = (0, 1);
+        app.paste_input("changed");
+        app.insert_editor_row(1, 0, "added".into()).unwrap();
+        execute_ex_command(&mut app, "cut id").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.tsv");
+        let cmd = format!("wq {}", path.display());
+        assert!(execute_ex_command(&mut app, &cmd).unwrap_err().contains("hidden columns"));
+        app.remove_rows(0, 1);
+        execute_ex_command(&mut app, &cmd).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "id\nadded\nB\n");
+    }
+
+    #[test]
+    fn deleting_the_only_changed_record_still_requires_the_added_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.tsv");
+        let mut app = App::new(make_table(b"id\tvalue\nA\t1\nB\t2\nC\t3\n"), None, None);
+        app.paste_input("A\t9\textra");
+        for ch in "$-dd".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let cmd = format!("wq {}", path.display());
+        assert!(execute_ex_command(&mut app, &cmd).unwrap_err().contains("hidden columns"));
+        assert!(!path.exists());
+        // Carry the structural obligation through a second rebuild.
+        app.insert_editor_row(2, 0, "new".into()).unwrap();
+        assert!(execute_ex_command(&mut app, &cmd).unwrap_err().contains("hidden columns"));
+        assert!(!path.exists());
+        execute_ex_command(&mut app, "cut 1,2").unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('_'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(execute_ex_command(&mut app, &cmd).unwrap(), AppAction::Quit);
+        assert!(std::fs::read_to_string(path).unwrap().starts_with("id\tvalue\tcol_3\n"));
+    }
+
+    #[test]
+    fn role_change_after_saving_sparse_values_cannot_revert_to_source_text() {
+        use crate::tui::row_roles::RowRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("sparse.tsv");
+        let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+        app.paste_input("NEW");
+        execute_ex_command(&mut app, &format!("w {}", saved.display())).unwrap();
+        assert!(app.apply_row_role(1, RowRole::Header).is_err());
+        assert_eq!(app.table.cell(0, 0), "NEW");
+        app.traverse_history(false);
+        app.apply_row_role(1, RowRole::Header).unwrap();
+        assert_eq!(app.table.col_name(0), Some("A"));
+        execute_ex_command(&mut app, "cut 2").unwrap();
+        assert!(execute_ex_command(&mut app, &format!("wq! {}", saved.display())).is_err());
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "id\tval\nNEW\t1\nB\t2\n");
+    }
+
+    #[test]
+    fn role_change_protects_a_rebuilt_header_through_cache_eviction_and_zz() {
+        use crate::tui::row_roles::RowRole;
+
+        let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+        app.apply_row_role(1, RowRole::Header).unwrap();
+        app.insert_editor_row(1, 0, "C".into()).unwrap();
+        for i in 0..20 {
+            execute_ex_command(&mut app, if i % 2 == 0 { "pin 1" } else { "unpin" }).unwrap();
+        }
+        for _ in 0..20 { app.traverse_history(false); }
+        execute_ex_command(&mut app, "cut 1").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("partial.tsv");
+        execute_ex_command(&mut app, &format!("saveas {}", saved.display())).unwrap();
+        assert!(app.history.has_unsaved_export());
+        assert!(app.status_msg.as_deref().unwrap().contains("hidden columns"));
+        std::fs::write(&saved, "KEEP").unwrap();
+        let z = KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE);
+        assert_eq!(app.handle_key(z), AppAction::Continue);
+        assert_eq!(app.handle_key(z), AppAction::Continue);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "KEEP");
+        app.traverse_history(false);
+        assert_eq!(execute_ex_command(&mut app, "wq").unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "## id\tval\nA\t1\nB\t2\nC\t\n");
+    }
+
+    #[test]
+    fn role_change_ignores_generated_padding_in_ragged_headers() {
+        use crate::tui::row_roles::RowRole;
+
+        let data = b"id\tval\nH1\tH2\nB\t2\textra\n";
+        let mut app = App::new(make_table(data), None, None);
+        app.apply_row_role(1, RowRole::Header).unwrap();
+        execute_ex_command(&mut app, "addcol score = 7").unwrap();
+        execute_ex_command(&mut app, "cut 1,2,4").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("subset.tsv");
+        execute_ex_command(&mut app, &format!("wq {}", out.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(out).unwrap(), "## id\tval\nH1\tH2\tscore\nB\t2\t7\n");
+    }
+
+    #[test]
+    fn role_change_loss_of_the_full_copy_after_another_export() {
+        use crate::tui::row_roles::RowRole;
+
+        let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full.tsv");
+        let other = dir.path().join("export.md");
+        app.apply_row_role(0, RowRole::Metadata).unwrap();
+        execute_ex_command(&mut app, &format!("saveas {}", full.display())).unwrap();
+        execute_ex_command(&mut app, &format!("w {}", other.display())).unwrap();
+        execute_ex_command(&mut app, &format!("1w! {}", full.display())).unwrap();
+        assert!(app.history.has_unsaved_export());
+        let prev = std::fs::read(&other).unwrap();
+        assert!(execute_ex_command(&mut app, &format!("wq! {}", other.display())).is_err());
+        assert_eq!(std::fs::read(other).unwrap(), prev);
+        assert_eq!(execute_ex_command(&mut app, "wq").unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read_to_string(full).unwrap(), "## id\tval\nA\t1\nB\t2\n");
+    }
+
+    #[test]
+    fn role_change_undo_after_deleting_the_former_header_requires_its_row() {
+        use crate::tui::row_roles::RowRole;
+
+        for rebuild in [false, true] {
+            let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+            app.apply_row_role(0, RowRole::Data).unwrap();
+            app.remove_rows(0, 1);
+            let dir = tempfile::tempdir().unwrap();
+            let saved = dir.path().join("without.tsv");
+            let other = dir.path().join("other.tsv");
+            execute_ex_command(&mut app, &format!("saveas {}", saved.display())).unwrap();
+            app.traverse_history(false);
+            if rebuild {
+                app.insert_editor_row(3, 0, "C".into()).unwrap();
+            }
+            app.apply_filter_expr("$1 != id".into()).unwrap();
+            let cmd = format!("wq {}", other.display());
+            assert!(execute_ex_command(&mut app, &cmd).is_err());
+            assert!(!other.exists());
+            execute_ex_command(&mut app, "clear").unwrap();
+            assert_eq!(execute_ex_command(&mut app, &cmd).unwrap(), AppAction::Quit);
+            assert!(std::fs::read_to_string(other).unwrap().starts_with("id\tval\nA\t1\nB\t2\n"));
+        }
+    }
+
+    #[test]
+    fn role_change_invalidated_copy_requires_recovery_before_quit() {
+        use crate::tui::row_roles::RowRole;
+
+        for in_header in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let saved = dir.path().join("full.tsv");
+            let other = dir.path().join(if in_header { "subset.tsv" } else { "lossy.md" });
+            let data = b"id\tval\nA\t1\nB\t2\n";
+            let opts = LoadOptions { has_header: !in_header, ..LoadOptions::default() };
+            let table = DataTable::from_reader(&data[..], false, opts).unwrap();
+            let mut app = App::new(table, None, None);
+            app.apply_row_role(0, if in_header { RowRole::Header } else { RowRole::Metadata }).unwrap();
+            execute_ex_command(&mut app, &format!("saveas {}", saved.display())).unwrap();
+            let full = std::fs::read(&saved).unwrap();
+            if in_header {
+                execute_ex_command(&mut app, "cut 1").unwrap();
+                execute_ex_command(&mut app, "w!").unwrap();
+            } else {
+                execute_ex_command(&mut app, "1,1w!").unwrap();
+            }
+            assert_ne!(std::fs::read(&saved).unwrap(), full);
+            assert!(app.history.has_unsaved_export());
+            std::fs::write(&other, "KEEP").unwrap();
+            assert!(execute_ex_command(&mut app, &format!("wq! {}", other.display())).is_err());
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), "KEEP");
+            if in_header {
+                app.traverse_history(false);
+            }
+            assert_eq!(execute_ex_command(&mut app, "wq").unwrap(), AppAction::Quit);
+            assert_eq!(std::fs::read(&saved).unwrap(), full);
+        }
+    }
+
+    #[test]
+    fn role_change_undo_removal_does_not_certify_an_unwritten_insert() {
+        use crate::tui::row_roles::RowRole;
+
+        for rebuild in [false, true] {
+            let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+            app.insert_editor_row(1, 0, "never-saved".into()).unwrap();
+            app.remove_rows(1, 1);
+            let dir = tempfile::tempdir().unwrap();
+            let saved = dir.path().join("saved.tsv");
+            execute_ex_command(&mut app, &format!("saveas {}", saved.display())).unwrap();
+            assert!(!std::fs::read_to_string(&saved).unwrap().contains("never-saved"));
+            app.traverse_history(false);
+            if rebuild {
+                app.insert_editor_row(3, 0, "later".into()).unwrap();
+            }
+            assert_eq!(app.table.cell(1, 0), "never-saved");
+            assert!(app.apply_row_role(2, RowRole::Header).is_err());
+            app.apply_row_role(1, RowRole::Header).unwrap();
+            assert_eq!(app.table.cell(0, 0), "never-saved");
+        }
+    }
+
+    #[test]
+    fn role_change_rejects_unsaved_insertions_but_keeps_unrelated_boundaries() {
+        use crate::tui::row_roles::RowRole;
+
+        for keys in ["oH1\tH2\n", "yyp"] {
+            let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+            for c in keys.chars() {
+                let code = match c {
+                    '\n' => KeyCode::Enter,
+                    '\t' => KeyCode::Tab,
+                    _ => KeyCode::Char(c),
+                };
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            assert_eq!(app.table.num_rows(), 3);
+            let state = (app.cursor, app.history.step_position(), app.table.row_layout());
+            for role in [RowRole::Header, RowRole::Metadata] {
+                assert!(app.apply_row_role(2, role).is_err(), "{keys}");
+                assert_eq!((app.cursor, app.history.step_position(), app.table.row_layout()), state);
+            }
+            // A becomes the header, leaving the inserted row in the body.
+            app.apply_row_role(1, RowRole::Header).unwrap();
+            assert_eq!(app.table.num_rows(), 2);
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("after.tsv");
+            execute_ex_command(&mut app, "filter $1 == B").unwrap();
+            assert!(execute_ex_command(&mut app, &format!("wq {}", out.display())).is_err());
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn role_change_distinguishes_a_saved_insert_from_a_later_append() {
+        use crate::tui::row_roles::RowRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+        app.insert_editor_row(1, 0, "first".into()).unwrap();
+        execute_ex_command(&mut app, &format!("saveas {}", dir.path().join("saved.tsv").display())).unwrap();
+        execute_ex_command(&mut app, "pin 1").unwrap();
+        app.insert_editor_row(3, 0, "second".into()).unwrap();
+        assert!(app.apply_row_role(4, RowRole::Metadata).is_err());
+        app.apply_row_role(2, RowRole::Header).unwrap();
+        assert_eq!(app.table.col_name(0), Some("first"));
+        assert_eq!(app.table.cell(1, 0), "second");
+    }
+
+    #[test]
+    fn role_change_requires_new_data_after_rebuild_unless_explicitly_removed() {
+        use crate::tui::row_roles::RowRole;
+
+        for insert in [false, true] {
+            let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+            app.apply_row_role(0, RowRole::Data).unwrap();
+            if insert {
+                app.insert_editor_row(0, 0, "first".into()).unwrap();
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("data.tsv");
+            let cmd = format!("wq {}", out.display());
+            execute_ex_command(&mut app, "filter $1 != id").unwrap();
+            assert!(execute_ex_command(&mut app, &cmd).is_err(), "{insert}");
+            assert!(!out.exists());
+            execute_ex_command(&mut app, "clear").unwrap();
+            app.remove_rows(usize::from(insert), 1);
+            assert_eq!(execute_ex_command(&mut app, &cmd).unwrap(), AppAction::Quit);
+            let data = std::fs::read_to_string(out).unwrap();
+            assert!(data.ends_with("A\t1\nB\t2\n"));
+            assert!(!data.contains("id"));
+        }
+    }
+
+    #[test]
+    fn role_change_lossy_export_cannot_replace_checkpoint_or_quit() {
+        use crate::tui::row_roles::RowRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("full.tsv");
+        let other = dir.path().join("other.md");
+        let mut app = App::new(make_table(b"id\tval\nA\t1\nB\t2\n"), None, None);
+        execute_ex_command(&mut app, &format!("saveas {}", saved.display())).unwrap();
+        app.apply_row_role(0, RowRole::Metadata).unwrap();
+        std::fs::write(&other, "KEEP").unwrap();
+        for cmd in ["wq!", "x!"] {
+            assert!(execute_ex_command(&mut app, &format!("{cmd} {}", other.display())).is_err());
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), "KEEP");
+        }
+        execute_ex_command(&mut app, &format!("w! {}", other.display())).unwrap();
+        assert!(!std::fs::read_to_string(&other).unwrap().contains("## id"));
+        assert!(app.status_msg.as_deref().unwrap().contains("unsaved"));
+        assert!(execute_ex_command(&mut app, "q").is_err());
+        assert_eq!(app.history.saved_edit_target(), Some(saved.as_path()));
+        assert_eq!(app.review_saved_path.as_deref(), Some(saved.as_path()));
+        execute_ex_command(&mut app, "transpose").unwrap();
+        assert!(execute_ex_command(&mut app, &format!("wq {}", dir.path().join("x.tsv").display())).is_err());
+        app.traverse_history(false);
+        execute_ex_command(&mut app, "w").unwrap();
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "## id\tval\nA\t1\nB\t2\n");
+        app.traverse_history(false);
+        assert!(execute_ex_command(&mut app, &format!("wq! {}", other.display())).is_err());
+        app.traverse_history(true);
+        assert!(!app.history.has_unsaved_export());
+    }
+
+    #[test]
+    fn role_change_requires_each_header_field_after_duplicate_projection() {
+        use crate::tui::row_roles::RowRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("header.tsv");
+        let opts = LoadOptions { has_header: false, ..LoadOptions::default() };
+        let data = b"id\tval\nA\t1\nB\t2\n";
+        let table = DataTable::from_reader(&data[..], false, opts).unwrap();
+        let mut app = App::new(table, None, None);
+        app.apply_row_role(0, RowRole::Header).unwrap();
+        execute_ex_command(&mut app, "cut 1,1").unwrap();
+        let cmd = format!("wq {}", out.display());
+        assert!(execute_ex_command(&mut app, &cmd).is_err());
+        assert!(!out.exists());
+        app.traverse_history(false);
+        assert_eq!(execute_ex_command(&mut app, &cmd).unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read(out).unwrap(), data);
+    }
+
+    #[cfg(feature = "excel")]
+    #[test]
+    fn role_change_excel_is_a_data_export_when_structure_is_lost() {
+        use crate::tui::row_roles::RowRole;
+
+        for action in ["strip", "rename", "metadata"] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("copy.xlsx");
+            let mut app = App::new(make_table(b"## source\nid\tval\n00123\t1\n"), None, None);
+            match action {
+                "strip" => app.delete_front_matter_and_rows(false, true, None),
+                "rename" => app.commit_header_rename(0, "key".into()).unwrap(),
+                _ => app.apply_row_role(app.table.row_layout().metadata_count(), RowRole::Metadata).unwrap(),
+            }
+            assert_eq!(app.table.headers().is_some(), action == "rename");
+            assert!(execute_ex_command(&mut app, &format!("wq! {}", out.display())).is_err(), "{action}");
+            assert!(!out.exists());
+            execute_ex_command(&mut app, &format!("saveas! {}", out.display())).unwrap();
+            assert!(app.history.has_unsaved_export(), "{action}");
+            let (copy, _) = crate::excel::load_excel_sheet(&out, None, action == "rename").unwrap();
+            assert_eq!(copy.cell(0, 0), "00123");
+            assert!(execute_ex_command(&mut app, "q").is_err());
+        }
+    }
+
+    #[test]
+    fn structural_save_rejects_filtered_insert_but_allows_unrelated_filters() {
+        let mut app = App::new(make_table(b"id\tname\n1\tone\n2\ttwo\n"), None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("result.tsv");
+        execute_ex_command(&mut app, "filter $id == 1").unwrap();
+        app.insert_editor_row(1, 0, "3".into()).unwrap();
+        assert_eq!(app.view().row_indices.as_ref(), [0]);
+        let cmd = format!("wq {}", out.display());
+        assert!(execute_ex_command(&mut app, &cmd).is_err());
+        assert!(!out.exists());
+        execute_ex_command(&mut app, &format!("saveas {}", out.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "id\tname\n1\tone\n");
+        assert!(execute_ex_command(&mut app, "q").is_err());
+        execute_ex_command(&mut app, "clear").unwrap();
+        execute_ex_command(&mut app, "filter $id != 2").unwrap();
+        assert_eq!(execute_ex_command(&mut app, "wq").unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "id\tname\n1\tone\n3\t\n");
+    }
+
+    #[test]
+    fn structural_save_tracks_changed_columns_and_preceding_cell_edits() {
+        let mut app = App::new(make_table(b"id\tname\n1\tone\n2\ttwo\n"), None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("result.tsv");
+        app.cursor = (1, 1);
+        app.paste_input("revised");
+        app.cursor = (0, 0);
+        app.paste_input("1\tfirst\textra");
+        app.insert_editor_row(1, 0, "3".into()).unwrap();
+        let cmd = format!("wq {}", out.display());
+        execute_ex_command(&mut app, "filter $id != 2").unwrap();
+        assert!(execute_ex_command(&mut app, &cmd).is_err());
+        assert!(!out.exists());
+        execute_ex_command(&mut app, "clear").unwrap();
+        execute_ex_command(&mut app, "cut id,name").unwrap();
+        assert!(execute_ex_command(&mut app, &cmd).is_err());
+        app.traverse_history(false);
+        assert_eq!(execute_ex_command(&mut app, &cmd).unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(),
+            "id\tname\tcol_3\n1\tfirst\textra\n3\t\t\n2\trevised\t\n");
+    }
+
+    #[test]
+    fn structural_save_invalidates_checkpoint_only_when_its_file_is_overwritten() {
+        let mut app = App::new(make_table(b"id\tname\n1\tone\n"), None, None);
+        app.insert_editor_row(1, 0, "2".into()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("saved.tsv");
+        let copy = dir.path().join("partial.tsv");
+        execute_ex_command(&mut app, &format!("saveas {}", out.display())).unwrap();
+        execute_ex_command(&mut app, &format!("1w {}", copy.display())).unwrap();
+        assert_eq!(execute_ex_command(&mut app, "q").unwrap(), AppAction::Quit);
+        assert!(execute_ex_command(&mut app, "1w").is_err());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "id\tname\n1\tone\n2\t\n");
+        execute_ex_command(&mut app, "1w!").unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "id\tname\n1\tone\n");
+        assert!(execute_ex_command(&mut app, "q").is_err());
+        assert_eq!(execute_ex_command(&mut app, "wq").unwrap(), AppAction::Quit);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "id\tname\n1\tone\n2\t\n");
     }
 
     #[test]
@@ -5880,6 +7162,232 @@ mod tests {
         assert!(matches!(app.mode, Mode::FilterModal(_)));
         execute_ex_command(&mut app, "cut").unwrap();
         assert!(matches!(app.mode, Mode::CutModal(_)));
+    }
+
+    #[test]
+    fn every_listed_ex_spelling_has_context_and_help() {
+        let app = App::new(make_table(b"id\tlabel\n1\talpha\n"), None, None);
+        for spec in COMMANDS {
+            for spelling in std::iter::once(spec.name).chain(spec.aliases.iter().copied()) {
+                let draft = match spelling {
+                    "g/pat/" => "g/".into(),
+                    "v/pat/" => "v/".into(),
+                    _ => format!("{spelling} "),
+                };
+                let palette = build_ex_arg_palette(&app, &draft, draft.len())
+                    .unwrap_or_else(|| panic!("No help for :{draft}"));
+                assert!(!palette.syntax_hint.trim().is_empty(), "{draft}");
+                if matches!(
+                    spec.name,
+                    "clear"
+                        | "clean"
+                        | "header"
+                        | "nohlsearch"
+                        | "diffonly"
+                        | "diffdetail"
+                        | "diffcolumns"
+                        | "diffmeta"
+                        | "cmp"
+                        | "transpose"
+                        | "cli"
+                        | "help"
+                        | "q"
+                        | "q!"
+                        | "qa"
+                        | "qa!"
+                ) {
+                    assert!(palette.candidates.is_empty(), "{draft}");
+                }
+            }
+        }
+        for (draft, message) in [
+            ("1,2mw ", "not supported"),
+            ("1,2diffsplit ", "not supported"),
+            ("diffsplit! ", "does not accept !"),
+            ("sam flag ", "Open a SAM table"),
+            ("1,2vcf filter ", "does not accept"),
+            ("quit! ", "Discard"),
+        ] {
+            let palette = build_ex_arg_palette(&app, draft, draft.len()).unwrap();
+            assert!(
+                palette.syntax_hint.contains(message),
+                "{draft}: {palette:?}"
+            );
+            assert!(palette.candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn space_after_substitute_flags_ends_completion_without_changing_the_command() {
+        let data = format!("type\n{}", "exon exon\n".repeat(10));
+        let mut app = App::new(make_table(data.as_bytes()), None, None);
+        let draft = "1,10s/exon//c";
+        app.command_history.push(format!("{draft} g"));
+        for ch in format!(":{draft}").chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let Mode::Command(cmd) = &app.mode else { panic!() };
+        assert_eq!(compute_ghost_suggestion_for_app(&app, cmd).unwrap().suffix, "g");
+
+        for code in [KeyCode::Char(' '), KeyCode::Tab, KeyCode::Right] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            let Mode::Command(cmd) = &app.mode else { panic!() };
+            assert_eq!(cmd.input, format!("{draft} "));
+            assert!(compute_ghost_suggestion_for_app(&app, cmd).is_none());
+            assert!(live_palette(&app, &cmd.input, cmd.cursor).unwrap().candidates.is_empty());
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Substitute(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.table.cell(0, 0), " exon");
+        assert_eq!(app.table.cell(9, 0), " exon");
+    }
+
+    #[test]
+    fn middle_completion_preserves_replacement_flags_and_rejects_unrelated_path_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("output.txt"), "id\n1\n").unwrap();
+        let mut app = App::new(make_table(b"id\tlabel\n1\talpha\n"), None, None);
+        app.cursor.1 = 1;
+        let mut cmd = CommandState {
+            input: "s/ala/beta/g".into(),
+            cursor: "s/al".len(),
+            ..Default::default()
+        };
+        complete_command_input_for_app(&app, &mut cmd, false);
+        assert_eq!(cmd.input, "s/alpha/beta/g");
+
+        let head = format!("in @{}/ou", dir.path().display());
+        let draft = format!("{head}.csv:$id");
+        let palette = build_ex_arg_palette(&app, &draft, head.len()).unwrap();
+        assert!(palette.candidates.is_empty());
+    }
+
+    fn completion_table_for_command(input: &str, default: &App) -> Option<App> {
+        use crate::table::BioFormat;
+        let (format, text) = if input.starts_with("bed ") {
+            (BioFormat::Bed, "chr1\t1\t3\n")
+        } else if input.starts_with("sam ") {
+            (BioFormat::Sam, "@SQ\tSN:chr1\tLN:100\nr1\t0\tchr1\t1\t60\t1M\t*\t0\t0\tA\tF\n")
+        } else if input.starts_with("vcf ") {
+            (BioFormat::Vcf, include_str!("../../tests/fixtures/vcf-filter.vcf"))
+        } else {
+            return None;
+        };
+        let t = DataTable::from_reader_with_format(text.as_bytes(), false, default.load_opts, format).unwrap();
+        Some(App::new(t, None, None))
+    }
+
+    #[test]
+    fn context_completions_respect_flags_roles_and_history() {
+        let mut app = App::new(make_table(b"id\tlabel\n1\tx\n2\ty\n"), None, None);
+        for (input, expect) in [
+            ("vertical d", "vertical diffsplit "),
+            ("diffsplit --key $", "diffsplit --key $1"),
+            ("w -d se", "w -d semicolon"),
+            ("1,2vi ", "1,2vi +1"),
+            ("sam flag !du", "sam flag !duplicate"),
+            ("bed extend 2 --g", "bed extend 2 --genome "),
+            (r"s/\(a\)/\", r"s/\(a\)/\1"),
+            ("s/a/b/g", "s/a/b/gc"),
+        ] {
+            let native = completion_table_for_command(input, &app);
+            let pal = build_ex_arg_palette(native.as_ref().unwrap_or(&app), input, input.len()).unwrap();
+            assert!(
+                pal.candidates.iter().any(|c| c.full_input == expect),
+                "{input}: {pal:?}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let draft = format!("w {}/new.tx", dir.path().display());
+        app.command_history.push(format!("{draft}wrong"));
+        app.mode = Mode::Command(CommandState {
+            input: draft.clone(),
+            cursor: draft.len(),
+            ..Default::default()
+        });
+        let before = app.mode.clone();
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Help(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.mode, before);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(&app.mode,Mode::Command(c) if c.input==format!("{draft}t")));
+        assert!(!dir.path().join("new.txt").exists());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+            "id\tlabel\n1\tx\n2\ty\n"
+        );
+    }
+
+    #[test]
+    fn complete_paths_at_cursor_and_keep_diff_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display();
+        let mut app = App::new(make_table(b"id\tlabel\n1\tx\n"), None, None);
+        for file in ["output.txt", "other table.tsv"] {
+            std::fs::write(dir.path().join(file), "id\tlabel\n1\ty\n").unwrap();
+        }
+        for (draft, expected) in [
+            ("w ROOT/ou|.txt", "w ROOT/output.txt"),
+            ("w ROOT/ou|tput.txt", "w ROOT/output.txt"),
+            ("w -d ',' ROOT/new.tx|", "w -d ',' ROOT/new.txt"),
+            (
+                "diffsplit ROOT/oth| --key id",
+                "diffsplit \"ROOT/other table.tsv\" --key id",
+            ),
+            (
+                "vert diffsplit \"ROOT/oth| table.tsv\" --key id",
+                "vert diffsplit \"ROOT/other table.tsv\" --key id",
+            ),
+            (
+                "horizontal diffsplit --key i| ROOT/output.txt",
+                "horizontal diffsplit --key id ROOT/output.txt",
+            ),
+            (
+                "diffsplit ROOT/output.txt --columns n|",
+                "diffsplit ROOT/output.txt --columns name",
+            ),
+            (
+                "bed check --genome ROOT/ou|",
+                "bed check --genome ROOT/output.txt",
+            ),
+            ("sam write ROOT/new.s|", "sam write ROOT/new.sam"),
+            ("in @ROOT/ou|.txt:$id", "in @ROOT/output.txt:$id"),
+            (
+                "in @\"ROOT/oth| table.tsv\":$id",
+                "in @\"ROOT/other table.tsv\":$id",
+            ),
+            ("saveas ROOT/new.tx|", "saveas ROOT/new.txt"),
+            ("wq ROOT/new.tsv.|", "wq ROOT/new.tsv.gz"),
+            ("tomd ROOT/new.m|", "tomd ROOT/new.md"),
+            (
+                "bed extend 10 --genome ROOT/ou|",
+                "bed extend 10 --genome ROOT/output.txt",
+            ),
+            ("vcf write! ROOT/new.v|", "vcf write! ROOT/new.vcf"),
+        ] {
+            let draft = draft.replace("ROOT", &root.to_string());
+            let cursor = draft.find('|').unwrap();
+            let mut native = completion_table_for_command(&draft, &app);
+            let app = native.as_mut().unwrap_or(&mut app);
+            app.mode = Mode::Command(CommandState {
+                input: draft.replace('|', ""),
+                cursor,
+                ..Default::default()
+            });
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            let Mode::Command(cmd) = &app.mode else {
+                panic!("Tab executed {draft}")
+            };
+            assert_eq!(
+                cmd.input,
+                expected.replace("ROOT", &root.to_string()),
+                "{draft}"
+            );
+            assert!(cmd.input.is_char_boundary(cmd.cursor));
+        }
     }
 
     #[test]
@@ -6062,6 +7570,28 @@ mod tests {
     }
 
     #[test]
+    fn restored_wide_cell_can_become_metadata_before_an_insert() {
+        use crate::tui::row_roles::RowRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("saved.tsv");
+        let input = b"report\tversion\tnote\nbuild\tv1\told\nid\tname\n1\talpha\n";
+        let mut app = App::new(make_table(input), None, None);
+        app.cursor.1 = 2;
+        app.paste_input("new");
+        execute_ex_command(&mut app, &format!("saveas {}", out.display())).unwrap();
+        app.paste_input("old");
+        app.apply_row_role(2, RowRole::Header).unwrap();
+        assert_eq!(app.table.num_cols(), 2);
+        app.insert_editor_row(1, 0, "2".into()).unwrap();
+        assert_eq!(execute_ex_command(&mut app, "wq").unwrap(), AppAction::Quit);
+        let saved = DataTable::from_path(&out, LoadOptions::default()).unwrap();
+        assert_eq!(saved.meta_lines(), ["## report\tversion\tnote", "## build\tv1\told"]);
+        assert_eq!(saved.row_cells(0), ["1", "alpha"]);
+        assert_eq!(saved.row_cells(1), ["2", ""]);
+    }
+
+    #[test]
     fn force_write_preserves_rows_reclassified_as_metadata() {
         use crate::tui::row_roles::RowRole;
 
@@ -6094,7 +7624,8 @@ mod tests {
         assert_eq!(reopened.cell(0, 0), "");
 
         execute_ex_command(&mut app, "filter $1 == \"missing\"").unwrap();
-        execute_ex_command(&mut app, "w").unwrap();
+        assert!(execute_ex_command(&mut app, "w").is_err());
+        execute_ex_command(&mut app, "w!").unwrap();
         let reopened = DataTable::from_path(&out, opts).unwrap();
         assert_eq!(reopened.meta_lines(), &["## run"]);
         assert_eq!(reopened.num_rows(), 0);
@@ -6362,6 +7893,9 @@ mod tests {
         assert_eq!(app.view().row_indices.as_ref(), &[0, 1]);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.view().row_indices.len(), 4);
+        assert!(matches!(app.mode, Mode::GroupModal(ref g) if g.summary.rows[g.cursor].key == "TP53"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.mode, Mode::Normal);
 
         // :tomd full visible, :1,2tomd, :'<,'>tomd (VisualBlock), and :tomd <file>
         execute_ex_command(&mut app, "tomd").unwrap();
@@ -6433,6 +7967,157 @@ mod tests {
         assert_eq!(app.view().col_order, vec![0, 1, 2, 3]);
         execute_ex_command(&mut app, "cut -f --complement 1,2").unwrap();
         assert_eq!(app.view().col_order, vec![2, 3]);
+    }
+
+    #[test]
+    fn unpack_star_completion_discovers_visible_keys_beyond_the_preview_sample() {
+        let mut data = String::from("meta\tattributes\tgroup\n");
+        for _ in 0..200 {
+            data.push_str("attributes=red\tID=A\tkeep\n");
+        }
+        data.push_str("attributes=blue\tID=B;Late=found\tkeep\n");
+        data.push_str("attributes=green\tID=C;Hidden=1\tdrop\n");
+        let mut app = App::new(make_table(data.as_bytes()), None, None);
+        execute_ex_command(&mut app, "filter $group == keep").unwrap();
+        for ch in ":unpack attributes:".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::Command(c) if c.input == "unpack attributes:*"));
+        assert_eq!(app.table.extra_col_count(), 0);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.view().col_order, [0, 3, 4, 2]);
+        assert_eq!(app.table.col_name(4), Some("Late"));
+        assert_eq!(app.table.cell(200, 4), "found");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(app.table.extra_col_count(), 0);
+        assert_eq!(app.visible_dims(), (201, 3));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(app.table.cell(200, 4), "found");
+        execute_ex_command(&mut app, "unpack +attributes:*").unwrap();
+        assert_eq!(app.table.extra_col_count(), 2);
+    }
+
+    #[test]
+    fn unpack_star_rejects_mixed_and_partial_keys_without_affecting_the_table() {
+        let mut app = App::new(make_table(b"id\tattrs\nA\tID=a;Name=A\n"), None, None);
+        for args in ["attrs:*,ID", "attrs:*,", "attrs:*,*", "attrs:ID,*", "attrs:N*", "attrs:* ID", ":* ID", "attrs *"] {
+            assert!(execute_ex_command(&mut app, &format!("unpack {args}")).is_err(), "{args}");
+            assert_eq!(app.table.extra_col_count(), 0);
+            assert!(!app.history.can_undo());
+        }
+        let input = "unpack +attrs:ID,";
+        let palette = build_ex_arg_palette(&app, input, input.len()).unwrap();
+        assert!(palette.candidates.iter().all(|c| c.label != "*"));
+    }
+
+    #[test]
+    fn unpack_rollback_keeps_header_undo_and_hidden_rename_save_guard() {
+        let input = b"id\tattr\nA\tDP=11\nB\tDP=12\n";
+        for strip in [false, true] {
+            let mut app = App::new(make_table(input), None, None);
+            if strip {
+                app.delete_front_matter_and_rows(false, true, None);
+            } else {
+                app.commit_header_rename(1, "id".into()).unwrap();
+            }
+            // Only the low-level call sees this positional sort. The Ex
+            // command freezes sorting before it changes the projection.
+            let mut view = app.view().clone();
+            view.set_sort(&app.table, Some(crate::ops::parse_sort_spec(&["2".into()]).unwrap())).unwrap();
+            let step = app.history.step_position();
+            assert!(crate::ops::apply_unpack(&mut app.table, &view, 1, None, false).is_err());
+            assert_eq!(app.history.step_position(), step);
+            if !strip {
+                execute_ex_command(&mut app, "cut 1").unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let out = dir.path().join("missing.tsv");
+                assert!(execute_ex_command(&mut app, &format!("wq {}", out.display())).is_err());
+                assert!(!out.exists());
+                app.traverse_history(false);
+            }
+            app.traverse_history(false);
+            assert_eq!(app.table.col_name(0), Some("id"));
+            assert_eq!(app.table.col_name(1), Some("attr"));
+        }
+        let mut app = App::new(make_table(input), None, None);
+        for ch in "kddls".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        execute_ex_command(&mut app, "unpack $2:DP").unwrap();
+        assert_eq!(app.table.cell(0, 2), "11");
+        app.traverse_history(false);
+        app.traverse_history(false);
+        assert!(app.table.headers().is_none());
+        app.traverse_history(false);
+        assert_eq!(app.table.col_name(1), Some("attr"));
+    }
+
+    #[test]
+    fn marked_unpack_suspends_disabled_parent_only_when_fields_are_added() {
+        for (command, creates) in [
+            ("unpack +attr:k", false),
+            ("unpack +attr:k,z", true),
+            ("addcol label = 1", true),
+        ] {
+            let mut app = App::new(make_table(b"id\tattr\nA\tk=1;z=B\nB\tk=2;z=A\n"), None, None);
+            execute_ex_command(&mut app, "unpack +attr:k").unwrap();
+            execute_ex_command(&mut app, "filter $NF == 1").unwrap();
+            for code in [KeyCode::Char('F'), KeyCode::Char(' '), KeyCode::Enter] {
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            assert!(!app.view().filter_rules[0].enabled);
+            app.history.update_bookmarks(|marks| { marks.insert(0); });
+            app.open_marked_rows().unwrap();
+            execute_ex_command(&mut app, command).unwrap();
+            assert!(app.pop_filter_or_drilldown());
+            assert_eq!(app.view().suspended_filters.get(0).is_some(), creates, "{command}");
+            assert_eq!(app.view().row_indices.as_ref(), &[0, 1]);
+        }
+    }
+
+    #[test]
+    fn marked_unpack_checks_new_keys_before_mutating_parent_or_history() {
+        let input = b"id\tNF\tattr\nfirst\t1\tk=1;z=B\nsecond\t2\tk=2;z=A\n";
+        for command in ["filter $NF ~ /k=1/", "filter $0 ~ /k=1/", "filter $* ~ /k=1/", "sort $NF"] {
+            let mut app = App::new(make_table(input), None, None);
+            execute_ex_command(&mut app, command).unwrap();
+            let parent = app.view().clone();
+            app.history.update_bookmarks(|marks| { marks.insert(0); });
+            app.open_marked_rows().unwrap();
+            let before = app.view().clone();
+            let step = app.history.step_position();
+            for unpack in ["unpack +attr:z", "kv +attr:*"] {
+                let error = execute_ex_command(&mut app, unpack).unwrap_err();
+                assert!(error.contains("fixed column"), "{command}: {error}");
+                assert_eq!(app.view(), &before);
+                assert_eq!(app.table.num_cols(), 3);
+                assert_eq!(app.history.step_position(), step);
+            }
+            assert!(app.pop_filter_or_drilldown());
+            assert_eq!(app.view().row_indices, parent.row_indices);
+            assert_eq!(app.view().sort_spec, parent.sort_spec);
+            assert_eq!(app.view().filter_rules, parent.filter_rules);
+        }
+        let mut app = App::new(make_table(input), None, None);
+        execute_ex_command(&mut app, r#"filter ${NF} == 1 && $id != "$NF" && $id !~ /\$NF/"#).unwrap();
+        app.history.update_bookmarks(|marks| { marks.insert(0); });
+        app.open_marked_rows().unwrap();
+        execute_ex_command(&mut app, "unpack +attr:k").unwrap();
+        assert!(app.pop_filter_or_drilldown());
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
+        assert_eq!(app.table.cell(1, 3), "2");
+        execute_ex_command(&mut app, "sort $NF").unwrap();
+        app.open_marked_rows().unwrap();
+        let before = app.view().clone();
+        assert!(execute_ex_command(&mut app, "unpack +attr:k,z").is_err());
+        assert_eq!(app.view(), &before);
+        assert_eq!(app.table.num_cols(), 4);
+        execute_ex_command(&mut app, "unpack +attr:k").unwrap();
+        assert_eq!(app.table.num_cols(), 4);
+        assert!(app.pop_filter_or_drilldown());
+        assert_eq!(app.view().col_order, [0, 1, 2, 3]);
     }
 
     #[test]
@@ -7000,10 +8685,14 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        for command in ["vi", "w", "w!", "saveas", "bed", "sam", "vcf", "substitute", "tomd", "tomd!", "wq"] {
+        for command in ["vi", "w", "w!", "saveas", "bed", "sam", "vcf", "substitute", "tomd", "tomd!", "wq", "mutate"] {
             assert!(range_hits.contains(&command), "Missing {command} in {range_hits:?}");
         }
-        assert_eq!(range_hits.len(), 11);
+        assert_eq!(range_hits.len(), 12);
+        let draft = "'<,'>mutate upper($ge";
+        let palette = build_ex_arg_palette(&app, draft, draft.len()).unwrap();
+        assert!(palette.syntax_hint.contains("preview"));
+        assert_eq!(palette.candidates[0].full_input, "'<,'>mutate upper($gene");
     }
 
     #[cfg(feature = "excel")]
@@ -7011,15 +8700,8 @@ mod tests {
     fn excel_ex_write_guard_and_sheet_switching() {
         use rust_xlsxwriter::Workbook;
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "vitab_ex_excel_{}_{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let src_xlsx = dir.join("book.xlsx");
 
         let mut wb = Workbook::new();
@@ -7043,6 +8725,20 @@ mod tests {
         let (table, meta) = crate::excel::load_excel_sheet(&src_xlsx, None, true).unwrap();
         let mut app = App::new(table, Some(src_xlsx.clone()), None);
         app.excel_meta = Some(meta);
+
+        let original = std::fs::read(&src_xlsx).unwrap();
+        for cmd in ["w!".to_owned(), format!("saveas! {}", src_xlsx.display())] {
+            assert!(execute_ex_command(&mut app, &cmd).unwrap_err().contains("workbook"));
+        }
+        #[cfg(unix)]
+        {
+            let alias = dir.join("book-alias.tsv");
+            std::os::unix::fs::symlink(&src_xlsx, &alias).unwrap();
+            assert!(execute_ex_command(&mut app, &format!("w! {}", alias.display())).is_err());
+            assert!(execute_ex_command(&mut app, &format!("tomd! {}", alias.display())).is_err());
+        }
+        assert_eq!(std::fs::read(&src_xlsx).unwrap(), original);
+        assert!(app.save_target.is_none());
 
         // `:w out.xlsx` refused without `!`
         let out_xlsx = dir.join("out.xlsx");
@@ -7101,19 +8797,19 @@ mod tests {
         assert!(execute_ex_command(&mut app, "sheet 2").unwrap_err().contains(":sheet!"));
         assert!(execute_ex_command(&mut app, "sheet! 99").is_err());
         assert_eq!(app.save_target.as_deref(), Some(saved.as_path()));
+        assert_eq!(app.review_saved_path.as_deref(), Some(saved.as_path()));
         assert!(app.history.has_unsaved_export());
         execute_ex_command(&mut app, "sheet! 2").unwrap();
         assert_eq!(app.excel_meta.as_ref().unwrap().active_index, 1);
         assert_eq!(app.table.cell(0, 0), "TP53");
         assert!(app.save_target.is_none());
+        assert_eq!(app.review_saved_path, app.source_path);
         assert!(!app.history.has_unsaved_export());
         assert!(!app.history.can_undo());
 
         // Bare `:sheet` opens Mode::SheetPicker
         execute_ex_command(&mut app, "sheet").unwrap();
         assert!(matches!(app.mode, crate::tui::Mode::SheetPicker(_)));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7493,7 +9189,7 @@ mod tests {
         assert!(pal_unp_k.title.contains("keep source"));
         let pal_w_ext = build_ex_arg_palette(&app, "w out.", "w out.".len()).expect(":w out.");
         assert!(pal_w_ext.candidates.iter().any(|c| c.full_input == "w out.tsv"));
-        assert!(pal_w_ext.candidates.iter().any(|c| c.full_input == "w out.xlsx"));
+        assert_eq!(pal_w_ext.candidates.iter().any(|c| c.full_input == "w out.xlsx"), cfg!(feature = "excel"));
     }
 
     #[test]

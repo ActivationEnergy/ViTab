@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::expr::{
     ExprError, format_col_expr_ref, format_named_col_ref, validate_syntax,
 };
-use crate::ops::{FilterRule, OpsError, TableView};
+use crate::ops::{FilterRule, OpsError, SuspendedFilters, TableView};
 use crate::summary::{
     ColSummary, FreqFilterKind, FreqItem, GroupAggSpec, GroupSummary, build_drilldown_filter,
     build_exclude_filter, cmp_smart_label, compute_group_summary, initial_col_summary, load_col_frequencies,
@@ -45,6 +45,17 @@ pub(crate) fn prefix_ghost_suffix(query: &str, candidate: &str) -> Option<(Strin
 // ---------------------------------------------------------------------------
 // Column Autocomplete
 // ---------------------------------------------------------------------------
+
+pub(super) fn literal_search_ghost(query: &str, candidate: &str) -> Option<(String, String)> {
+    if candidate.is_empty() || candidate.chars().any(crate::is_unsafe_terminal_char) {
+        return None;
+    }
+    let escaped = regex::escape(candidate);
+    if query.is_empty() {
+        return Some((escaped.clone(), escaped));
+    }
+    prefix_ghost_suffix(query, &escaped)
+}
 
 /// A single fuzzy-completion candidate for `$` column references or ChipPicker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,6 +439,7 @@ pub fn handle_col_jump_key(app: &mut App, key: KeyEvent) -> AppAction {
                         .position(|&p| p == item.phys_col)
                 });
                 if let Some(col_idx) = vis_col {
+                    app.table_focus = super::TableFocus::Data;
                     if app.view().transposed {
                         app.cursor.0 = col_idx;
                     } else {
@@ -626,7 +638,7 @@ pub fn handle_sheet_picker_key(app: &mut App, key: KeyEvent) -> AppAction {
             }
             if !state.query.trim().is_empty() {
                 app.status_msg = Some(format!(
-                    "No sheet matching '{}' (Esc to cancel)",
+                    "No entry matching '{}' (Esc to cancel)",
                     state.query.trim()
                 ));
                 app.mode = Mode::SheetPicker(state);
@@ -890,6 +902,7 @@ pub enum FilterEditMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FilterSnapshot {
     rules: Vec<FilterRule>,
+    suspended: SuspendedFilters,
     cursor: usize,
     text_cursor: usize,
 }
@@ -899,6 +912,8 @@ struct FilterSnapshot {
 pub struct FilterModalState {
     pub initial_draft: Option<String>,
     pub rules: Vec<FilterRule>,
+    pub(super) suspended: SuspendedFilters,
+    yank_binding: Option<crate::expr::SuspendedFilter>,
     pub cursor: usize,
     pub edit_mode: FilterEditMode,
     pub text_cursor: usize,
@@ -906,7 +921,7 @@ pub struct FilterModalState {
     pub autocomplete: Option<AutocompleteState>,
     pub syntax_status: Result<(), String>,
     pub error_rule_idx: Option<usize>,
-    pub(super) error_byte_pos: Option<usize>,
+    pub(super) error_span: Option<std::ops::Range<usize>>,
     pub preview_match_count: Option<usize>,
     pub(super) preview_error: Option<String>,
     pub(super) preview_revision: u64,
@@ -926,6 +941,8 @@ impl Default for FilterModalState {
         Self {
             initial_draft: None,
             rules: Vec::new(),
+            suspended: SuspendedFilters::default(),
+            yank_binding: None,
             cursor: 0,
             edit_mode: FilterEditMode::Normal,
             text_cursor: 0,
@@ -933,7 +950,7 @@ impl Default for FilterModalState {
             autocomplete: None,
             syntax_status: Ok(()),
             error_rule_idx: None,
-            error_byte_pos: None,
+            error_span: None,
             preview_match_count: None,
             preview_error: None,
             preview_revision: 0,
@@ -982,6 +999,7 @@ impl FilterModalState {
         let mut state = Self {
             initial_draft,
             rules,
+            suspended: app.view().suspended_filters.clone(),
             cursor,
             edit_mode,
             text_cursor,
@@ -997,6 +1015,7 @@ impl FilterModalState {
     fn snapshot(&self) -> FilterSnapshot {
         FilterSnapshot {
             rules: self.rules.clone(),
+            suspended: self.suspended.clone(),
             cursor: self.cursor,
             text_cursor: self.text_cursor,
         }
@@ -1009,6 +1028,7 @@ impl FilterModalState {
 
     fn restore_snapshot(&mut self, snap: FilterSnapshot) {
         self.rules = snap.rules;
+        self.suspended = snap.suspended;
         self.cursor = snap.cursor;
         self.text_cursor = snap.text_cursor;
         self.clamp_cursors();
@@ -1044,12 +1064,18 @@ impl FilterModalState {
             if !rule.enabled {
                 continue;
             }
+            if self.suspended.get(idx).is_some() {
+                self.error_span = Some(0..rule.expr.len());
+                self.syntax_status = Err("Restore the field or use S to replace the rule".into());
+                self.error_rule_idx = Some(idx);
+                return;
+            }
             if rule.expr.trim().is_empty() {
                 has_enabled_blank = true;
                 continue;
             }
-            if let Err(err) = validate_syntax(&rule.expr, &app.table, col_order) {
-                self.error_byte_pos = err.byte_position();
+            if let Err(err) = crate::expr::validate_draft(&rule.expr, &app.table, col_order) {
+                self.error_span = crate::expr::draft_error_span(&rule.expr, &err);
                 self.syntax_status = Err(err.to_string());
                 self.error_rule_idx = Some(idx);
                 return;
@@ -1057,7 +1083,7 @@ impl FilterModalState {
         }
         self.syntax_status = Ok(());
         self.error_rule_idx = None;
-        self.error_byte_pos = None;
+        self.error_span = None;
 
         if !self.rules.iter().any(|r| r.enabled && !r.expr.trim().is_empty()) {
             self.preview_match_count = (!has_enabled_blank).then_some(self.preview_total_rows);
@@ -1070,7 +1096,8 @@ impl FilterModalState {
             self.preview_revision = revision;
             return;
         }
-        let result = app.view().preview_filter_count(&app.table, &self.rules, None);
+        let rules = normalized_filter_rules(self.rules.clone());
+        let result = app.view().preview_filter_count(&app.table, &rules, None);
         self.set_preview_result(result);
     }
 
@@ -1400,7 +1427,10 @@ fn sync_live_autocomplete(app: &App, fm: &mut FilterModalState, force_open: bool
         match ctx {
             AtContext::Path { at_pos, raw_prefix } => {
                 let path_prefix = ex::unquote_at_file_prefix(&raw_prefix);
-                let items = complete_at_file_items(app, &path_prefix);
+                let mut items = complete_at_file_items(app, &path_prefix);
+                items.retain(|item| {
+                    ex::at_file_edit(&item.display_label, &raw_prefix, &expr[end..]).is_some()
+                });
                 fm.autocomplete = Some(AutocompleteState {
                     query_start: at_pos,
                     kind: AutocompleteKind::AtFilePath,
@@ -1674,11 +1704,29 @@ pub(crate) fn handle_filter_modal_key(app: &mut App, key: KeyEvent) -> AppAction
     AppAction::Continue
 }
 
+pub(super) fn normalized_filter_rules(mut rules: Vec<FilterRule>) -> Vec<FilterRule> {
+    for rule in &mut rules {
+        if let std::borrow::Cow::Owned(expr) = ex::paths::normalize_filter_paths(&rule.expr) {
+            rule.expr = expr;
+        }
+    }
+    rules
+}
+
 fn apply_filter_modal_rules(app: &mut App, fm: &mut FilterModalState) -> bool {
     fm.autocomplete = None;
     fm.pending_insert_ctrl_r = false;
     fm.dirty_in_insert = false;
-    fm.rules.retain(|r| !r.expr.trim().is_empty());
+    let mut kept = 0;
+    fm.rules.retain(|rule| {
+        if rule.expr.trim().is_empty() {
+            fm.suspended.remove_rule(kept);
+            false
+        } else {
+            kept += 1;
+            true
+        }
+    });
     fm.clamp_cursors();
     fm.revalidate(app);
     if let Err(ref err) = fm.syntax_status {
@@ -1686,7 +1734,8 @@ fn apply_filter_modal_rules(app: &mut App, fm: &mut FilterModalState) -> bool {
         return false;
     }
     let mut next_view = app.view().clone();
-    match next_view.set_filter_rules(&app.table, fm.rules.clone()) {
+    next_view.suspended_filters = fm.suspended.clone();
+    match next_view.set_filter_rules(&app.table, normalized_filter_rules(fm.rules.clone())) {
         Ok(()) => {
             let count = next_view.row_indices.len();
             app.push_view(next_view);
@@ -1718,6 +1767,7 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
                 if !fm.rules.is_empty() {
                     fm.push_undo();
                     let removed = fm.rules.remove(fm.cursor);
+                    fm.yank_binding = fm.suspended.remove_rule(fm.cursor);
                     fm.yank_buf = Some(removed);
                     fm.clamp_cursors();
                     fm.revalidate(app);
@@ -1730,6 +1780,8 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
                     let idx = fm.cursor.min(fm.rules.len() - 1);
                     let removed: Vec<FilterRule> = fm.rules.drain(idx..).collect();
                     if let Some(first) = removed.into_iter().next() {
+                        fm.yank_binding = fm.suspended.get(idx).cloned();
+                        fm.suspended.truncate(idx);
                         fm.yank_buf = Some(first);
                     }
                     fm.clamp_cursors();
@@ -1811,6 +1863,7 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
             }
             ('y', KeyCode::Char('y')) if plain => {
                 if let Some(rule) = fm.rules.get(fm.cursor) {
+                    fm.yank_binding = fm.suspended.get(fm.cursor).cloned();
                     fm.yank_buf = Some(rule.clone());
                     fm.status_msg = Some("Yanked filter rule".to_string());
                 }
@@ -1900,6 +1953,7 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
                     fm.ensure_rule_for_insert();
                 } else {
                     fm.push_undo();
+                    fm.suspended.forget(fm.cursor);
                     fm.rules[fm.cursor].expr.clear();
                     fm.text_cursor = 0;
                     fm.dirty_in_insert = true;
@@ -2091,6 +2145,7 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
                 fm.ensure_rule_for_insert();
             } else {
                 fm.push_undo();
+                fm.suspended.forget(fm.cursor);
                 fm.rules[fm.cursor].expr.clear();
                 fm.text_cursor = 0;
                 fm.dirty_in_insert = true;
@@ -2101,6 +2156,10 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
         }
         KeyCode::Char(' ') if plain => {
             if !fm.rules.is_empty() {
+                if fm.suspended.get(fm.cursor).is_some() {
+                    fm.status_msg = Some("Field unavailable · restore it or press S to replace this rule".into());
+                    return false;
+                }
                 fm.push_undo();
                 fm.rules[fm.cursor].enabled = !fm.rules[fm.cursor].enabled;
                 fm.revalidate(app);
@@ -2190,6 +2249,7 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
         KeyCode::Char('o') if plain => {
             fm.push_undo();
             let insert_at = if fm.rules.is_empty() { 0 } else { fm.cursor + 1 };
+            fm.suspended.insert_rule(insert_at, None);
             fm.rules.insert(
                 insert_at,
                 FilterRule {
@@ -2208,6 +2268,7 @@ fn handle_filter_normal(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
         KeyCode::Char('O') if plain => {
             fm.push_undo();
             let insert_at = fm.cursor.min(fm.rules.len());
+            fm.suspended.insert_rule(insert_at, None);
             fm.rules.insert(
                 insert_at,
                 FilterRule {
@@ -2244,6 +2305,7 @@ fn handle_filter_insert(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
         } else {
             (fm.cursor + 1).min(fm.rules.len())
         };
+        fm.suspended.insert_rule(insert_at, None);
         fm.rules.insert(
             insert_at,
             FilterRule {
@@ -2304,6 +2366,10 @@ fn handle_filter_insert(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
             return false;
         }
         if key.code == KeyCode::Char('"') && plain {
+            if fm.yank_binding.is_some() {
+                fm.status_msg = Some("Field unavailable · choose a field before copying this expression".into());
+                return false;
+            }
             if let Some(yanked) = fm.yank_buf.as_ref().map(|r| r.expr.clone()) {
                 fm.ensure_insert_undo();
                 fm.autocomplete = None;
@@ -2339,6 +2405,28 @@ fn handle_filter_insert(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
                     fm.dismissed_cursor = None;
                     let rule = &mut fm.rules[fm.cursor];
                     let mut replace_end = clamp_char_boundary(&rule.expr, fm.text_cursor);
+                    if matches!(ac.kind, AutocompleteKind::AtFilePath) {
+                        let Some((edited, skip)) = ex::at_file_edit(
+                            &display_label,
+                            &rule.expr[ac.query_start + 1..replace_end],
+                            &rule.expr[replace_end..],
+                        ) else {
+                            return false;
+                        };
+                        insert_text = edited;
+                        replace_end += skip;
+                    } else if matches!(
+                        ac.kind,
+                        AutocompleteKind::CurrentCols
+                            | AutocompleteKind::AtFileCol { .. }
+                            | AutocompleteKind::AtFileSheet { .. }
+                            | AutocompleteKind::ColValues { .. }
+                    ) {
+                        replace_end += ex::completion_atom_end(
+                            &rule.expr[..replace_end],
+                            &rule.expr[replace_end..],
+                        );
+                    }
                     // Avoid producing `""` or `}}` when accepting a quoted literal, `${Col}`, or KV key mid-line.
                     let dedup_trailing_quote = (insert_text.ends_with('"')
                         || matches!(ac.kind, AutocompleteKind::KvKeys { is_value: false, .. }))
@@ -2444,49 +2532,7 @@ fn handle_filter_insert(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
             return apply_filter_modal_rules(app, fm);
         }
         KeyCode::Tab if plain => {
-            // Re-open live autocomplete at cursor; if single AtFilePath match, expand directly.
-            if let Some(rule) = fm.rules.get(fm.cursor) {
-                let end = clamp_char_boundary(&rule.expr, fm.text_cursor);
-                if let Some(AtContext::Path { at_pos, raw_prefix }) =
-                    inspect_at_context(&rule.expr, end)
-                {
-                    let path_prefix = ex::unquote_at_file_prefix(&raw_prefix);
-                    let items = complete_at_file_items(app, &path_prefix);
-                    if items.len() == 1 {
-                        let label = items[0].display_label.clone();
-                        let insert_text = items[0].insert_text.clone();
-                        fm.ensure_insert_undo();
-                        fm.dismissed_cursor = None;
-                        let rule = &mut fm.rules[fm.cursor];
-                        rule.expr.replace_range(at_pos..end, &insert_text);
-                        fm.text_cursor = at_pos + insert_text.len();
-                        if label.ends_with('/') {
-                            fm.autocomplete = Some(AutocompleteState {
-                                query_start: at_pos,
-                                kind: AutocompleteKind::AtFilePath,
-                                items: complete_at_file_items(app, &label),
-                                selected: 0,
-                                ambient: false,
-                                navigated: false,
-                            });
-                        } else if insert_text.ends_with(":$") {
-                            let ext_ac = open_external_col_autocomplete(
-                                app,
-                                fm.text_cursor.saturating_sub(1),
-                                label,
-                                None,
-                                false,
-                                "$",
-                            );
-                            if !ext_ac.items.is_empty() {
-                                fm.autocomplete = Some(ext_ac);
-                            }
-                        }
-                        fm.revalidate(app);
-                        return false;
-                    }
-                }
-            }
+            // Open the same candidates shown by the drawer.
             sync_live_autocomplete(app, fm, true);
         }
         KeyCode::Backspace if alt => {
@@ -2559,6 +2605,7 @@ fn handle_filter_insert(app: &mut App, fm: &mut FilterModalState, key: KeyEvent)
             {
                 fm.push_undo();
                 let insert_at = fm.rules.len();
+                fm.suspended.insert_rule(insert_at, None);
                 fm.rules.insert(
                     insert_at,
                     FilterRule {
@@ -3103,7 +3150,7 @@ fn is_at_bare_stop_byte(b: u8) -> bool {
         )
 }
 
-fn scan_quoted_end(bytes: &[u8], open_pos: usize) -> Option<usize> {
+pub(super) fn scan_quoted_end(bytes: &[u8], open_pos: usize) -> Option<usize> {
     let q = bytes[open_pos];
     let mut i = open_pos + 1;
     while i < bytes.len() {
@@ -3132,6 +3179,10 @@ pub(crate) fn inspect_at_context(expr: &str, cursor_end: usize) -> Option<AtCont
         if matches!(bytes[i], b'"' | b'\'') {
             let end_q = scan_quoted_end(bytes, i)?;
             i = end_q + 1;
+            continue;
+        }
+        if bytes[i] == b'/' && prefix[..i].trim_end().ends_with('~') {
+            i = scan_quoted_end(bytes, i)? + 1;
             continue;
         }
         // Skip `${...}` braced column references so headers containing `@` (e.g. `${type@attributes}`)
@@ -3374,6 +3425,7 @@ fn paste_filter_rule(fm: &mut FilterModalState, before: bool) {
     } else {
         fm.cursor + 1
     };
+    fm.suspended.insert_rule(insert_at, fm.yank_binding.clone());
     fm.rules.insert(insert_at, yanked);
     fm.cursor = insert_at;
     fm.clamp_cursors();
@@ -3641,6 +3693,33 @@ pub struct CutModalState {
 }
 
 impl CutModalState {
+    /// Match the checklist's Enter action, including untouched duplicate chips.
+    fn has_unapplied_columns(&self, current: &[usize]) -> bool {
+        // Ctrl+l switches panes without discarding an unfinished chip query.
+        // Cutting a hidden field also leaves the visible order unchanged.
+        if !self.spec_input.trim().is_empty() || !self.chip_query.trim().is_empty()
+            || !self.cut_register.is_empty()
+        {
+            return true;
+        }
+        if self.checklist_dirty {
+            self.items.iter().filter(|item| item.visible)
+                .map(|item| item.phys_col).ne(current.iter().copied())
+        } else {
+            self.chips != current
+        }
+    }
+
+    pub(super) fn checklist_for_column(app: &App, column: usize) -> Self {
+        let mut cut = Self::open(app);
+        cut.mode = CutModalMode::Checklist;
+        if let Some(index) = cut.items.iter().position(|item| item.phys_col == column) {
+            cut.cursor = index;
+            clamp_list_scroll(&mut cut.cursor, &mut cut.scroll_offset, cut.items.len(), app.list_viewport_rows());
+        }
+        cut
+    }
+
     /// Initializes [`CutModalState`] with Top `[INPUT]` pane focused and current visible columns pre-populated.
     pub fn open(app: &App) -> Self {
         let view = app.view();
@@ -5076,7 +5155,8 @@ pub(crate) fn cut_spec_candidates(
 ) -> Vec<(String, String, usize)> {
     let cur = clamp_char_boundary(spec, cursor);
     let before = &spec[..cur];
-    let after = &spec[cur..];
+    let tail = &spec[cur..];
+    let after = &tail[ex::completion_atom_end(before, tail)..];
     let trimmed = before.trim_start();
     let leading_ws = &before[..before.len() - trimmed.len()];
     let (f_prefix, _, body) = ex::split_cut_flags_prefix(trimmed);
@@ -5116,13 +5196,13 @@ pub(crate) fn cut_spec_candidates(
 
 /// Computes dimmed inline ghost completion for `CutModal` Checklist `/` search.
 pub(crate) fn cut_search_ghost(cut: &CutModalState) -> Option<(String, String)> {
-    if cut.search_query.is_empty() || cut.items.is_empty() {
+    if cut.items.is_empty() {
         return None;
     }
     let n = cut.items.len();
     for step in 0..n {
         let idx = (cut.cursor + step) % n;
-        if let Some(res) = prefix_ghost_suffix(&cut.search_query, &cut.items[idx].name) {
+        if let Some(res) = literal_search_ghost(&cut.search_query, &cut.items[idx].name) {
             return Some(res);
         }
     }
@@ -5334,6 +5414,8 @@ pub struct SummaryModalState {
     pub(crate) frequencies_pending: bool,
     pub freq_sort_by_label: bool,
     pub freq_sort_desc: bool,
+    // The initial frequency table and a user sort by count break ties differently.
+    pub(super) freq_sorted: bool,
     pub cursor: usize,
     pub scroll_offset: usize,
     pub selected_freq: BTreeSet<usize>,
@@ -5348,6 +5430,90 @@ pub struct SummaryModalState {
 }
 
 impl SummaryModalState {
+    pub(super) fn frequency_order(&self) -> Option<(bool, bool)> {
+        self.freq_sorted.then_some((self.freq_sort_by_label, self.freq_sort_desc))
+    }
+
+    /// Restore an explicit sort only. The default count order has its own tie breaker.
+    pub(super) fn rebuild(
+        app: &App, column: usize, histogram: bool, order: Option<(bool, bool)>,
+    ) -> Self {
+        let mut state = Self::open_for_phys_col(app, column);
+        if let Some((by_label, descending)) = order {
+            state.freq_sort_by_label = by_label;
+            state.freq_sort_desc = descending;
+            state.freq_sorted = true;
+        }
+        if histogram && !state.summary.hist_bins.is_empty() {
+            state.show_histogram = true;
+        } else {
+            state.show_frequencies(app);
+            if state.freq_sorted {
+                state.sort_freq();
+            }
+        }
+        state
+    }
+
+    pub(super) fn show_frequencies(&mut self, app: &App) {
+        if self.frequencies_pending {
+            load_col_frequencies(&app.table, &app.view().row_indices, &mut self.summary);
+            self.frequencies_pending = false;
+        }
+        self.show_histogram = false;
+    }
+
+    fn change_frequencies(&self, app: &mut App) -> Result<(), String> {
+        if self.show_histogram {
+            return Err("Switch to frequencies before changing exact values".into());
+        }
+        if app.view().transposed || self.return_to_cut.is_some() {
+            return Err("Open K on a visible table column to change values".into());
+        }
+        let col = self.summary.phys_col;
+        let visible_col = if app.view().col_order.get(app.cursor.1) == Some(&col) {
+            app.cursor.1
+        } else {
+            app.view().col_order.iter().position(|&c| c == col)
+                .ok_or("Restore this column before changing its values")?
+        };
+        app.editable_column(col)?;
+        let mut values = std::collections::HashSet::new();
+        let mut include_na = false;
+        for (index, item) in self.summary.freq_top.iter().enumerate() {
+            let selected = if self.selected_freq.is_empty() {
+                index == self.cursor
+            } else {
+                self.selected_freq.contains(&index)
+            };
+            if selected {
+                match &item.filter_kind {
+                    FreqFilterKind::ExactValue(text) => { values.insert(text.as_str()); }
+                    FreqFilterKind::IsNa => include_na = true,
+                    FreqFilterKind::NumericBin { .. } => return Err("Choose exact values".into()),
+                }
+            }
+        }
+        let cells = app.view().row_indices.iter().filter_map(|&id| {
+            let row = id as usize;
+            let value = app.table.cell(row, col);
+            (values.contains(value.as_ref()) || (include_na && app.table.is_na(&value)))
+                .then_some((row, col))
+        }).collect::<Vec<_>>();
+        if cells.is_empty() {
+            return Err("No visible records with the selected values".into());
+        }
+        let origin = app.table_focus;
+        app.cursor.1 = visible_col;
+        app.table_focus = super::TableFocus::Data;
+        app.clamp_cursor_and_scroll();
+        app.start_bulk_edit(cells, "Change categories".into());
+        if let Mode::CellEdit(draft) = &mut app.mode {
+            draft.return_to_summary(self.clone(), origin);
+        }
+        Ok(())
+    }
+
     pub fn pending_g(&self) -> bool {
         self.pending_g
     }
@@ -5361,11 +5527,13 @@ impl SummaryModalState {
     /// Opens [`SummaryModalState`] on a specific physical column (used by `:stat <col>`).
     pub fn open_for_phys_col(app: &App, phys_col: usize) -> Self {
         let view = app.view();
-        let vis_pos = view
-            .col_order
-            .iter()
-            .position(|&c| c == phys_col)
-            .map(|p| p + 1);
+        let vis_pos = if app.table_focus == super::TableFocus::Header
+            && view.col_order.get(app.cursor.1) == Some(&phys_col)
+        {
+            Some(app.cursor.1 + 1)
+        } else {
+            view.col_order.iter().position(|&c| c == phys_col).map(|p| p + 1)
+        };
         let col_name = app
             .table
             .col_name(phys_col)
@@ -5399,6 +5567,7 @@ impl SummaryModalState {
             frequencies_pending,
             freq_sort_by_label: false,
             freq_sort_desc: true,
+            freq_sorted: false,
             cursor: 0,
             scroll_offset: 0,
             selected_freq: BTreeSet::new(),
@@ -5413,7 +5582,8 @@ impl SummaryModalState {
         }
     }
 
-    fn sort_freq(&mut self) {
+    pub(super) fn sort_freq(&mut self) {
+        self.freq_sorted = true;
         let selected_keys: std::collections::HashSet<(String, bool)> = self
             .selected_freq
             .iter()
@@ -5490,7 +5660,7 @@ impl SummaryModalState {
         }
     }
 
-    fn active_selected_mut(&mut self) -> &mut BTreeSet<usize> {
+    pub(super) fn active_selected_mut(&mut self) -> &mut BTreeSet<usize> {
         if self.show_histogram {
             &mut self.selected_hist
         } else {
@@ -5502,13 +5672,13 @@ impl SummaryModalState {
 /// Computes dimmed inline ghost completion for [`SummaryModalState`] `/` search.
 pub(crate) fn summary_search_ghost(sum: &SummaryModalState) -> Option<(String, String)> {
     let items = sum.active_items();
-    if sum.search_query.is_empty() || items.is_empty() {
+    if items.is_empty() {
         return None;
     }
     let n = items.len();
     for step in 0..n {
         let idx = (sum.cursor + step) % n;
-        if let Some(res) = prefix_ghost_suffix(&sum.search_query, &items[idx].label) {
+        if let Some(res) = literal_search_ghost(&sum.search_query, &items[idx].label) {
             return Some(res);
         }
     }
@@ -5525,10 +5695,8 @@ pub(crate) fn handle_summary_modal_key(app: &mut App, key: KeyEvent) -> AppActio
     sum.status_msg = None;
     if plain && !sum.search_active
         && let Some(control) = sum.row_role_control.as_mut()
-        && let Some(applied) = control.handle(key, &mut sum.status_msg, |role| {
-            let record = app.table.row_layout().metadata_count();
-            app.apply_row_role(record, role)
-        })
+        && let Some(applied) =
+            control.handle_record(key, &mut sum.status_msg, app, app.table.row_layout().metadata_count())
     {
         if !applied {
             app.mode = Mode::SummaryModal(sum);
@@ -5620,6 +5788,16 @@ pub(crate) fn handle_summary_modal_key(app: &mut App, key: KeyEvent) -> AppActio
     }
 
     match key.code {
+        KeyCode::F(5) if plain => {
+            app.mode = Mode::SummaryModal(super::analysis::refresh_summary(app, sum));
+        }
+        KeyCode::Char('c') if plain => {
+            app.last_table_edit = None;
+            if let Err(error) = sum.change_frequencies(app) {
+                sum.status_msg = Some(error);
+                app.mode = Mode::SummaryModal(sum);
+            }
+        }
         KeyCode::Char('q') | KeyCode::Esc if plain => {
             if let Some(cut) = sum.return_to_cut {
                 app.mode = Mode::CutModal(*cut);
@@ -5630,11 +5808,14 @@ pub(crate) fn handle_summary_modal_key(app: &mut App, key: KeyEvent) -> AppActio
             if key.code != KeyCode::Char('t') || (plain && sum.row_role_control.is_some()) =>
         {
             if !sum.summary.hist_bins.is_empty() {
-                if sum.frequencies_pending {
-                    load_col_frequencies(&app.table, &app.view().row_indices, &mut sum.summary);
-                    sum.frequencies_pending = false;
+                if sum.show_histogram {
+                    sum.show_frequencies(app);
+                    if sum.freq_sorted {
+                        sum.sort_freq();
+                    }
+                } else {
+                    sum.show_histogram = true;
                 }
-                sum.show_histogram = !sum.show_histogram;
                 sum.cursor = 0;
                 sum.scroll_offset = 0;
             }
@@ -5703,8 +5884,7 @@ pub(crate) fn handle_summary_modal_key(app: &mut App, key: KeyEvent) -> AppActio
                 let lbl = crate::sanitize_tsv_clipboard_cell(&it.label);
                 out.push_str(&format!("{lbl}\t{}\t{:.1}%\n", it.count, it.pct));
             }
-            let clip_res = ex::copy_to_clipboard(&out);
-            app.last_yanked = Some(out);
+            let clip_res = app.copy_text_only(out);
             sum.status_msg = Some(ex::format_clipboard_status(
                 clip_res,
                 format!("{} items (TSV)", items.len()),
@@ -5718,8 +5898,7 @@ pub(crate) fn handle_summary_modal_key(app: &mut App, key: KeyEvent) -> AppActio
                 let lbl = crate::sanitize_md_cell(&it.label);
                 out.push_str(&format!("| {lbl} | {} | {:.1}% |\n", it.count, it.pct));
             }
-            let clip_res = ex::copy_to_clipboard(&out);
-            app.last_yanked = Some(out);
+            let clip_res = app.copy_text_only(out);
             sum.status_msg = Some(ex::format_clipboard_status(
                 clip_res,
                 format!("{} items (Markdown)", items.len()),
@@ -5727,6 +5906,11 @@ pub(crate) fn handle_summary_modal_key(app: &mut App, key: KeyEvent) -> AppActio
             app.mode = Mode::SummaryModal(sum);
         }
         KeyCode::Enter | KeyCode::Char('=' | '!') if plain => {
+            if sum.return_to_cut.as_ref().is_some_and(|cut| cut.has_unapplied_columns(&app.view().col_order)) {
+                sum.status_msg = Some("Unapplied columns · q to return to Cut, then apply or discard first".into());
+                app.mode = Mode::SummaryModal(sum);
+                return AppAction::Continue;
+            }
             let exclude = key.code == KeyCode::Char('!');
             let items = sum.active_items();
             let selected = sum.active_selected();
@@ -5764,12 +5948,13 @@ pub(crate) fn handle_summary_modal_key(app: &mut App, key: KeyEvent) -> AppActio
                 Ok(()) => {
                     let rows = next.row_indices.len();
                     app.push_view(next);
+                    if key.code == KeyCode::Enter {
+                        // K and native headers have no role picker. Preserve the
+                        // actual origin before handing focus to the data.
+                        super::analysis::remember_summary(app, &sum);
+                    }
                     app.table_focus = crate::tui::TableFocus::Data;
-                    let verb = if exclude { "Excluded" } else { "Drill-down" };
-                    app.status_msg = Some(format!(
-                        "{verb} depth {}: {rows} rows",
-                        app.history.drilldown_depth()
-                    ));
+                    show_drilldown_status(app, key.code, rows);
                 }
                 Err(err) => {
                     sum.status_msg = Some(err.to_string());
@@ -5822,12 +6007,14 @@ pub enum GroupSortCol {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupModalState {
     pub summary: GroupSummary,
+    pub(super) aggs: Vec<GroupAggSpec>,
     pub col_expr_ref: Option<String>,
     pub cursor: usize,
     pub scroll_offset: usize,
     pub selected_rows: BTreeSet<usize>,
     pub sort_col: GroupSortCol,
     pub sort_desc: bool,
+    pub(super) sorted: bool,
     pub search_active: bool,
     pub search_query: String,
     pub last_query: Option<String>,
@@ -5865,12 +6052,14 @@ impl GroupModalState {
             compute_group_summary(&app.table, &view.row_indices, group_col, group_label, aggs);
         Self {
             summary,
+            aggs: aggs.to_vec(),
             col_expr_ref,
             cursor: 0,
             scroll_offset: 0,
             selected_rows: BTreeSet::new(),
             sort_col: GroupSortCol::Count,
             sort_desc: true,
+            sorted: false,
             search_active: false,
             search_query: String::new(),
             last_query: None,
@@ -5880,7 +6069,8 @@ impl GroupModalState {
         }
     }
 
-    fn sort_rows(&mut self) {
+    pub(super) fn sort_rows(&mut self) {
+        self.sorted = true;
         let selected_keys: std::collections::HashSet<(bool, String)> = self
             .selected_rows
             .iter()
@@ -5957,13 +6147,13 @@ impl GroupModalState {
 /// Computes dimmed inline ghost completion for [`GroupModalState`] `/` search.
 pub(crate) fn group_search_ghost(grp: &GroupModalState) -> Option<(String, String)> {
     let rows = &grp.summary.rows;
-    if grp.search_query.is_empty() || rows.is_empty() {
+    if rows.is_empty() {
         return None;
     }
     let n = rows.len();
     for step in 0..n {
         let idx = (grp.cursor + step) % n;
-        if let Some(res) = prefix_ghost_suffix(&grp.search_query, &rows[idx].key) {
+        if let Some(res) = literal_search_ghost(&grp.search_query, &rows[idx].key) {
             return Some(res);
         }
     }
@@ -6129,8 +6319,7 @@ pub(crate) fn handle_group_modal_key(app: &mut App, key: KeyEvent) -> AppAction 
                 }
                 out.push('\n');
             }
-            let clip_res = ex::copy_to_clipboard(&out);
-            app.last_yanked = Some(out);
+            let clip_res = app.copy_text_only(out);
             grp.status_msg = Some(ex::format_clipboard_status(
                 clip_res,
                 format!("{} groups (TSV)", s.rows.len()),
@@ -6161,8 +6350,7 @@ pub(crate) fn handle_group_modal_key(app: &mut App, key: KeyEvent) -> AppAction 
                 }
                 out.push_str(" |\n");
             }
-            let clip_res = ex::copy_to_clipboard(&out);
-            app.last_yanked = Some(out);
+            let clip_res = app.copy_text_only(out);
             grp.status_msg = Some(ex::format_clipboard_status(
                 clip_res,
                 format!("{} groups (Markdown)", s.rows.len()),
@@ -6199,20 +6387,10 @@ pub(crate) fn handle_group_modal_key(app: &mut App, key: KeyEvent) -> AppAction 
                 grp.selected_rows
                     .iter()
                     .filter_map(|&idx| grp.summary.rows.get(idx))
-                    .map(|row| {
-                        if row.is_na {
-                            FreqFilterKind::IsNa
-                        } else {
-                            FreqFilterKind::ExactValue(row.key.clone())
-                        }
-                    })
+                    .map(super::analysis::group_kind)
                     .collect()
             } else if let Some(row) = grp.summary.rows.get(grp.cursor) {
-                vec![if row.is_na {
-                    FreqFilterKind::IsNa
-                } else {
-                    FreqFilterKind::ExactValue(row.key.clone())
-                }]
+                vec![super::analysis::group_kind(row)]
             } else {
                 Vec::new()
             };
@@ -6239,11 +6417,10 @@ pub(crate) fn handle_group_modal_key(app: &mut App, key: KeyEvent) -> AppAction 
                     let rows = next.row_indices.len();
                     app.push_view(next);
                     app.table_focus = crate::tui::TableFocus::Data;
-                    let verb = if exclude { "Excluded" } else { "Drill-down" };
-                    app.status_msg = Some(format!(
-                        "{verb} depth {}: {rows} rows",
-                        app.history.drilldown_depth()
-                    ));
+                    if key.code == KeyCode::Enter {
+                        super::analysis::remember_group(app, &grp);
+                    }
+                    show_drilldown_status(app, key.code, rows);
                 }
                 Err(err) => {
                     grp.status_msg = Some(err.to_string());
@@ -6257,6 +6434,12 @@ pub(crate) fn handle_group_modal_key(app: &mut App, key: KeyEvent) -> AppAction 
     }
 
     AppAction::Continue
+}
+
+fn show_drilldown_status(app: &mut App, key: KeyCode, rows: usize) {
+    let verb = if key == KeyCode::Char('!') { "Excluded" } else { "Drill-down" };
+    let hint = if key == KeyCode::Enter { " · q return to summary" } else { "" };
+    app.status_msg = Some(format!("{verb} depth {}: {rows} rows{hint}", app.history.drilldown_depth()));
 }
 
 fn jump_group_match(
@@ -6317,6 +6500,189 @@ mod tests {
     }
 
     #[test]
+    fn disabled_filter_tracks_renamed_column_even_when_name_is_reused() {
+        let mut app = App::new(make_table(b"a\tb\n1\t9\n2\t1\n"), None, None);
+        app.apply_filter_expr("$a == 1".into()).unwrap();
+        for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+        app.commit_header_rename(0, "old".into()).unwrap();
+        app.commit_header_rename(1, "a".into()).unwrap();
+        assert!(!app.view().filter_rules[0].enabled);
+        for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
+        assert_eq!(app.view().filter_rules[0].expr, "$old == 1");
+    }
+
+    fn duplicate_filter_with_hidden_target() -> App {
+        let mut app = App::new(make_table(b"a\ta\tb\n1\t9\t2\n2\t1\t1\n"), None, None);
+        app.apply_filter_expr("$1 == 1".into()).unwrap();
+        for event in [key('F'), key(' '), enter()] {
+            app.handle_key(event);
+        }
+        ex::execute_ex_command(&mut app, "cut b").unwrap();
+        app
+    }
+
+    #[test]
+    fn suspended_rule_tracks_filter_clipboard_undo_and_explicit_replacement() {
+        let mut app = duplicate_filter_with_hidden_target();
+        for ch in "Fyyp".chars() { app.handle_key(key(ch)); }
+        let Mode::FilterModal(fm) = &app.mode else { panic!() };
+        assert!(fm.suspended.get(0).is_some() && fm.suspended.get(1).is_some());
+        // Replace only the copy using exactly the original text, now targeting b.
+        for ch in "S$1 == 1".chars() { app.handle_key(key(ch)); }
+        if matches!(&app.mode, Mode::FilterModal(fm) if fm.autocomplete.is_some()) {
+            app.handle_key(esc());
+        }
+        app.handle_key(esc());
+        app.handle_key(key('u'));
+        let Mode::FilterModal(fm) = &app.mode else { panic!() };
+        assert!(fm.suspended.get(1).is_some());
+        app.handle_key(ctrl('r'));
+        app.handle_key(key(' '));
+        let Mode::FilterModal(fm) = &app.mode else { panic!() };
+        assert!(fm.suspended.get(0).is_some() && fm.suspended.get(1).is_none());
+        assert_eq!(fm.rules[0].expr, fm.rules[1].expr);
+        assert!(fm.rules[1].enabled && !fm.rules[0].enabled);
+        assert_eq!(fm.preview_match_count, Some(1));
+        app.handle_key(ctrl('s'));
+        assert_eq!(app.view().row_indices.as_ref(), &[1]);
+        app.handle_key(key('+'));
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 1]);
+        assert_eq!(app.view().filter_rules.len(), 1);
+        assert!(app.view().suspended_filters.get(0).is_some());
+    }
+
+    #[test]
+    fn suspended_rule_cannot_run_after_more_cuts_or_history_eviction() {
+        let mut app = duplicate_filter_with_hidden_target();
+        for i in 0..20 {
+            ex::execute_ex_command(&mut app, if i % 2 == 0 { "pin 1" } else { "unpin" }).unwrap();
+        }
+        for _ in 0..20 { app.handle_key(key('u')); }
+        ex::execute_ex_command(&mut app, "cut b,b").unwrap();
+        app.handle_key(key('F'));
+        app.handle_key(key(' '));
+        let Mode::FilterModal(fm) = &app.mode else { panic!() };
+        assert!(!fm.rules[0].enabled);
+        assert_eq!(fm.rules[0].expr, "$1 == 1");
+        assert_eq!(fm.preview_match_count, Some(2));
+        app.handle_key(ctrl('s'));
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 1]);
+        assert_eq!(app.view().filter_rules[0].expr, "$1 == 1");
+        // The original field has returned at visible position 2.
+        ex::execute_ex_command(&mut app, "cut b,a").unwrap();
+        assert!(app.view().suspended_filters.get(0).is_none());
+        app.handle_key(key('u'));
+        assert!(app.view().suspended_filters.get(0).is_some());
+        app.handle_key(ctrl('r'));
+        for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
+    }
+
+    #[test]
+    fn disabled_filter_references_survive_header_stripping_and_new_roles() {
+        use crate::tui::row_roles::RowRole;
+        for strip in [false, true] {
+            let mut app = App::new(make_table(b"a\tb\nb\ta\n1\t9\n2\t1\n"), None, None);
+            app.apply_filter_expr("$a == 1".into()).unwrap();
+            for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+            if strip {
+                app.delete_front_matter_and_rows(false, true, None);
+            } else {
+                app.apply_row_role(1, RowRole::Header).unwrap();
+                app.handle_key(key('j'));
+            }
+            for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+            assert_eq!(app.view().row_indices.len(), 1);
+            assert_eq!(app.table.cell(app.view().row_indices[0] as usize, 0), "1");
+        }
+    }
+
+    #[test]
+    fn suspended_filter_does_not_accept_a_reused_slot_after_role_change() {
+        use crate::tui::row_roles::RowRole;
+        for expr in ["$3 == 1", "$NF == 1", "$0 == 1", "$1 == 1 && $0 == 1", "$* ~ /1/"] {
+            let mut app = App::new(make_table(b"a\tb\told\nH1\tH2\n1\t2\n2\t3\n"), None, None);
+            app.apply_filter_expr(expr.into()).unwrap();
+            for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+            app.apply_row_role(1, RowRole::Header).unwrap();
+            app.handle_key(key('j'));
+            app.handle_key(key(' '));
+            app.open_marked_rows().unwrap();
+            ex::execute_ex_command(&mut app, "addcol replacement = 1").unwrap();
+            assert!(app.pop_filter_or_drilldown());
+            ex::execute_ex_command(&mut app, "cut 2,1,3").unwrap();
+            ex::execute_ex_command(&mut app, "cut 2,1,3").unwrap();
+            for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+            assert!(!app.view().filter_rules[0].enabled);
+            assert_eq!(app.view().filter_rules[0].expr, expr);
+            assert_eq!(app.view().row_indices.as_ref(), &[0, 1]);
+        }
+    }
+
+    #[test]
+    fn suspended_last_field_only_needs_the_same_last_field() {
+        let mut app = App::new(make_table(b"id\tattr\nA\tk=1\nB\tk=2\n"), None, None);
+        app.apply_filter_expr("$NF ~ /k=1/".into()).unwrap();
+        for event in [key('F'), key(' '), enter(), key(' ')] { app.handle_key(event); }
+        app.open_marked_rows().unwrap();
+        ex::execute_ex_command(&mut app, "unpack +attr:k").unwrap();
+        assert!(app.pop_filter_or_drilldown());
+        assert!(app.view().suspended_filters.get(0).is_some());
+        ex::execute_ex_command(&mut app, "cut attr").unwrap();
+        for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
+        assert_eq!(app.view().filter_rules[0].expr, "$NF ~ /k=1/");
+    }
+
+    #[test]
+    fn suspended_mixed_scope_recovers_on_full_projection_restore() {
+        let mut app = App::new(make_table(b"a\ta\tb\n1\t9\t2\n2\t1\t1\n"), None, None);
+        app.apply_filter_expr("$1 == 1 && $0 == 2".into()).unwrap();
+        for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+        ex::execute_ex_command(&mut app, "cut b").unwrap();
+        assert!(app.view().suspended_filters.get(0).is_some());
+        for event in [key('_'), key(' '), key('j'), key(' '), enter()] { app.handle_key(event); }
+        assert_eq!(app.view().col_order, [0, 1, 2]);
+        for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
+    }
+
+    #[test]
+    fn marked_append_cannot_shadow_an_existing_name_with_generated_padding() {
+        for cmd in ["unpack +attr:k", "addcol! added = 1"] {
+            let mut app = App::new(make_table(b"col_3\tattr\nA\tk=1\tB\nB\tk=2\tA\n"), None, None);
+            ex::execute_ex_command(&mut app, "cut 3,1,2").unwrap();
+            app.apply_filter_expr("$col_3 == A".into()).unwrap();
+            assert_eq!(app.view().row_indices.as_ref(), &[0]);
+            app.handle_key(key(' '));
+            app.open_marked_rows().unwrap();
+            ex::execute_ex_command(&mut app, cmd).unwrap();
+            assert!(app.pop_filter_or_drilldown());
+            assert_eq!(app.view().row_indices.as_ref(), &[0], "{cmd}");
+            app.handle_key(key('u'));
+            app.handle_key(ctrl('r'));
+            app.refresh_view().unwrap();
+            assert_eq!(app.view().row_indices.as_ref(), &[0], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn disabled_duplicate_filter_waits_for_its_own_column() {
+        let mut app = duplicate_filter_with_hidden_target();
+        app.handle_key(key('F'));
+        app.handle_key(key(' '));
+        let Mode::FilterModal(fm) = &app.mode else { panic!() };
+        assert!(!fm.rules[0].enabled);
+        assert!(fm.status_msg.is_some());
+        app.handle_key(esc());
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 1]);
+        ex::execute_ex_command(&mut app, "cut b,a").unwrap();
+        for event in [key('F'), key(' '), enter()] { app.handle_key(event); }
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
+    }
+
+    #[test]
     fn cut_modal_dd_p_reorders_columns_and_rewrites_existing_filter() {
         let t = make_table(b"chrom\tpos\tmaf\n1\t10\t0.5\n2\t20\t0.1\n");
         let mut app = App::new(t, None, None);
@@ -6348,12 +6714,15 @@ mod tests {
         assert_eq!(app.view().row_indices.len(), 1);
         app.handle_key(key('q')); // pop layer 2 -> 2 rows
         assert_eq!(app.view().row_indices.len(), 2);
+        assert!(matches!(&app.mode, Mode::SummaryModal(s) if s.summary.phys_col == 1));
+        app.handle_key(key('q')); // close the refreshed call summary
         app.handle_key(key('u')); // undo accidental q -> back to layer 2 (1 row)
         assert_eq!(app.view().row_indices.len(), 1);
         app.handle_key(ctrl('r')); // Ctrl+r re-pops -> 2 rows
         assert_eq!(app.view().row_indices.len(), 2);
         app.handle_key(key('q')); // pop layer 1 -> 3 rows
         assert_eq!(app.view().row_indices.len(), 3);
+        assert!(matches!(&app.mode, Mode::SummaryModal(s) if s.summary.phys_col == 0));
     }
 
     #[test]
@@ -6541,6 +6910,186 @@ mod tests {
     }
 
     #[test]
+    fn cut_summary_keeps_spec_chip_and_hidden_column_drafts() {
+        for action in [enter(), key('='), key('!')] {
+            for draft in ["spec", "chip", "register"] {
+                let mut app = App::new(make_table(b"id\tgroup\tattr\n1\tA\tx\n2\tB\ty\n"), None, None);
+                ex::execute_ex_command(&mut app, "cut 1,2").unwrap();
+                app.handle_key(key('C'));
+                if draft == "register" {
+                    for event in [esc(), key('G'), key('d'), key('d')] {
+                        app.handle_key(event);
+                    }
+                } else {
+                    if draft == "spec" {
+                        app.handle_key(esc());
+                        app.handle_key(key('S'));
+                    }
+                    for ch in "id,attr".chars() { app.handle_key(key(ch)); }
+                    app.handle_key(if draft == "spec" { esc() } else { ctrl('l') });
+                }
+                let before = app.mode.clone();
+                let history = app.history.step_position();
+                app.handle_key(key('K'));
+                app.handle_key(action);
+                assert!(matches!(&app.mode, Mode::SummaryModal(s)
+                    if s.status_msg.as_deref().is_some_and(|msg| msg.contains("Unapplied"))), "{draft}");
+                app.handle_key(key('q'));
+                assert_eq!(app.mode, before);
+                assert_eq!(app.history.step_position(), history);
+            }
+        }
+    }
+
+    #[test]
+    fn clean_cut_drilldown_returns_to_the_field_in_the_current_projection() {
+        let mut app = App::new(make_table(b"id\tgroup\tattr\n1\tA\tx\n2\tB\ty\n3\tA\tz\n"), None, None);
+        for event in [key('C'), esc(), key('j'), key('K'), enter()] {
+            app.handle_key(event);
+        }
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 2]);
+        ex::execute_ex_command(&mut app, "cut group,id,id").unwrap();
+        app.handle_key(key('q'));
+        app.handle_key(key('c'));
+        assert!(matches!(&app.mode, Mode::SummaryModal(s) if s.return_to_cut.is_some()));
+        app.handle_key(esc());
+        let Mode::CutModal(cut) = &app.mode else { panic!("missing checklist") };
+        assert_eq!(cut.mode, CutModalMode::Checklist);
+        assert_eq!(cut.items[cut.cursor].phys_col, 1);
+        assert_eq!(cut.chips, [1, 0, 0]);
+        let before = app.history.step_position();
+        app.handle_key(enter());
+        assert_eq!(app.history.step_position(), before);
+        assert_eq!(app.view().col_order, [1, 0, 0]);
+    }
+
+    #[test]
+    fn frequency_edit_and_refresh_keep_explicit_sort_and_follow_the_replacement() {
+        let mut app = App::new(make_table(b"group\nB\nA\nB\nC\n"), None, None);
+        for event in [key('K'), key('s'), key('c'), key('Z'), enter()] {
+            app.handle_key(event);
+        }
+        for step in [None, Some(KeyCode::F(5)), Some(KeyCode::Enter)] {
+            if let Some(code) = step {
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+                if code == KeyCode::Enter {
+                    assert_eq!(app.view().row_indices.as_ref(), &[0, 2]);
+                    app.handle_key(key('q'));
+                }
+            }
+            let Mode::SummaryModal(s) = &app.mode else { panic!("expected summary") };
+            assert_eq!(s.active_items().iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["A", "C", "Z"]);
+            assert_eq!(s.active_items()[s.cursor].label, "Z");
+            assert!(s.freq_sorted && s.freq_sort_by_label);
+        }
+    }
+
+    #[test]
+    fn frequency_edit_preserves_header_origin_on_commit_unchanged_and_cancel() {
+        for opener in [enter(), key('K')] {
+            for (value, finish) in [('Z', enter()), ('A', enter()), ('Z', esc())] {
+                let mut app = App::new(make_table(b"id\tgroup\n1\tA\n2\tB\n3\tA\n"), None, None);
+                ex::execute_ex_command(&mut app, "cut id,group,group").unwrap();
+                for event in [key('l'), key('l'), key('k'), opener, key('c'), key(value), finish] {
+                    app.handle_key(event);
+                }
+                assert_eq!(app.table_focus, super::super::TableFocus::Header);
+                assert_eq!(app.cursor, (0, 2));
+                app.handle_key(enter());
+                assert_eq!(app.history.drilldown_depth(), 1);
+                assert_eq!(app.view().row_indices.as_ref(), &[0, 2]);
+                app.handle_key(key('q'));
+                let Mode::SummaryModal(summary) = &app.mode else { panic!("expected summary") };
+                assert_eq!(summary.row_role_control.is_some(), opener == enter());
+                assert_eq!(app.table_focus, super::super::TableFocus::Header);
+                assert_eq!(app.cursor, (0, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn frequency_edit_warns_if_new_value_is_outside_top_500() {
+        let mut data = String::from("group\n");
+        for i in 0..501 {
+            data.push_str(&format!("k{i:03}\n"));
+        }
+        let mut app = App::new(make_table(data.as_bytes()), None, None);
+        for event in [key('K'), key('j'), key('j'), key('c'), key('z'), enter()] {
+            app.handle_key(event);
+        }
+        let Mode::SummaryModal(summary) = &app.mode else { panic!("expected summary") };
+        assert_eq!(summary.cursor, 2);
+        assert!(summary.status_msg.as_deref().unwrap().contains("New value not listed"));
+        assert_eq!(app.table.cell(2, 0), "z");
+    }
+
+    #[test]
+    fn frequency_edit_warns_about_records_that_left_the_filter() {
+        let mut app = App::new(make_table(b"group\nB\nA\nB\nC\n"), None, None);
+        app.apply_filter_expr("$group != Z".into()).unwrap();
+        for event in [key('K'), key('s'), key('c'), key('Z'), enter()] {
+            app.handle_key(event);
+        }
+        let Mode::SummaryModal(s) = &app.mode else { panic!("expected summary") };
+        assert!(s.status_msg.as_deref().unwrap().contains("2 edited rows outside"));
+        assert!(s.status_msg.as_deref().unwrap().contains("New value not listed"));
+        assert_eq!(s.cursor, 1);
+        assert_eq!(app.view().row_indices.as_ref(), &[1, 3]);
+        app.handle_key(key('q'));
+        app.handle_key(key('u'));
+        assert_eq!(app.view().row_indices.as_ref(), &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cut_summary_requires_resolving_unapplied_columns_before_drilling_down() {
+        for action in [enter(), key('='), key('!')] {
+            let mut app = App::new(make_table(b"id\tgroup\n1\tA\n2\tB\n"), None, None);
+            for event in [key('C'), esc(), key(' '), key('j'), key('K'), action] {
+                app.handle_key(event);
+            }
+            assert!(matches!(&app.mode, Mode::SummaryModal(s)
+                if s.status_msg.as_deref().is_some_and(|msg| msg.contains("Unapplied"))));
+            assert_eq!(app.history.drilldown_depth(), 0);
+            app.handle_key(key('q'));
+            assert!(matches!(&app.mode, Mode::CutModal(c) if !c.items[0].visible));
+            app.handle_key(enter());
+            assert_eq!(app.view().col_order, [1]);
+        }
+        let mut app = App::new(make_table(b"id\tgroup\n1\tA\n2\tB\n"), None, None);
+        for event in [key('C'), esc(), key('j'), key('K'), enter()] {
+            app.handle_key(event);
+        }
+        assert_eq!(app.history.drilldown_depth(), 1);
+        assert_eq!(app.view().row_indices.len(), 1);
+    }
+
+    #[test]
+    fn summary_and_group_preserve_initial_and_explicit_count_tie_order() {
+        for command in ["stat group", "group group"] {
+            for manual in [false, true] {
+                let t = make_table(b"id\tgroup\n1\texon2\n2\texon10\n3\texon2\n4\texon10\n");
+                let mut app = App::new(t, None, None);
+                ex::execute_ex_command(&mut app, command).unwrap();
+                if manual {
+                    app.handle_key(key('s'));
+                    app.handle_key(key('s'));
+                }
+                let labels = |app: &App| -> Vec<String> {
+                    match &app.mode {
+                        Mode::SummaryModal(s) => s.active_items().iter().map(|i| i.label.clone()).collect(),
+                        Mode::GroupModal(g) => g.summary.rows.iter().map(|r| r.key.clone()).collect(),
+                        _ => panic!("expected report"),
+                    }
+                };
+                let before = labels(&app);
+                app.handle_key(enter());
+                app.handle_key(key('q'));
+                assert_eq!(labels(&app), before, "{command}, manual={manual}");
+            }
+        }
+    }
+
+    #[test]
     fn summary_modal_histogram_tab_toggle_and_multiselect_drilldown() {
         let mut tsv = String::from("val\n");
         for i in 0..20 {
@@ -6564,6 +7113,9 @@ mod tests {
             assert_eq!(s.summary.unique_count, 20);
             assert_eq!(s.summary.freq_top.len(), 21);
         }
+        app.handle_key(key('s'));
+        let Mode::SummaryModal(s) = &app.mode else { panic!("expected frequencies") };
+        let sorted_items = s.summary.freq_top.clone();
         app.handle_key(tab());
         if let Mode::SummaryModal(ref s) = app.mode {
             assert!(s.show_histogram);
@@ -6577,11 +7129,15 @@ mod tests {
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.view().row_indices.len(), 4);
 
-        // Pop back, open SummaryModal, Tab to freq_top and drill down on <NA>
+        // Return to the same bins, Tab to freq_top and drill down on <NA>
         app.handle_key(key('q'));
         assert_eq!(app.view().row_indices.len(), 21);
-        app.handle_key(key('K'));
+        let Mode::SummaryModal(summary) = &app.mode else { panic!("expected histogram") };
+        assert!(summary.show_histogram);
+        assert_eq!(summary.selected_hist.len(), 2);
+        assert!(summary.selected_hist.contains(&summary.cursor));
         app.handle_key(tab()); // switch to freq_top, then search '/<NA>' and drill down
+        assert!(matches!(&app.mode, Mode::SummaryModal(s) if s.summary.freq_top == sorted_items));
         app.handle_key(key('/'));
         for c in "<NA>".chars() {
             app.handle_key(key(c));

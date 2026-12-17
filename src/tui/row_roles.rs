@@ -13,6 +13,16 @@ use crate::{
     table::BioFormat,
 };
 
+/// Keep the consequence visible when neither count fits in a narrow pane.
+pub(super) fn role_status(message: &str, width: u16) -> &str {
+    if message.starts_with("Metadata includes")
+        && message.split(" · ").next().is_some_and(|counts| counts.width() > usize::from(width))
+    {
+        return if width < 30 { "Meta adds hidden data" } else { "Metadata includes hidden data" };
+    }
+    message
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowRole {
     Metadata,
@@ -62,6 +72,26 @@ impl RowRoleControl {
             RowRole::Header => [RowRole::Data, RowRole::Metadata],
             RowRole::Data => [RowRole::Header, RowRole::Metadata],
         }
+    }
+
+    pub(super) fn handle_record(
+        &mut self,
+        key: KeyEvent,
+        status: &mut Option<String>,
+        app: &mut App,
+        record: usize,
+    ) -> Option<bool> {
+        let handled = self.handle(key, status, |role| app.apply_row_role(record, role));
+        // Count affected records on a role change, never on a redraw.
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && let Some(index) = self.selected
+        {
+            *status = match app.role_metadata_count(record, self.options()[index]) {
+                Ok(count) => app.metadata_preview(count),
+                Err(message) => Some(message),
+            };
+        }
+        handled
     }
 
     /// Tab moves from the content through the two actions and back to the content.
@@ -150,6 +180,7 @@ impl App {
     pub(super) fn offers_row_roles(&self) -> bool {
         matches!(self.source_bio_format, BioFormat::Standard)
             && self.table.has_source_record_layout()
+            && !self.table.has_edited_front_matter()
             && !self.view().transposed
     }
 
@@ -160,7 +191,10 @@ impl App {
         );
     }
 
-    pub(super) fn apply_row_role(&mut self, record: usize, role: RowRole) -> Result<(), String> {
+    fn role_metadata_count(&self, record: usize, role: RowRole) -> Result<usize, String> {
+        if self.view().marked_parent.is_some() {
+            return Err("Return from marked rows with q before changing the header".into());
+        }
         if !self.offers_row_roles() {
             return Err(
                 "Header changes require an ordinary table in its original orientation".into(),
@@ -186,12 +220,98 @@ impl App {
             return Err("That source record is no longer available".into());
         }
         let metadata_count = record + usize::from(role == RowRole::Metadata);
+        // Removed IDs are physical offsets in the OLD data section. Check the
+        // boundary before layout_for_roles scans the remaining rows for width.
+        let data_start = metadata_count + usize::from(role == RowRole::Header);
+        let absorbed = data_start.saturating_sub(before.data_start);
+        if view.removed_records.first().is_some_and(|&r| (r as usize) < absorbed) {
+            return Err("Cannot include removed records · undo removal or export and reopen".into());
+        }
+        // Editor inserts and pastes have already been folded into backing
+        // records. Their mask starts at the buffer's original data boundary.
+        let pending = self.history.pending_buffer_edits().is_some_and(|(edits, offset)| {
+            let end = data_start.saturating_sub(offset).min(edits.rows.len());
+            edits.rows[..end].contains(&true)
+        });
+        if pending || self.history.restored_records(&self.table).any(|record| record < data_start) {
+            return Err("Cannot move unsaved records into the header or metadata · save the full table first".into());
+        }
+        if self.table.has_edits_in_prefix(data_start) {
+            return Err("This row role would move edited cells out of the data. Undo those edits or export and reopen first.".into());
+        }
+        Ok(metadata_count)
+    }
+
+    pub(super) fn visible_field_mask(&self) -> Vec<bool> {
+        let mut shown = vec![false; self.table.num_cols()];
+        for &col in &self.view().col_order {
+            shown[col] = true;
+        }
+        shown
+    }
+
+    fn metadata_preview(&self, metadata_count: usize) -> Option<String> {
+        let before = self.table.row_layout();
+        // The old header can become metadata even when no data rows move.
+        if metadata_count <= before.metadata_count() {
+            return None;
+        }
+        let view = self.view();
+        let count = metadata_count.saturating_sub(before.data_start);
+        let filtered = if count == 0 || view.row_indices.len() == self.table.num_rows() {
+            0
+        } else {
+            let visible = view.row_indices.iter().filter(|&&r| (r as usize) < count).count();
+            count.saturating_sub(visible)
+        };
+        let mut shown = self.visible_field_mask();
+        // Ragged rows can omit hidden trailing fields. Stop once all hidden
+        // columns have been accounted for (usually the original header).
+        if let Some(last_hidden) = shown.iter().rposition(|&v| !v) {
+            let mut width = 0;
+            for record in before.metadata_count()..metadata_count {
+                width = width.max(self.table.source_record_width(record));
+                if width > last_hidden {
+                    break;
+                }
+            }
+            shown.truncate(width);
+        }
+        let hidden = shown.iter().filter(|&&visible| !visible).count();
+        let mut included = Vec::new();
+        if filtered > 0 {
+            included.push(format!("{filtered} filtered row{}", if filtered == 1 { "" } else { "s" }));
+        }
+        if hidden > 0 {
+            included.push(format!("{hidden} hidden field{}", if hidden == 1 { "" } else { "s" }));
+        }
+        if included.is_empty() {
+            return None;
+        }
+        let mut msg = format!("Metadata includes {} · source order", included.join(" and "));
+        if hidden > 0 {
+            let names = shown.iter().enumerate()
+                .filter(|&(_, visible)| !visible)
+                .take(3)
+                .map(|(i, _)| {
+                    self.table.col_name(i)
+                        .filter(|n| !n.is_empty())
+                        .map_or_else(|| format!("${}", i + 1), |n| super::widgets::truncate_to_width(n, 24))
+                })
+                .collect::<Vec<_>>();
+            msg.push_str(&format!(" · {}{}", names.join(", "), if hidden > 3 { ", …" } else { "" }));
+        }
+        Some(msg)
+    }
+
+    pub(super) fn apply_row_role(&mut self, record: usize, role: RowRole) -> Result<(), String> {
+        self.last_table_edit = None;
+        let metadata_count = self.role_metadata_count(record, role)?;
+        let before = self.table.row_layout();
+        let view = self.view();
         let after = self
             .table
             .layout_for_roles(metadata_count, role == RowRole::Header);
-        if self.table.has_edits_in_prefix(after.data_start) {
-            return Err("This row role would move edited cells out of the data. Undo those edits or export and reopen first.".into());
-        }
         let mut table = self.table.preview_snapshot();
         table.restore_row_layout(after);
         if table.num_rows() > u32::MAX as usize {
@@ -209,30 +329,7 @@ impl App {
         }
         next.pinned_cols = next.pinned_cols.min(next.col_order.len());
 
-        for rule in &mut next.filter_rules {
-            if !rule.enabled {
-                continue;
-            }
-            rule.expr =
-                rebind_filter_columns(&rule.expr, &self.table, &table, old_cols, &next.col_order)
-                    .map_err(|err| format!("Cannot keep filter `{}`: {err}", rule.expr))?;
-        }
-        if let Some(keys) = &mut next.sort_spec {
-            for key in keys {
-                let physical = resolve_col_ref_to_phys(&key.col, &self.table, old_cols)
-                    .ok_or("The existing sort column is unavailable")?;
-                if resolve_col_ref_to_phys(&key.col, &table, &next.col_order) != Some(physical) {
-                    key.col = if let Some(name) = unique_col_name(&table, physical) {
-                        ColRef::Name(name.to_owned())
-                    } else {
-                        let position = next.col_order.iter().position(|&c| c == physical).ok_or(
-                            "Clear the sort before changing the header: its column is unavailable",
-                        )?;
-                        ColRef::Index(position + 1)
-                    };
-                }
-            }
-        }
+        rebind_header(&self.table, &table, old_cols, &mut next)?;
 
         let remap = |row: u32| {
             (before.data_start + row as usize)
@@ -244,6 +341,10 @@ impl App {
             .chain(view.base_row_indices.iter().copied().filter_map(remap))
             .collect::<Vec<_>>()
             .into();
+        next.removed_records = std::sync::Arc::new(
+            view.removed_records.iter().copied().filter_map(remap).collect(),
+        );
+        next.has_manual_row_hides = !next.removed_records.is_empty();
         next.bookmarked_rows = view
             .bookmarked_rows
             .iter()
@@ -261,6 +362,7 @@ impl App {
         self.table = table;
         self.history
             .push_row_layout(next, (0, self.cursor.1), before, after, label.to_owned());
+        self.last_table_edit = None;
         self.cursor.0 = 0;
         self.scroll_offset.0 = 0;
         self.table_focus = if after.has_header {
@@ -276,4 +378,36 @@ impl App {
         self.status_msg = Some(format!("{label} (u to undo)"));
         Ok(())
     }
+}
+
+/// Bind active rules to the same physical columns after a header change.
+pub(super) fn rebind_header(
+    old: &crate::table::DataTable,
+    new: &crate::table::DataTable,
+    old_cols: &[usize],
+    next: &mut crate::ops::TableView,
+) -> Result<(), String> {
+    next.suspended_filters.rewrite(
+        &mut next.filter_rules,
+        (old, old_cols),
+        (new, &next.col_order),
+        |expr| rebind_filter_columns(expr, old, new, old_cols, &next.col_order),
+    ).map_err(|err| format!("Cannot keep filter after header change: {err}"))?;
+    if let Some(keys) = &mut next.sort_spec {
+        for key in keys {
+            let physical = resolve_col_ref_to_phys(&key.col, old, old_cols)
+                .ok_or("The existing sort column is unavailable")?;
+            if resolve_col_ref_to_phys(&key.col, new, &next.col_order) != Some(physical) {
+                key.col = if let Some(name) = unique_col_name(new, physical) {
+                    ColRef::Name(name.to_owned())
+                } else {
+                    let position = next.col_order.iter().position(|&c| c == physical).ok_or(
+                        "Clear the sort before changing the header: its column is unavailable",
+                    )?;
+                    ColRef::Index(position + 1)
+                };
+            }
+        }
+    }
+    Ok(())
 }

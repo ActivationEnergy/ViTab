@@ -71,10 +71,7 @@ pub fn detect_no_color_env() -> bool {
 
 /// Returns `true` when the terminal likely only supports 16 ANSI colors (not 256-color/truecolor).
 pub fn is_basic_16color_term() -> bool {
-    if std::env::var("COLORTERM")
-        .ok()
-        .is_some_and(|v| v.eq_ignore_ascii_case("truecolor") || v.eq_ignore_ascii_case("24bit"))
-    {
+    if supports_truecolor() {
         return false;
     }
     match std::env::var("TERM").ok() {
@@ -93,6 +90,11 @@ pub fn is_basic_16color_term() -> bool {
     }
 }
 
+fn supports_truecolor() -> bool {
+    std::env::var("COLORTERM")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("truecolor") || v.eq_ignore_ascii_case("24bit"))
+}
+
 /// Crossterm encodes even its ANSI colors as `38;5;n` / `48;5;n`. Convert
 /// the first 16 colors to standard SGR on terminals without indexed color.
 pub(super) fn encode_basic_palette(input: &[u8], output: &mut Vec<u8>) {
@@ -101,23 +103,49 @@ pub(super) fn encode_basic_palette(input: &[u8], output: &mut Vec<u8>) {
     output.clear();
     let mut copied = 0;
     for start in memchr::memchr_iter(b'\x1b', input) {
-        let tail = &input[start..];
-        let base = if tail.starts_with(b"\x1b[38;5;") {
-            30
-        } else if tail.starts_with(b"\x1b[48;5;") {
-            40
-        } else {
+        let Some(tail) = input[start..].strip_prefix(b"\x1b[") else {
             continue;
         };
-        let (code, digits) = match &tail[7..] {
-            [digit @ b'0'..=b'9', b'm', ..] => (digit - b'0', 1),
-            [b'1', digit @ b'0'..=b'5', b'm', ..] => (10 + digit - b'0', 2),
-            _ => continue,
-        };
-        let code = base + if code < 8 { code } else { 60 + code - 8 };
-        output.extend_from_slice(&input[copied..start]);
-        write!(output, "\x1b[{code}m").expect("writing into a Vec cannot fail");
-        copied = start + 8 + digits;
+        let len = tail.iter().take_while(|&&b| b.is_ascii_digit() || b == b';').count();
+        if len < 6 || tail.get(len) != Some(&b'm') {
+            continue;
+        }
+        // SetColors emits one SGR containing both colors, possibly with resets.
+        // Track offsets so other parameters, RGB components and text pass through verbatim.
+        let mut pos = start + 2;
+        let mut params = tail[..len].split(|&b| b == b';').map(|param| {
+            let offset = pos;
+            pos += param.len() + 1;
+            (offset, param)
+        });
+        while let Some((offset, kind)) = params.next() {
+            if !matches!(kind, b"38" | b"48" | b"58") {
+                continue;
+            }
+            match params.next() {
+                Some((_, b"2")) => {
+                    params.nth(2);
+                }
+                Some((_, b"5")) => {
+                    let Some((index, digits)) = params.next() else { break };
+                    let base = match kind {
+                        b"38" => 30,
+                        b"48" => 40,
+                        _ => continue,
+                    };
+                    let color = match digits {
+                        [digit @ b'0'..=b'9'] => digit - b'0',
+                        [b'1', digit @ b'0'..=b'5'] => 10 + digit - b'0',
+                        _ => continue,
+                    };
+                    let code = base + if color < 8 { color } else { 60 + color - 8 };
+                    output.extend_from_slice(&input[copied..offset]);
+                    write!(output, "{code}").expect("writing into a Vec cannot fail");
+                    copied = index + digits.len();
+                }
+                _ => {}
+            }
+        }
     }
     output.extend_from_slice(&input[copied..]);
 }
@@ -137,6 +165,7 @@ pub(crate) struct Theme {
     fg_diff_axis: Color,
     bg_diff_field: [Color; 2],
     fg_diff_field: [Color; 2],
+    diff_focus: [[Color; 3]; 2],
     pub fg_primary: Color,
     pub fg_muted: Color,
     pub fg_secondary: Color,
@@ -149,17 +178,43 @@ pub(crate) struct Theme {
     pub rainbow: [Color; 10],
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DiffFocus {
+    Column,
+    Row,
+    Cell,
+}
+
 #[cfg(test)]
 pub(crate) fn theme_for(light: bool) -> Theme {
     theme_for_terminal(if light { ThemeMode::Light } else { ThemeMode::Dark }, false)
 }
 
 pub(crate) fn theme_for_mode(mode: ThemeMode) -> Theme {
-    theme_for_terminal(mode, is_basic_16color_term())
+    let mut theme = theme_for_terminal(mode, is_basic_16color_term());
+    if supports_truecolor() && !theme.mono {
+        use Color::Rgb;
+        theme.diff_focus = if theme.light {
+            [
+                [Rgb(201, 238, 233), Rgb(159, 220, 214), Rgb(99, 193, 185)],
+                [Rgb(226, 209, 245), Rgb(193, 161, 238), Rgb(165, 125, 220)],
+            ]
+        } else {
+            [
+                [Rgb(36, 70, 74), Rgb(40, 95, 100), Rgb(64, 137, 131)],
+                [Rgb(71, 55, 95), Rgb(100, 70, 130), Rgb(152, 103, 180)],
+            ]
+        };
+    }
+    theme
 }
 
 fn theme_for_terminal(mode: ThemeMode, basic: bool) -> Theme {
     let indexed = |index, basic_color| if basic { basic_color } else { Color::Indexed(index) };
+    let basic_diff_focus = [
+        [Color::LightCyan, Color::Cyan, Color::LightCyan],
+        [Color::LightMagenta, Color::Magenta, Color::LightMagenta],
+    ];
     match mode {
         ThemeMode::Mono => Theme {
             light: false,
@@ -175,6 +230,7 @@ fn theme_for_terminal(mode: ThemeMode, basic: bool) -> Theme {
             fg_diff_axis: Color::Reset,
             bg_diff_field: [Color::Reset; 2],
             fg_diff_field: [Color::Reset; 2],
+            diff_focus: [[Color::Reset; 3]; 2],
             fg_primary: Color::Reset,
             fg_muted: Color::Reset,
             fg_secondary: Color::Reset,
@@ -200,6 +256,11 @@ fn theme_for_terminal(mode: ThemeMode, basic: bool) -> Theme {
             fg_diff_axis: indexed(24, Color::Blue),
             bg_diff_field: [indexed(217, Color::Reset), indexed(151, Color::Reset)],
             fg_diff_field: [indexed(88, Color::Red), indexed(22, Color::Green)],
+            diff_focus: if basic {
+                basic_diff_focus
+            } else {
+                [[195, 152, 80], [225, 183, 141]].map(|row| row.map(Color::Indexed))
+            },
             fg_primary: Color::Black,
             fg_muted: indexed(244, Color::DarkGray),
             fg_secondary: indexed(239, Color::DarkGray),
@@ -227,6 +288,7 @@ fn theme_for_terminal(mode: ThemeMode, basic: bool) -> Theme {
                     fg_diff_axis: Color::LightCyan,
                     bg_diff_field: [Color::Reset; 2],
                     fg_diff_field: [Color::LightRed, Color::LightGreen],
+                    diff_focus: basic_diff_focus,
                     fg_primary: Color::White,
                     fg_muted: Color::DarkGray,
                     fg_secondary: Color::Gray,
@@ -264,6 +326,7 @@ fn theme_for_terminal(mode: ThemeMode, basic: bool) -> Theme {
                     fg_diff_axis: Color::Indexed(153),
                     bg_diff_field: [Color::Indexed(88), Color::Indexed(22)],
                     fg_diff_field: [Color::Indexed(217), Color::Indexed(157)],
+                    diff_focus: [[24, 23, 73], [53, 54, 140]].map(|row| row.map(Color::Indexed)),
                     fg_primary: Color::White,
                     fg_muted: Color::DarkGray,
                     fg_secondary: Color::Gray,
@@ -294,6 +357,55 @@ impl Theme {
             .fg(self.fg_diff_field[side])
             .bg(self.bg_diff_field[side])
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    }
+
+    pub(super) fn diff_focus_style(
+        self,
+        style: Style,
+        focus: DiffFocus,
+        different: bool,
+        field_side: Option<bool>,
+    ) -> Style {
+        let bg = self.diff_focus[usize::from(different)][focus as usize];
+        if self.mono {
+            return style.add_modifier(match focus {
+                DiffFocus::Column => Modifier::UNDERLINED,
+                DiffFocus::Row => Modifier::BOLD,
+                DiffFocus::Cell => Modifier::BOLD | Modifier::REVERSED,
+            });
+        }
+        let basic = !matches!(bg, Color::Indexed(_) | Color::Rgb(..));
+        let dark_bg = matches!(bg, Color::Cyan | Color::Magenta)
+            || !basic && !self.light && !matches!(focus, DiffFocus::Cell);
+        let field_side = if basic { None } else { field_side };
+        let fg = match (field_side, dark_bg) {
+            (None, true) => Color::White,
+            (None, false) => Color::Black,
+            (Some(right), true) => self.fg_diff_field[usize::from(right)],
+            (Some(right), false) if matches!(bg, Color::Rgb(..)) => {
+                match (right, self.light) {
+                    (true, true) => Color::Rgb(13, 57, 34),
+                    (false, true) => Color::Rgb(92, 19, 36),
+                    (true, false) => Color::Rgb(0, 18, 8),
+                    (false, false) => Color::Rgb(24, 0, 10),
+                }
+            }
+            // Underline carries the change cue where the indexed palette lacks
+            // a dark enough green for the selected purple intersection.
+            (Some(right), false) => {
+                match (right, focus) {
+                    (true, DiffFocus::Column) => Color::Indexed(22),
+                    (true, _) => Color::Black,
+                    (false, _) => Color::Indexed(52),
+                }
+            }
+        };
+        let style = style.remove_modifier(Modifier::REVERSED).bg(bg).fg(fg);
+        if matches!(focus, DiffFocus::Cell) || self.light && matches!(focus, DiffFocus::Row) {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        }
     }
 
     pub(crate) fn col_color(self, idx: usize) -> Color {
@@ -365,7 +477,7 @@ mod tests {
     fn basic_terminal_search_and_column_colors_use_the_ansi_palette() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let basic = theme_for_terminal(mode, true);
-            for color in basic.rainbow.into_iter().chain([basic.bg_search, basic.bg_visual]) {
+            for color in basic.rainbow.into_iter().chain([basic.bg_search, basic.bg_visual]).chain(basic.diff_focus.into_iter().flatten()) {
                 assert!(!matches!(color, Color::Indexed(_) | Color::Rgb(..)));
             }
             assert!(matches!(theme_for_terminal(mode, false).bg_search, Color::Indexed(_)));
@@ -380,5 +492,9 @@ mod tests {
         assert_eq!(out, b"\x1b[?25l\x1b[31ma\x1b[107mb\x1b[90mc\x1b[47m\x1b[0m");
         encode_basic_palette(b"\x1b[38;5;81m\x1b[48;2;1;2;3m\x1b[38;5;", &mut out);
         assert_eq!(out, b"\x1b[38;5;81m\x1b[48;2;1;2;3m\x1b[38;5;");
+        encode_basic_palette(b"\x1b[38;5;0;48;5;13mA\x1b[39;48;5;7mB\x1b[1;38;5;8;49mC", &mut out);
+        assert_eq!(out, b"\x1b[30;105mA\x1b[39;47mB\x1b[1;90;49mC");
+        encode_basic_palette(b"\x1b[38;2;48;5;7;48;5;0m\x1b[58;5;3m", &mut out);
+        assert_eq!(out, b"\x1b[38;2;48;5;7;40m\x1b[58;5;3m");
     }
 }
