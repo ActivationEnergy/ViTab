@@ -28,6 +28,37 @@ enum JumpDetail {
         expand_kv: bool,
     },
     Definition(String),
+    MetaLine(MetaLine),
+}
+
+// A view change can leave the same comments intact. Track their identity
+// without retaining a second copy of potentially long metadata lines.
+#[derive(Debug, Clone)]
+struct MetaLine {
+    source: std::sync::Weak<[String]>,
+    index: usize,
+}
+
+impl PartialEq for MetaLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.source.ptr_eq(&other.source)
+    }
+}
+
+impl Eq for MetaLine {}
+
+impl MetaLine {
+    fn capture(app: &App) -> Option<Self> {
+        let index = match &app.mode {
+            Mode::Search(s) => s.origin_meta?,
+            _ => app.focused_meta_line()?,
+        };
+        Some(Self { source: std::sync::Arc::downgrade(app.table.displayed_metadata()), index })
+    }
+
+    fn still_present(&self, app: &App) -> bool {
+        self.source.ptr_eq(&std::sync::Arc::downgrade(app.table.displayed_metadata()))
+    }
 }
 
 impl JumpPosition {
@@ -71,6 +102,7 @@ impl JumpPosition {
             occurrence,
             focus,
             detail: match &app.mode {
+                _ if focus == TableFocus::MetaBanner => MetaLine::capture(app).map(JumpDetail::MetaLine),
                 Mode::RowDetail(d) => Some(JumpDetail::Field {
                     cursor: d.cursor,
                     hide_na: d.hide_na,
@@ -87,6 +119,16 @@ impl JumpPosition {
 
     fn visible_cursor(&self, app: &App) -> Option<(usize, usize)> {
         let view = app.view();
+        if let Some(JumpDetail::MetaLine(line)) = &self.detail {
+            if !line.still_present(app) {
+                return None;
+            }
+            // Comments belong to the file, not to the field under the cursor
+            // when the match was found. The banner always occupies row zero.
+            if view.transposed {
+                return Some((0, app.cursor.1));
+            }
+        }
         let row = match self.row {
             Some(id) => view.row_indices.iter().position(|&visible| visible == id)?,
             None => 0,
@@ -103,7 +145,9 @@ impl JumpPosition {
                 }
             })
             .map(|(column, _)| column);
-        let first = matching_columns.next()?;
+        let Some(first) = matching_columns.next() else {
+            return matches!(self.detail, Some(JumpDetail::MetaLine(_))).then_some((0, app.cursor.1));
+        };
         let column = if self.occurrence == 0 {
             first
         } else {
@@ -181,7 +225,7 @@ impl App {
                 self.jump_position()
             }
             Mode::Search(state) if key.code == KeyCode::Enter && !state.query.is_empty() => {
-                JumpPosition::capture(self, state.origin, self.table_focus)
+                JumpPosition::capture(self, state.origin, state.origin_focus)
             }
             Mode::Command(state) if key.code == KeyCode::Enter && !state.history_search => {
                 let target = state.input.trim();
@@ -266,6 +310,10 @@ impl App {
         self.jump_list.index = Some(index);
         self.cursor = cursor;
         self.table_focus = focus;
+        self.search_meta_line = match &detail {
+            Some(JumpDetail::MetaLine(line)) => Some((self.view_epoch, line.index)),
+            _ => None,
+        };
         self.clamp_cursor_and_scroll();
         self.status_msg = None;
         self.mode = Mode::Normal;
@@ -290,7 +338,7 @@ impl App {
                     self.table.bio_format(),
                 ));
             }
-            None => {}
+            Some(JumpDetail::MetaLine(..)) | None => {}
         }
         true
     }

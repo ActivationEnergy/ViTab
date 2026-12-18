@@ -126,6 +126,45 @@ pub(crate) fn compute_gutter_width(app: &App, vis_rows: usize, area_width: u16) 
     }
 }
 
+fn front_ranges(matcher: &SearchMatcher, raw: &str, width: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = matcher.highlight_ranges(raw, width.saturating_mul(4));
+    if ranges.is_empty() && let Some(first) = matcher.find(raw) {
+        ranges.push(first);
+    }
+    super::search_highlight::display_ranges(raw, ranges)
+}
+
+// Keep long field names and comments legible without changing the column layout.
+fn push_front_text(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    ranges: &[std::ops::Range<usize>],
+    width: usize,
+    focused: bool,
+    style: Style,
+    theme: Theme,
+) {
+    let matched = front_hit_style(style, theme);
+    if focused && let Some(hit) = ranges.first()
+        && (hit.is_empty() || (text.width() > width && text[..hit.end].width() >= width))
+    {
+        super::search_highlight::push_confirmation(spans, text, hit, width, false, style, matched);
+    } else {
+        super::search_highlight::push(spans, text, 0, ranges, width, false, style, matched);
+    }
+}
+
+fn front_hit_style(style: Style, theme: Theme) -> Style {
+    if theme.mono {
+        style.add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::ITALIC)
+    } else {
+        style.remove_modifier(Modifier::REVERSED)
+            .bg(theme.bg_search)
+            .fg(if theme.light { Color::Black } else { Color::Yellow })
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
 pub(crate) fn draw_meta_banner(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -149,6 +188,21 @@ pub(crate) fn draw_meta_banner(frame: &mut Frame, area: Rect, app: &App, theme: 
     } else {
         String::new()
     };
+
+    if let Some(index) = app.focused_meta_line() {
+        let lines = app.table.meta_lines();
+        let raw = &lines[index];
+        let style = theme.base_style().bg(if in_visual { theme.bg_visual } else { theme.bg_modal_selected });
+        let label = format!("{gutter}Meta {}/{}  ", index + 1, lines.len());
+        let width = usize::from(area.width);
+        let label = if label.width() + 8 <= width { label } else { String::new() };
+        let budget = width - label.width();
+        let mut spans = vec![Span::styled(label, style.fg(theme.accent_cyan).add_modifier(Modifier::BOLD))];
+        let ranges = app.front_matcher().map_or_else(Vec::new, |m| front_ranges(&m, raw, budget));
+        push_front_text(&mut spans, &sanitize_single_line(raw), &ranges, budget, true, style, theme);
+        frame.render_widget(Paragraph::new(Line::from(spans).style(style)), area);
+        return;
+    }
 
     let clean_summary = sanitize_single_line(&app.meta_banner_summary);
     let total_w = area.width as usize;
@@ -1585,6 +1639,7 @@ fn render_table_header(frame: &mut Frame, area: Rect, ctx: &HeaderRenderCtx<'_>)
         theme,
     } = *ctx;
     let header_focused = active && app.table_focus == TableFocus::Header;
+    let matcher = app.has_selectable_header().then(|| app.front_matcher()).flatten();
     let any_pinned = visible_cols.iter().any(|c| c.is_pinned);
     let mut spans = Vec::with_capacity(visible_cols.len() * 2 + 2);
     if gutter_width > 0 {
@@ -1714,6 +1769,12 @@ fn render_table_header(frame: &mut Frame, area: Rect, ctx: &HeaderRenderCtx<'_>)
             }
             let label = pad_to_width(&sanitize_single_line(&shown), spec.width);
             spans.push(Span::styled(label, edit_style));
+        } else if let Some(matcher) = &matcher
+            && let Some(raw) = app.table.col_name(app.view().col_order[spec.vis_col])
+            && let ranges = front_ranges(matcher, raw, spec.width)
+            && !ranges.is_empty()
+        {
+            push_front_text(&mut spans, &clean_hdr, &ranges, spec.width, is_focused_hdr, style, theme);
         } else if let Some(at_suf) = dimmed_at {
             let muted_style = if is_focused_hdr {
                 style.remove_modifier(Modifier::BOLD)

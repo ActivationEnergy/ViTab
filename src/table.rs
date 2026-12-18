@@ -895,7 +895,7 @@ pub(crate) struct FrontMatterOverride {
     /// `Some(lines)` = complete metadata records (including blank separator lines); `None` = inherit buffer/RowLayout metadata.
     pub meta_lines: Option<Vec<String>>,
     /// Derived non-blank metadata lines capped at `MAX_META_LINES`, matching `DataTable::meta_lines()`.
-    pub displayed_meta: Option<Vec<String>>,
+    pub displayed_meta: Option<Arc<[String]>>,
     /// Extra (`>= base_num_cols`) physical columns whose header names were explicitly renamed.
     pub renamed_extra_cols: std::collections::BTreeSet<usize>,
 }
@@ -951,7 +951,7 @@ pub struct DataTable {
     edited_layout: bool,
     synthetic_records: bool,
     headers: Option<Vec<String>>,
-    meta_lines: Vec<String>,
+    meta_lines: Arc<[String]>,
     front_matter: Option<Arc<FrontMatterOverride>>,
     vcf_dict: Option<Arc<crate::meta::VcfHeaderDict>>,
     vcf_header_end: Option<usize>,
@@ -1036,7 +1036,8 @@ impl DataTable {
             edited_layout: self.edited_layout,
             synthetic_records: self.synthetic_records,
             headers: self.headers.clone(),
-            meta_lines: Vec::new(),
+            // Searches use the same captured comments as the banner and inspector.
+            meta_lines: Arc::clone(&self.meta_lines),
             front_matter: self.front_matter.clone(),
             vcf_dict: self.vcf_dict.clone(),
             vcf_header_end: self.vcf_header_end,
@@ -1053,9 +1054,7 @@ impl DataTable {
     }
 
     pub(crate) fn buffer_snapshot(&self) -> Self {
-        let mut snapshot = self.preview_snapshot();
-        snapshot.meta_lines.clone_from(&self.meta_lines);
-        snapshot
+        self.preview_snapshot()
     }
 
     /// Imports explicit header/data records from the editor and retains the metadata prefix.
@@ -1137,7 +1136,7 @@ impl DataTable {
             edited_layout: true,
             synthetic_records: false,
             headers,
-            meta_lines,
+            meta_lines: meta_lines.into(),
             front_matter: None,
             vcf_dict: None,
             vcf_header_end: None,
@@ -1407,7 +1406,7 @@ impl DataTable {
                 edited_layout: false,
             synthetic_records: false,
                 headers: (format == BioFormat::Sam).then(|| crate::sam::COLUMNS.map(str::to_string).to_vec()),
-                meta_lines: Vec::new(),
+                meta_lines: Arc::default(),
                 front_matter: None,
                 vcf_dict: None,
                 vcf_header_end: None,
@@ -1702,7 +1701,7 @@ impl DataTable {
             edited_layout: false,
             synthetic_records: false,
             headers,
-            meta_lines,
+            meta_lines: meta_lines.into(),
             front_matter: None,
             vcf_dict,
             vcf_header_end,
@@ -1900,7 +1899,7 @@ impl DataTable {
             edited_layout: false,
             synthetic_records: false,
             headers,
-            meta_lines: Vec::new(),
+            meta_lines: Arc::default(),
             front_matter: None,
             vcf_dict: None,
             vcf_header_end: None,
@@ -2129,14 +2128,13 @@ impl DataTable {
     /// Returns leading file header/comment lines captured during load (VCF `##...`, GFF `#...`,
     /// BED `browser`/`track`/`#...`, or standard TSV/CSV leading `#` comment preambles).
     pub fn meta_lines(&self) -> &[String] {
-        match self
-            .front_matter
-            .as_ref()
-            .and_then(|fm| fm.displayed_meta.as_deref())
-        {
-            Some(lines) => lines,
-            None => &self.meta_lines,
-        }
+        self.displayed_metadata()
+    }
+
+    pub(crate) fn displayed_metadata(&self) -> &Arc<[String]> {
+        self.front_matter.as_ref()
+            .and_then(|fm| fm.displayed_meta.as_ref())
+            .unwrap_or(&self.meta_lines)
     }
 
     /// Returns `true` when the file had captured leading header/comment lines.

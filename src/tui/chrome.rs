@@ -453,6 +453,10 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         && let Some((slot, _)) = draft.insertion_slot(app)
     {
         format!("Row {}/{}", slot + 1, vis_rows + 1)
+    } else if let Some(line) = app.focused_meta_line() {
+        format!("Meta {}/{}", line + 1, app.table.meta_lines().len())
+    } else if matches!(app.mode, Mode::Search(_)) && app.table_focus == TableFocus::Header {
+        "Header".into()
     } else if matches!(app.mode, Mode::Normal) && app.table_focus != TableFocus::Data {
         if vis_rows == 0 { "No visible rows".into() } else { "Esc:row 1".into() }
     } else if vis_rows == orig_rows {

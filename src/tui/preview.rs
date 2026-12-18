@@ -4,8 +4,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use super::{
-    App, Mode, SearchMatcher, SearchMotion, SearchOptions, SearchScope, count_search_matches,
-    grep_match_count, next_match, search_rank,
+    App, Mode, SearchHit, SearchMatcher, SearchMotion, SearchOptions, grep_match_count,
 };
 use crate::ops::{FilterRule, OpsError, TableView};
 use crate::table::DataTable;
@@ -18,9 +17,7 @@ enum Query {
         revision: u64,
         text: String,
         options: SearchOptions,
-        scope: SearchScope,
-        origin: (usize, usize),
-        forward: bool,
+        motion: SearchMotion,
         dims: (usize, usize),
     },
     Filter { revision: u64, rules: Vec<FilterRule> },
@@ -36,9 +33,7 @@ impl Query {
                 revision: state.preview_revision,
                 text: state.query.clone(),
                 options: state.options,
-                scope: state.scope,
-                origin: state.origin,
-                forward: state.forward,
+                motion: state.motion(),
                 dims: app.visible_dims(),
             }),
             Mode::FilterModal(state)
@@ -90,7 +85,7 @@ struct Job {
 }
 
 enum ResultValue {
-    Search(usize, usize, Option<(usize, usize)>),
+    Search(usize, usize, Option<SearchHit>),
     Cancelled,
     Filter(Result<usize, OpsError>),
     Grep(String, usize, bool),
@@ -129,34 +124,11 @@ impl Worker {
                             revision: _,
                             text,
                             options,
-                            scope,
-                            origin,
-                            forward,
+                            motion,
                             dims,
                         } => {
                             let matcher = SearchMatcher::with_options(&text, false, options);
-                            let count = count_search_matches(
-                                &table, &view, dims, origin.1, &matcher, scope, stale,
-                            );
-                            let hit = (count > 0)
-                                .then(|| {
-                                    next_match(
-                                        &table,
-                                        &view,
-                                        dims,
-                                        SearchMotion {
-                                            scope,
-                                            start: origin,
-                                            forward,
-                                        },
-                                        &matcher,
-                                        stale,
-                                    )
-                                })
-                                .flatten();
-                            let rank = hit.map_or(0, |pos| {
-                                search_rank(&table, &view, dims.1, scope, pos, &matcher, stale)
-                            });
+                            let (count, rank, hit) = motion.preview(&table, &view, dims, &matcher, stale);
                             ResultValue::Search(count, rank, hit)
                         }
                         Query::Filter { rules, .. } => {
@@ -227,15 +199,11 @@ impl Worker {
             if version == self.version.load(Ordering::Relaxed) {
                 match (result, &mut app.mode) {
                     (ResultValue::Search(count, rank, hit), Mode::Search(state)) => {
-                        state.match_count = count;
-                        state.match_rank = rank;
-                        state.preview_pending = false;
-                        state.preview = Some(super::SearchPreview { view_epoch: app.view_epoch, hit });
-                        app.cursor = hit.unwrap_or(state.origin);
-                        if hit.is_none() {
-                            app.scroll_offset = state.origin_scroll;
+                        state.set_preview(app.view_epoch, count, rank, hit);
+                        // Scheduling a preview already restored the origin.
+                        if let Some(hit) = hit {
+                            app.land_search_hit(hit);
                         }
-                        app.clamp_cursor_and_scroll();
                         changed = true;
                     }
                     (ResultValue::Filter(result), Mode::FilterModal(state)) => {
@@ -345,7 +313,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         results.send((original.version, ResultValue::Search(0, 0, None))).unwrap();
         assert!(!worker.tick(&mut app));
-        assert!(matches!(&app.mode, Mode::Search(s) if s.scope == SearchScope::WholeRow && s.preview_pending));
+        assert!(matches!(&app.mode, Mode::Search(s) if s.scope == super::super::SearchScope::WholeRow && s.preview_pending));
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.cursor, (100, 0));
     }
@@ -504,6 +472,34 @@ mod tests {
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.view().row_indices.as_ref(), &[0]);
         assert_eq!(app.view().file_list_snapshots.len(), 1);
+    }
+
+    #[test]
+    fn background_and_immediate_search_agree_on_front_matter() {
+        use super::super::TableFocus;
+        let source = format!("## test\n## needle in a note\nid\tneedle\n{}", "1\tother\n".repeat(2500));
+        let table = DataTable::from_reader(source.as_bytes(), false, Default::default()).unwrap();
+        for immediate in [true, false] {
+            let mut app = App::new(table.preview_snapshot(), None, None);
+            app.background_previews = true;
+            let mut worker = Worker::start().unwrap();
+            let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            for ch in "?needle".chars() { app.handle_key(plain(KeyCode::Char(ch))); }
+            if !immediate {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while matches!(&app.mode, Mode::Search(s) if s.preview_pending) {
+                    worker.tick(&mut app);
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(matches!(&app.mode, Mode::Search(s) if (s.match_rank, s.match_count) == (2, 2)));
+                assert_eq!(app.table_focus, TableFocus::Header);
+            }
+            app.handle_key(plain(KeyCode::Enter));
+            assert_eq!((app.table_focus, app.cursor), (TableFocus::Header, (0, 1)));
+            app.handle_key(plain(KeyCode::Char('n')));
+            assert_eq!(app.focused_meta_line(), Some(1));
+        }
     }
 
     #[test]

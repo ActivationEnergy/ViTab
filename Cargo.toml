@@ -1,6 +1,6 @@
 [package]
 name = "vitab"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 build = "src/build.rs"
 description = "Vim-native interactive TUI & headless CLI tabular explorer for TSV/CSV/GFF/VCF/Excel"

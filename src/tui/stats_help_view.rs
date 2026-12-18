@@ -545,7 +545,7 @@ const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::Item("zz / zt / zb", "Center / top / bottom cursor row in viewport"),
     HelpEntry::Blank,
     HelpEntry::Section("Search, Sort, Copy & Visual Selection"),
-    HelpEntry::Item("/ / ?  and  g/ / g?", "/: visible cells, g/: whole row, ↑: scope, Tab: complete"),
+    HelpEntry::Item("/ / ?  and  g/ / g?", "/: cells, header, metadata. g/: row. ↑:scope Tab:complete"),
     HelpEntry::Item("Ctrl+s / Ctrl+x (in /)", "Filter (keep / exclude) rows directly from live search"),
     HelpEntry::Item("g= / g!  (Normal)", "Keep / exclude matches. A field search stays on its original field through transpose."),
     HelpEntry::Item("* / #  and  n / N", "Exact cell / repeat. Esc or :noh clears highlights"),

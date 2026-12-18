@@ -1187,6 +1187,7 @@ impl DiffView {
         }
         let active = self.active(left);
         let before = active.current_phys_row();
+        let before_focus = active.table_focus;
         let before_column = active.current_phys_col();
         let searching = matches!(active.mode, Mode::Search(_));
         let in_editor = matches!(active.mode, Mode::CellEdit(_) | Mode::HeaderEdit(_));
@@ -1230,10 +1231,12 @@ impl DiffView {
                 }
             }
             AppAction::Continue => {
-                let moved = if searching {
+                // Header and comment matches share coordinates with row 1.
+                // Follow a record only when the search actually lands on one.
+                let moved = self.active(left).table_focus == TableFocus::Data && if searching {
                     key.code == KeyCode::Enter
                 } else {
-                    before != after
+                    before != after || before_focus != TableFocus::Data
                 };
                 if matches!(self.active(left).mode, Mode::Normal) {
                     let at_fold_marker = follows_history && self.cursor_slot(left).is_some_and(|slot| {

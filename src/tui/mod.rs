@@ -14,6 +14,7 @@ pub mod modals;
 pub mod render;
 mod preview;
 mod row_search;
+mod grid_search;
 mod search_prompt;
 mod search_highlight;
 mod row_roles;
@@ -31,6 +32,7 @@ mod table_edit;
 pub mod theme;
 pub(crate) mod widgets;
 
+use grid_search::{SearchHit, SearchMotion};
 pub use modals::{
     AutocompleteItem, ColJumpState, CutModalMode, CutModalState, FilterModalState, GroupModalState,
     GroupSortCol, SheetPickerState, SummaryModalState, complete_columns,
@@ -151,6 +153,7 @@ pub struct SearchState {
     origin: (usize, usize),
     origin_scroll: (usize, usize),
     origin_focus: TableFocus,
+    origin_meta: Option<usize>,
     pub history: Vec<String>,
     focus: search_prompt::Focus,
 }
@@ -158,13 +161,13 @@ pub struct SearchState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SearchPreview {
     view_epoch: u64,
-    hit: Option<(usize, usize)>,
+    hit: Option<SearchHit>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct SearchPosition {
     view_epoch: u64,
-    cursor: (usize, usize),
+    hit: SearchHit,
     rank: usize,
     total: usize,
 }
@@ -886,6 +889,8 @@ pub struct App {
     last_substitute_pattern: Option<substitute_pattern::Pattern>,
     last_table_edit: Option<TableEdit>,
     search_position: Option<SearchPosition>,
+    // A metadata hit selects a line within the single banner, never a data row.
+    search_meta_line: Option<(u64, usize)>,
     pub search_history: Vec<String>,
     pub command_history: Vec<String>,
     command_history_path: Option<PathBuf>,
@@ -990,6 +995,7 @@ impl App {
             last_substitute_pattern: None,
             last_table_edit: None,
             search_position: None,
+            search_meta_line: None,
             search_history,
             search_history_path,
             command_history,
@@ -2188,6 +2194,8 @@ impl App {
                     self.cursor = state.origin;
                     self.scroll_offset = state.origin_scroll;
                     self.table_focus = state.origin_focus;
+                    self.search_meta_line = state.origin_meta.map(|i| (self.view_epoch, i));
+                    self.history.set_current_cursor(self.cursor);
                 } else if !matches!(self.mode, Mode::ColJump(_) | Mode::SheetPicker(_))
                     && self.pending_key != Some('g')
                 {
@@ -2223,6 +2231,9 @@ impl App {
                 _ => {}
             }
             return AppAction::Continue;
+        }
+        if self.table_focus != TableFocus::MetaBanner {
+            self.search_meta_line = None;
         }
         let jump_origin = self.jump_origin_for_key(key);
         let jump_epoch = self.view_epoch;
@@ -2706,6 +2717,24 @@ impl App {
             return AppAction::Continue;
         }
         if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            // Search and repeat must see the actual band before the header
+            // and metadata key handlers fall back to the first data row.
+            match key.code {
+                KeyCode::Char(ch @ ('/' | '?')) => {
+                    self.clear_prefixes();
+                    self.enter_search(ch == '/', SearchScope::AllVisibleCols);
+                    return AppAction::Continue;
+                }
+                KeyCode::Char(ch @ ('n' | 'N')) => {
+                    self.clear_prefixes();
+                    self.repeat_last_search(ch == 'N');
+                    return AppAction::Continue;
+                }
+                KeyCode::Esc if self.table_focus != TableFocus::Data && self.count_buf.is_empty() => {
+                    self.clear_search_highlight();
+                }
+                _ => {}
+            }
             // Ex needs the original focus to distinguish a relative address
             // from an explicit record number, including during live preview.
             if key.code == KeyCode::Char(':') {
@@ -2818,14 +2847,6 @@ impl App {
             KeyCode::F(1) => {
                 self.open_help_modal();
             }
-            KeyCode::Char('/') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.enter_search(true, SearchScope::AllVisibleCols);
-            }
-            KeyCode::Char('?') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.enter_search(false, SearchScope::AllVisibleCols);
-            }
             KeyCode::Char('*') if no_ctrl_alt => {
                 self.clear_prefixes();
                 self.search_current_cell(true);
@@ -2833,14 +2854,6 @@ impl App {
             KeyCode::Char('#') if no_ctrl_alt => {
                 self.clear_prefixes();
                 self.search_current_cell(false);
-            }
-            KeyCode::Char('n') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.repeat_last_search(false);
-            }
-            KeyCode::Char('N') if no_ctrl_alt => {
-                self.clear_prefixes();
-                self.repeat_last_search(true);
             }
             KeyCode::Char('F') if no_ctrl_alt => {
                 self.clear_prefixes();
@@ -3718,6 +3731,7 @@ impl App {
                 if draft {
                     self.cursor = state.origin;
                     self.scroll_offset = state.origin_scroll;
+                    self.table_focus = TableFocus::Data;
                     self.open_filter_modal(None);
                 } else {
                     self.mode = Mode::Search(state);
@@ -3733,7 +3747,8 @@ impl App {
                     return AppAction::Continue;
                 }
             };
-            let preview = (self.cursor, self.scroll_offset);
+            let preview = (self.cursor, self.scroll_offset, self.table_focus);
+            self.table_focus = TableFocus::Data;
             self.cursor = state.origin;
             self.scroll_offset = state.origin_scroll;
             let exclude = matches!(key.code, KeyCode::Char('x' | 'X'));
@@ -3755,7 +3770,7 @@ impl App {
                     ));
                 }
                 Err(err) => {
-                    (self.cursor, self.scroll_offset) = preview;
+                    (self.cursor, self.scroll_offset, self.table_focus) = preview;
                     self.mode = Mode::Search(state);
                     self.status_msg = Some(err);
                 }
@@ -3779,9 +3794,7 @@ impl App {
                 self.mode = Mode::Search(state);
             }
             KeyCode::Esc => {
-                self.cursor = state.origin;
-                self.scroll_offset = state.origin_scroll;
-                self.table_focus = state.origin_focus;
+                self.restore_search_origin(&state);
             }
             KeyCode::Left => {
                 state.cursor = prev_char_boundary(&state.query, state.cursor);
@@ -3857,10 +3870,7 @@ impl App {
                 self.mode = Mode::Search(state);
             }
             KeyCode::Enter => {
-                let preview_cursor = self.cursor;
-                self.cursor = state.origin;
-                self.scroll_offset = state.origin_scroll;
-                self.table_focus = state.origin_focus;
+                self.restore_search_origin(&state);
                 if !state.query.is_empty() {
                     self.record_search_history(&state.query);
                     let phys_col = self.capture_search_field(state.scope, state.origin.1);
@@ -3875,17 +3885,15 @@ impl App {
                     };
                     let preview = state.preview.filter(|p| p.view_epoch == self.view_epoch);
                     if let Some(preview) = preview {
-                        let hit = preview.hit.map(|(row, col)| (row, self.search_display_col(&last, col)));
-                        self.commit_search_hit(&last, last.forward, hit);
+                        self.commit_search_hit(&last, last.forward, preview.hit);
                     } else {
                         self.execute_search(&last, last.forward);
                     }
-                    self.search_position = (preview.is_some() && state.match_rank > 0 && self.cursor == preview_cursor)
-                        .then_some(SearchPosition {
-                            view_epoch: self.view_epoch,
-                            cursor: self.cursor,
-                            rank: state.match_rank,
-                            total: state.match_count,
+                    self.search_position = preview.and_then(|p| p.hit)
+                        .filter(|&hit| state.match_rank > 0 && hit == self.search_hit())
+                        .map(|hit| SearchPosition {
+                            view_epoch: self.view_epoch, hit,
+                            rank: state.match_rank, total: state.match_count,
                         });
                     self.last_search = Some(last);
                     self.last_substitute_pattern = None;
@@ -3922,7 +3930,10 @@ impl App {
     fn run_command(&mut self, cmd: &CommandState, input: &str) -> Result<AppAction, String> {
         let from_structure = cmd.visual_origin.is_none() && self.table_focus != TableFocus::Data;
         let action = ex::execute_ex_command(self, input)?;
-        if from_structure && !input.trim().is_empty() && self.mode == Mode::Normal {
+        let command = input.trim_start().trim_start_matches(':').trim();
+        if from_structure && self.mode == Mode::Normal
+            && !matches!(command, "" | "noh" | "nohls" | "nohlsearch")
+        {
             self.table_focus = TableFocus::Data;
         }
         self.record_command_history(input);
@@ -5567,7 +5578,8 @@ impl App {
         }
 
         match self.table_focus {
-            TableFocus::MetaBanner if self.cursor.0 != 0 || !self.has_visible_meta_banner() => {
+            TableFocus::MetaBanner if self.cursor.0 != 0
+                || (!self.has_visible_meta_banner() && self.focused_meta_line().is_none()) => {
                 self.table_focus = if vis_rows == 0 && self.has_focusable_header() {
                     TableFocus::Header
                 } else {
@@ -6414,7 +6426,9 @@ impl App {
     /// fixed-point check at the exact boundary `vis_rows == vp_without_banner` so `sync_viewport`
     /// can never oscillate between showing and hiding the banner.
     pub(crate) fn has_visible_meta_banner_for_height(&self, term_h: u16) -> bool {
-        if !self.table.has_meta_lines() || self.view().transposed || self.scroll_offset.0 != 0 {
+        if !self.table.has_meta_lines() || self.scroll_offset.0 != 0
+            || (self.view().transposed && self.table_focus != TableFocus::MetaBanner)
+        {
             return false;
         }
         if term_h == u16::MAX {
@@ -6454,7 +6468,13 @@ impl App {
         }
         let entries =
             crate::meta::parse_meta_entries(self.table.meta_lines(), self.table.bio_format());
+        let line = self.focused_meta_line();
         self.show_meta_entries(entries);
+        if let Some(line) = line && let Mode::MetaDetail(detail) = &mut self.mode {
+            detail.cursor = line;
+            detail.raw_mode = true;
+            detail.scroll_offset = line.saturating_sub(2);
+        }
         true
     }
 
@@ -7467,10 +7487,10 @@ impl App {
             origin: self.cursor,
             origin_scroll: self.scroll_offset,
             origin_focus: self.table_focus,
+            origin_meta: self.focused_meta_line(),
             history: self.search_history.clone(),
             focus: search_prompt::Focus::Input,
         });
-        self.table_focus = TableFocus::Data;
     }
 
     fn search_current_cell(&mut self, forward: bool) {
@@ -7515,14 +7535,14 @@ impl App {
             } else {
                 (position.rank + position.total - 2) % position.total + 1
             };
-            SearchPosition { rank, cursor: self.cursor, ..position }
+            SearchPosition { rank, hit: self.search_hit(), ..position }
         });
         self.last_search = Some(last);
     }
 
     fn current_search_position(&self) -> Option<SearchPosition> {
         self.search_position.filter(|position| {
-            position.view_epoch == self.view_epoch && position.cursor == self.cursor
+            position.view_epoch == self.view_epoch && position.hit == self.search_hit()
         })
     }
 
@@ -7543,22 +7563,21 @@ impl App {
         &mut self,
         search: &LastSearch,
         forward: bool,
-        hit: Option<(usize, usize)>,
+        hit: Option<SearchHit>,
     ) {
-        if let Some(pos) = hit {
-            self.table_focus = TableFocus::Data;
-            let wrapped = if search.scope == SearchScope::WholeRow
-                || (self.view().transposed && search.phys_col.is_some())
+        if let Some(hit) = hit {
+            let wrapped = if let SearchHit::Cell(pos) = hit
+                && (search.scope == SearchScope::WholeRow
+                    || (self.view().transposed && search.phys_col.is_some()))
             {
                 let axis = |position: (usize, usize)| if self.view().transposed { position.1 } else { position.0 };
                 if forward { axis(pos) <= axis(self.cursor) } else { axis(pos) >= axis(self.cursor) }
             } else if forward {
-                pos < self.cursor
+                hit < self.search_hit()
             } else {
-                pos > self.cursor
+                hit > self.search_hit()
             };
-            self.cursor = pos;
-            self.clamp_cursor_and_scroll();
+            self.land_search_hit(hit);
             self.status_msg = wrapped.then(|| {
                 if forward { "Search wrapped to the top" } else { "Search wrapped to the bottom" }.into()
             });
@@ -7574,45 +7593,30 @@ impl App {
         state.preview_pending = !state.query.is_empty() && self.background_search_preview();
         state.match_count = 0;
         state.match_rank = 0;
-        if !state.preview_pending {
-            let dims = self.visible_dims();
+        self.restore_search_origin(state);
+        self.clamp_cursor_and_scroll();
+        if !state.query.is_empty() && !state.preview_pending {
             let matcher = SearchMatcher::with_options(&state.query, false, state.options);
-            let count = if state.query.is_empty() { 0 } else {
-                count_search_matches(&self.table, self.view(), dims, state.origin.1, &matcher, state.scope, || false)
-            };
-            let hit = (count > 0).then(|| {
-                next_match(
-                    &self.table, self.view(), dims,
-                    SearchMotion { scope: state.scope, start: state.origin, forward: state.forward },
-                    &matcher, || false,
-                )
-            }).flatten();
-            self.cursor = hit.unwrap_or(state.origin);
-            if hit.is_none() {
-                self.scroll_offset = state.origin_scroll;
-            }
-            self.clamp_cursor_and_scroll();
-            state.match_count = count;
-            if !state.query.is_empty() {
-                state.preview = Some(SearchPreview { view_epoch: self.view_epoch, hit });
-            }
+            let (count, rank, hit) = state.motion().preview(
+                &self.table, self.view(), self.visible_dims(), &matcher, || false,
+            );
+            state.set_preview(self.view_epoch, count, rank, hit);
             if let Some(hit) = hit {
-                state.match_rank = search_rank(&self.table, self.view(), dims.1, state.scope, hit, &matcher, || false);
+                self.land_search_hit(hit);
             }
         }
     }
 
     #[cfg(test)]
     fn count_search_matches(&self, query: &str, scope: SearchScope) -> usize {
-        count_search_matches(
-            &self.table, self.view(), self.visible_dims(), self.cursor.1,
-            &SearchMatcher::new(query, false), scope, || false,
-        )
+        SearchMotion { scope, start: self.cursor, forward: true, from: self.search_hit() }
+            .preview(&self.table, self.view(), self.visible_dims(), &SearchMatcher::new(query, false), || false).0
     }
 
     fn background_search_preview(&self) -> bool {
         self.background_previews
-            && self.visible_dims().0.max(self.view().row_indices.len()) >= BACKGROUND_SEARCH_THRESHOLD
+            && self.visible_dims().0.max(self.view().row_indices.len())
+                .max(self.table.meta_lines().len()) >= BACKGROUND_SEARCH_THRESHOLD
     }
 
     fn background_filter_preview(&self, rules: &[FilterRule]) -> bool {
@@ -7625,7 +7629,7 @@ impl App {
         search: &LastSearch,
         forward: bool,
         start: (usize, usize),
-    ) -> Option<(usize, usize)> {
+    ) -> Option<SearchHit> {
         if (!search.exact_cell && search.query.is_empty()) || self.hidden_search_col_name(search).is_some() {
             return None;
         }
@@ -7640,16 +7644,15 @@ impl App {
                 .unwrap_or_else(|| if forward { records.len().saturating_sub(1) } else { 0 });
             return (1..=records.len()).find_map(|offset| {
                 let col = search_step(start, offset, records.len(), forward);
-                matcher.matches(&self.table.cell(records[col] as usize, field)).then_some((row, col + labels))
+                matcher.matches(&self.table.cell(records[col] as usize, field)).then_some(SearchHit::Cell((row, col + labels)))
             });
         }
+        let from = SearchHit::at(start, self.table_focus, self.focused_meta_line());
         let start = (start.0, self.search_display_col(search, start.1));
-        next_match(
-            &self.table, self.view(), self.visible_dims(),
-            SearchMotion { scope: search.scope, start, forward },
-            &matcher, || false,
-        )
+        SearchMotion { scope: search.scope, start, forward, from }
+            .next(&self.table, self.view(), self.visible_dims(), &matcher, || false)
     }
+
     fn search_display_col(&self, search: &LastSearch, fallback: usize) -> usize {
         if search.scope == SearchScope::CurrentCol
             && !self.view().transposed
@@ -7663,70 +7666,8 @@ impl App {
 
 }
 
-struct SearchMotion {
-    scope: SearchScope,
-    start: (usize, usize),
-    forward: bool,
-}
-
 fn search_step(start: usize, offset: usize, len: usize, forward: bool) -> usize {
     if forward { (start + offset) % len } else { (start + len - offset % len) % len }
-}
-
-fn next_match(
-    table: &DataTable,
-    view: &TableView,
-    (rows, cols): (usize, usize),
-    SearchMotion { scope, start, forward }: SearchMotion,
-    matcher: &SearchMatcher,
-    stale: impl Fn() -> bool,
-) -> Option<(usize, usize)> {
-    if rows == 0 || cols == 0 {
-        return None;
-    }
-    if scope == SearchScope::WholeRow {
-        return row_search::next(table, view, SearchMotion { scope, start, forward }, matcher, stale);
-    }
-    let start_row = start.0.min(rows - 1);
-    let start_col = start.1.min(cols - 1);
-    let step = |start, offset, len| search_step(start, offset, len, forward);
-    if scope == SearchScope::CurrentCol || cols == 1 {
-        for offset in 1..=rows {
-            if stale() {
-                return None;
-            }
-            let row = step(start_row, offset, rows);
-            if matcher.matches(&visible_cell_of(table, view, row, start_col)) {
-                return Some((row, start_col));
-            }
-        }
-        return None;
-    }
-
-    let len = rows * cols;
-    let start_index = start_row * cols + start_col;
-    let mut cached_row = usize::MAX;
-    let mut cells = Vec::new();
-    for offset in 1..=len {
-        if stale() {
-            return None;
-        }
-        let idx = step(start_index, offset, len);
-        let (row, col) = (idx / cols, idx % cols);
-        let matched = if view.transposed {
-            matcher.matches(&visible_cell_of(table, view, row, col))
-        } else {
-            if row != cached_row {
-                table.row_cells_into(view.row_indices[row] as usize, &mut cells);
-                cached_row = row;
-            }
-            matcher.matches(cells[view.col_order[col]].as_ref())
-        };
-        if matched {
-            return Some((row, col));
-        }
-    }
-    None
 }
 
 /// Translates a live search query (smart-case regex or exact cell) into a valid filter expression.
@@ -7822,7 +7763,7 @@ fn grep_match_count(
     (count, matcher.is_literal_fallback())
 }
 
-fn count_search_matches(
+fn count_data_matches(
     table: &DataTable,
     view: &TableView,
     (vis_rows, vis_cols): (usize, usize),
@@ -7884,7 +7825,7 @@ fn search_rank(
     if scope == SearchScope::WholeRow && view.transposed {
         return row_search::count(table, view, col.saturating_sub(usize::from(table.headers().is_some())), matcher, stale) + 1;
     }
-    let above = count_search_matches(table, view, (row, cols), col, matcher, scope, stale);
+    let above = count_data_matches(table, view, (row, cols), col, matcher, scope, stale);
     let same_row = if scope == SearchScope::AllVisibleCols {
         (0..col).filter(|&c| matcher.matches(&visible_cell_of(table, view, row, c))).count()
     } else {
@@ -9627,6 +9568,147 @@ mod tests {
     }
 
     #[test]
+    fn clear_highlight_does_not_turn_a_structural_hit_into_row_one() {
+        for (query, focus) in [("alpha", TableFocus::MetaBanner), ("group", TableFocus::Header)] {
+            for cmd in ["noh", "nohls", "nohlsearch"] {
+                let mut app = review_table();
+                send_keys(&mut app, &format!("/{query}\n:{cmd}\n"));
+                assert_eq!(app.table_focus, focus, "{query} {cmd}");
+                assert!(!app.last_search.as_ref().unwrap().highlight_active);
+                send_keys(&mut app, "dw");
+                assert_eq!(app.history.step_position(), (0, 0));
+                assert_eq!(app.table.cell(0, 1), "A");
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_jump_from_a_command_returns_to_the_matching_line() {
+        let mut app = review_table();
+        send_keys(&mut app, "/alpha\n:3\n");
+        assert_eq!(app.cursor.0, 2);
+        app.handle_key(ctrl('o'));
+        assert_eq!(app.focused_meta_line(), Some(1));
+        send_keys(&mut app, "\n");
+        assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.cursor == 1));
+    }
+
+    #[test]
+    fn metadata_jumps_are_independent_of_the_original_screen_column() {
+        for command in ["transpose", "cut id"] {
+            let mut app = review_table();
+            send_keys(&mut app, &format!("l/alpha\n/R4\n:{command}\n"));
+            app.handle_key(ctrl('o'));
+            assert_eq!(app.focused_meta_line(), Some(1), "{command}");
+            send_keys(&mut app, "\n");
+            assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.entries[m.cursor].raw == "## tag=alpha"));
+        }
+    }
+
+    #[test]
+    fn metadata_jump_survives_view_changes_but_not_removed_metadata() {
+        let mut app = review_table();
+        send_keys(&mut app, "/alpha\n/R4\n:pin 1\n");
+        app.handle_key(ctrl('o'));
+        assert_eq!(app.focused_meta_line(), Some(1));
+        send_keys(&mut app, "dd");
+        assert!(app.table.meta_lines().is_empty());
+        app.handle_key(ctrl('i'));
+        assert_eq!(app.cursor.0, 3);
+        app.handle_key(ctrl('o'));
+        assert_ne!(app.table_focus, TableFocus::MetaBanner);
+    }
+
+    #[test]
+    fn default_search_cycles_between_comments_headers_and_cells() {
+        let mut app = App::new(make_table(b"## hit alpha\n## note\n## hit beta\nid\thit\nhit\tother\nsecond\thit\n"), None, None);
+        send_keys(&mut app, "/hit");
+        assert!(matches!(&app.mode, Mode::Search(s) if (s.match_rank, s.match_count) == (5, 5)));
+        send_keys(&mut app, "\nn");
+        assert_eq!(app.table_focus, TableFocus::MetaBanner);
+        assert_eq!(app.current_search_position().unwrap().rank, 1);
+        send_keys(&mut app, "n\n");
+        assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.cursor == 2 && m.entries[2].raw == "## hit beta"));
+        send_keys(&mut app, "qn");
+        assert_eq!((app.table_focus, app.cursor), (TableFocus::Header, (0, 1)));
+        assert_eq!(app.current_search_position().unwrap().rank, 3);
+        send_keys(&mut app, "n");
+        assert_eq!((app.table_focus, app.cursor), (TableFocus::Data, (0, 0)));
+        send_keys(&mut app, "NN\n");
+        assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.cursor == 2));
+        send_keys(&mut app, "q/second\x1b\n");
+        assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.cursor == 2));
+        send_keys(&mut app, "q?hit\n\n");
+        assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.cursor == 0));
+        send_keys(&mut app, "qn");
+        assert_eq!((app.table_focus, app.cursor), (TableFocus::Data, (1, 1)));
+        assert_eq!(app.history.step_position(), (0, 0));
+    }
+
+    #[test]
+    fn default_search_respects_field_projection_and_empty_views() {
+        let mut app = review_table();
+        send_keys(&mut app, ":cut group,group\n:filter $group == X\n/group");
+        assert!(matches!(&app.mode, Mode::Search(s) if s.match_count == 2));
+        send_keys(&mut app, "\n");
+        assert_eq!((app.table_focus, app.cursor), (TableFocus::Header, (0, 0)));
+        send_keys(&mut app, "n");
+        assert_eq!(app.cursor, (0, 1));
+        send_keys(&mut app, "/^id$\n");
+        assert!(app.status_msg.as_deref().unwrap().contains("not found"));
+        assert_eq!((app.table_focus, app.cursor), (TableFocus::Header, (0, 1)));
+        send_keys(&mut app, "?tag=alpha\n\n");
+        assert!(matches!(&app.mode, Mode::MetaDetail(m) if m.cursor == 1));
+    }
+
+    #[test]
+    fn default_search_converts_only_data_to_filters() {
+        let mut app = review_table();
+        send_keys(&mut app, "/group\n");
+        assert_eq!(app.table_focus, TableFocus::Header);
+        send_keys(&mut app, "g=");
+        assert_eq!(app.table_focus, TableFocus::Data);
+        assert!(app.view().row_indices.is_empty());
+        send_keys(&mut app, "u/alpha");
+        app.handle_key(ctrl('s'));
+        assert_eq!(app.table_focus, TableFocus::Data);
+        assert!(app.view().row_indices.is_empty());
+        send_keys(&mut app, "ug/group");
+        assert!(matches!(&app.mode, Mode::Search(s) if s.match_count == 0));
+    }
+
+    #[test]
+    fn search_keeps_meta_line_through_jumps_and_never_counts_synthetic_headers() {
+        let mut app = review_table();
+        send_keys(&mut app, "G/alpha\n");
+        assert_eq!(app.focused_meta_line(), Some(1));
+        send_keys(&mut app, "/group\n");
+        assert_eq!(app.table_focus, TableFocus::Header);
+        app.handle_key(ctrl('o'));
+        assert_eq!(app.focused_meta_line(), Some(1));
+        app.handle_key(ctrl('o'));
+        assert_eq!((app.table_focus, app.cursor.0), (TableFocus::Data, 7));
+        app.handle_key(ctrl('i'));
+        assert_eq!(app.focused_meta_line(), Some(1));
+        send_keys(&mut app, "/R3");
+        app.handle_key(ctrl('c'));
+        assert_eq!(app.focused_meta_line(), Some(1));
+        send_keys(&mut app, "\x1b:transpose\n/group");
+        assert!(matches!(&app.mode, Mode::Search(s) if s.match_count == 1));
+        send_keys(&mut app, "\n");
+        assert_eq!(app.cursor, (1, 0));
+        send_keys(&mut app, "/alpha\n");
+        assert_eq!(app.focused_meta_line(), Some(1));
+        send_keys(&mut app, "/row_1\n");
+        assert!(app.status_msg.as_deref().unwrap().contains("not found"));
+        let t = DataTable::from_reader(b"A\tB\nC\tD\n".as_slice(), false,
+            LoadOptions { has_header: false, ..LoadOptions::default() }).unwrap();
+        let mut bare = App::new(t, None, None);
+        send_keys(&mut bare, "/\\$1\n");
+        assert!(bare.status_msg.as_deref().unwrap().contains("not found"));
+    }
+
+    #[test]
     fn search_enter_reuses_only_a_current_completed_preview() {
         for stale in [false, true] {
             let mut app = App::new(make_table(b"value\nother\nhit\n"), None, None);
@@ -9666,7 +9748,7 @@ mod tests {
         state.cursor = state.query.len();
         state.preview = Some(SearchPreview {
             view_epoch: app.view_epoch,
-            hit: Some((0, 0)),
+            hit: Some(SearchHit::Cell((0, 0))),
         });
 
         app.handle_key(key('t'));
@@ -12096,17 +12178,17 @@ mod tests {
         };
 
         // Forward traversal with wrap-around from (0, 0)
-        assert_eq!(app.find_next_match(&search, true, (0, 0)), Some((0, 4)));
-        assert_eq!(app.find_next_match(&search, true, (0, 4)), Some((1, 0)));
-        assert_eq!(app.find_next_match(&search, true, (1, 0)), Some((2, 1)));
-        assert_eq!(app.find_next_match(&search, true, (2, 1)), Some((2, 3)));
-        assert_eq!(app.find_next_match(&search, true, (2, 3)), Some((0, 4)));
+        assert_eq!(app.find_next_match(&search, true, (0, 0)), Some(SearchHit::Cell((0, 4))));
+        assert_eq!(app.find_next_match(&search, true, (0, 4)), Some(SearchHit::Cell((1, 0))));
+        assert_eq!(app.find_next_match(&search, true, (1, 0)), Some(SearchHit::Cell((2, 1))));
+        assert_eq!(app.find_next_match(&search, true, (2, 1)), Some(SearchHit::Cell((2, 3))));
+        assert_eq!(app.find_next_match(&search, true, (2, 3)), Some(SearchHit::Cell((0, 4))));
 
         // Backward traversal with wrap-around from (2, 3)
-        assert_eq!(app.find_next_match(&search, false, (2, 3)), Some((2, 1)));
-        assert_eq!(app.find_next_match(&search, false, (2, 1)), Some((1, 0)));
-        assert_eq!(app.find_next_match(&search, false, (1, 0)), Some((0, 4)));
-        assert_eq!(app.find_next_match(&search, false, (0, 4)), Some((2, 3)));
+        assert_eq!(app.find_next_match(&search, false, (2, 3)), Some(SearchHit::Cell((2, 1))));
+        assert_eq!(app.find_next_match(&search, false, (2, 1)), Some(SearchHit::Cell((1, 0))));
+        assert_eq!(app.find_next_match(&search, false, (1, 0)), Some(SearchHit::Cell((0, 4))));
+        assert_eq!(app.find_next_match(&search, false, (0, 4)), Some(SearchHit::Cell((2, 3))));
     }
 
     #[test]

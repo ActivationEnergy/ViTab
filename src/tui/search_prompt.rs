@@ -495,13 +495,13 @@ fn scope_line(state: &SearchState, width: u16, transposed: bool, theme: Theme) -
     } else {
         None
     };
-    let compact = width < 57;
+    let compact = width < 62;
     let labels = if compact {
-        ["Col", "Cells", if transposed { "Record" } else { "Row" }]
+        ["Col", "All", if transposed { "Record" } else { "Row" }]
     } else {
         [
             "Current Col",
-            "All Visible Cells",
+            "Cells + Header + Meta",
             if transposed {
                 "Whole Record"
             } else {
@@ -604,6 +604,16 @@ fn match_line(app: &App, state: &SearchState, theme: Theme) -> Line<'static> {
             }),
         ),
     ];
+    if let Some(hit) = state.preview.and_then(|p| p.hit) {
+        let label = match hit {
+            super::SearchHit::Header(col) => Some(format!("Header {}", col + 1)),
+            super::SearchHit::Meta(line) => Some(format!("Meta {}", line + 1)),
+            super::SearchHit::Cell(_) => None,
+        };
+        if let Some(label) = label {
+            spans.insert(2, Span::styled(format!("  {label}"), Style::default().fg(theme.accent_cyan)));
+        }
+    }
     if state.scope == SearchScope::AllVisibleCols
         && state.match_count == 0
         && !state.preview_pending

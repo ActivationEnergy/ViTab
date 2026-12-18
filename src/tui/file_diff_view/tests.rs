@@ -808,6 +808,24 @@ fn row_markers_survive_nonumber_bookmarks_mono_and_transpose() {
 }
 
 #[test]
+fn search_in_front_matter_does_not_follow_a_spurious_first_record() {
+    let data = "## cohort\nid\tgroup\nA\tx\nB\ty\n";
+    let mut app = App::new(table(data), None, None);
+    app.open_file_diff(table(data), "right.tsv".into(), &Default::default(), false, false).unwrap();
+    key(&mut app, 'G');
+    for (pattern, focus, row) in [
+        ("/cohort", TableFocus::MetaBanner, 1),
+        ("/group", TableFocus::Header, 1),
+        ("/^A$", TableFocus::Data, 0),
+    ] {
+        for ch in pattern.chars() { key(&mut app, ch); }
+        enter(&mut app);
+        assert_eq!(app.table_focus, focus, "{pattern}");
+        assert_eq!(app.file_diff.as_ref().unwrap().right.cursor.0, row, "{pattern}");
+    }
+}
+
+#[test]
 fn committed_search_follows_its_pair_and_only_different_cells_get_field_emphasis() {
     let mut app = App::new(
         table("id\tlabel\tvalue\nA\tsame\t1\nB\tsame\t2\nC\tcommon\told\n"),

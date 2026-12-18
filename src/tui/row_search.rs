@@ -147,7 +147,9 @@ pub(super) fn next(
         return None;
     }
     let header = usize::from(table.headers().is_some());
-    let start = if view.transposed {
+    let start = if !matches!(motion.from, super::SearchHit::Cell(_)) {
+        None
+    } else if view.transposed {
         motion.start.1.checked_sub(header)
     } else {
         Some(motion.start.0)

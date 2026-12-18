@@ -204,6 +204,31 @@ mod tests {
     }
 
     #[test]
+    fn grid_search_reveals_clipped_metadata_and_highlights_the_header() {
+        let text = format!("## source\n## {}needle\nid\tneedle\nA\tvalue\n", "样例".repeat(80));
+        let mut app = App::new(make_table(text.as_bytes()), None, None);
+        for ch in "/needle".chars() { app.handle_key(key(ch)); }
+        let screen = render_to_string(&app, 85, 19);
+        let first = screen.lines().next().unwrap();
+        assert!(first.contains("Meta 2/2") && first.contains("needle"), "{screen}");
+        assert!(screen.contains("[1/2]") && screen.contains("Header + Meta"), "{screen}");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let small = render_to_string(&app, 36, 8);
+        assert!(small.lines().next().unwrap().contains("needle"), "{small}");
+        app.handle_key(key('n'));
+        assert_eq!(app.table_focus, crate::tui::TableFocus::Header);
+        let mut term = Terminal::new(TestBackend::new(90, 16)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        assert!((0..90).any(|x| {
+            let c = &buf[(x, 1)];
+            c.symbol() == "n" && c.bg == theme_for(false).bg_search
+        }));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.last_search.as_ref().unwrap().highlight_active);
+    }
+
+    #[test]
     fn status_line_shows_header_focus_instead_of_a_data_row() {
         let mut app = App::new(make_table(b"id\n1\n"), None, None);
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
