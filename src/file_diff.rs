@@ -1055,6 +1055,12 @@ pub fn parse_arguments(
                     crate::cli::parse_delimiter(&arg, &value).map_err(|e| e.to_string())?;
                 config.explicit_delimiter = true;
             }
+            "--filetype" => {
+                return Err("--filetype is not supported with --diff / vitdiff".into());
+            }
+            _ if arg.starts_with("--filetype=") => {
+                return Err("--filetype is not supported with --diff / vitdiff".into());
+            }
             _ if arg.starts_with('-') => return Err(format!("Unknown comparison option `{arg}`")),
             _ => paths.push(arg.into()),
         }

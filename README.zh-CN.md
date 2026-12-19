@@ -133,7 +133,7 @@ vitab "my results.csv"
 printf 'A|12\nB|25\n' | vitab -H -d pipe --filter '$2 >= 20' --no-tui
 ```
 
-双引号默认用来包住含分隔符的值。如果引号本来就是内容，用 `--no-quote` 关闭这项处理，也可以用 `--quote` 指定另一个 ASCII 引号字符。
+双引号默认用来包住含分隔符的值。如果引号本来就是内容，用 `--no-quote` 关闭这项处理，也可以用 `--quote` 指定另一个 ASCII 引号字符。如需显式覆盖自动识别，可在命令行传入 `--filetype <auto|sam|tsv|csv>`，或在交互界面运行 `:set filetype=<...>`（简写 `:set ft=<...>`）。
 
 ### Excel 工作表
 
@@ -428,13 +428,17 @@ vitab "$book" --filter '$type == "gene"' --unpack attributes:gene \
 
 ### SAM 比对记录
 
-打开 `vitab sample.sam`，或用 samtools 从已索引 BAM 中提取一段 SAM。
+打开 `vitab sample.sam`，或直接用 `samtools view` 管道传入 SAM。证据充分的无头 SAM 管道会自动识别；脚本或需要确定结果时请显式指定 `--filetype sam`（注意：`samtools view -h` 表示保留 SAM 头部，而 ViTab 的 `-H` 表示普通文本首行作为数据）。
 
 ```bash
+samtools view sample.bam chr1:100000-110000 | vitab --tui
 samtools view -h sample.bam chr1:100000-110000 | vitab --tui
+samtools view sample.bam | vitab --filetype sam --cut QNAME,FLAG,MAPQ --no-tui
 ```
 
-用 `:header` 查看 SAM 头部。行详情会解释 FLAG。用 `:sam flag mapped primary !duplicate` 保留已比对、主比对且未标记为重复的记录。用 `:sam stats` 汇总当前记录，MAPQ 255 单独计为不可用。用 `:unpack +tags:NM,RG,AS` 展开可选标签。
+用 `:set ft?` 查看当前识别结果与来源；若需纠正，可直接用 `:set ft=sam` / `:set ft=tsv` / `:set ft=csv` / `:set ft=auto` 基于原文重建表格，并用 `u` / `Ctrl+r` 撤销或重做。
+
+用 `:header` 查看 SAM 头部。光标停在 `FLAG` 单元格时，底栏会实时显示标志位摘要；按 `Enter` 在行详情中逐位展开全部 12 个标志位与推导状态（在详情内按 `[` / `]` 连续切换可见记录并保持焦点在 `FLAG`）。用 `:sam flag mapped primary !duplicate` 保留已比对、主比对且未标记为重复的记录。用 `:sam stats` 汇总当前记录，MAPQ 255 单独计为不可用。用 `:unpack +tags:NM,RG,AS` 展开可选标签。
 
 `:sam write subset.sam` 保留 SAM 头部及选中记录的原始字段和顺序。用 `:w review.tsv` 导出当前视图和展开后的标签列。
 

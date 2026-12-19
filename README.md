@@ -135,7 +135,7 @@ vitab "my results.csv"
 printf 'A|12\nB|25\n' | vitab -H -d pipe --filter '$2 >= 20' --no-tui
 ```
 
-Double quotes protect delimiters inside values by default. Use `--no-quote` for files whose quotation marks are literal characters, or `--quote` to choose a different ASCII quote character.
+Double quotes protect delimiters inside values by default. Use `--no-quote` for files whose quotation marks are literal characters, or `--quote` to choose a different ASCII quote character. To override automatic detection explicitly, pass `--filetype <auto|sam|tsv|csv>` on the CLI or run `:set filetype=<...>` (`:set ft=<...>`) inside the TUI.
 
 ### Excel worksheets
 
@@ -431,13 +431,17 @@ Save edits that would be left out before running `:bed merge` or `:bed extend`. 
 
 ### SAM alignment records
 
-Open `vitab sample.sam`, or extract SAM from an indexed BAM with samtools.
+Open `vitab sample.sam`, or pipe SAM from `samtools view`. High-confidence headerless SAM pipes are detected automatically, or pass `--filetype sam` for deterministic scripts (note: `samtools view -h` includes SAM headers, while ViTab's `-H` treats the first row of plain delimited text as data).
 
 ```bash
+samtools view sample.bam chr1:100000-110000 | vitab --tui
 samtools view -h sample.bam chr1:100000-110000 | vitab --tui
+samtools view sample.bam | vitab --filetype sam --cut QNAME,FLAG,MAPQ --no-tui
 ```
 
-Use `:header` to inspect the SAM header. Row detail describes FLAG bits. Use `:sam flag mapped primary !duplicate` to keep mapped primary records without the duplicate flag. Use `:sam stats` to count the visible records, with MAPQ 255 counted separately as unavailable. Use `:unpack +tags:NM,RG,AS` to expand optional fields.
+Use `:set ft?` to inspect the detected filetype and source, or `:set ft=sam` / `:set ft=tsv` / `:set ft=csv` / `:set ft=auto` to reparse the original input in place (undoable with `u` / `Ctrl+r`).
+
+Use `:header` to inspect the SAM header. Focusing a `FLAG` cell shows a live bit summary in the bottom bar; press `Enter` to expand every set bit and derived predicate in Row Detail (`[` / `]` cycles visible records while keeping focus on `FLAG`). Use `:sam flag mapped primary !duplicate` to keep mapped primary records without the duplicate flag. Use `:sam stats` to count the visible records, with MAPQ 255 counted separately as unavailable. Use `:unpack +tags:NM,RG,AS` to expand optional fields.
 
 `:sam write subset.sam` preserves the SAM header and the original fields and order of selected records. Use `:w review.tsv` for the current table view with expanded tags.
 

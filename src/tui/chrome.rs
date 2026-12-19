@@ -474,23 +474,103 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
     let badge_text = format!(" {mode_label} ");
     let avail = (area.width as usize).saturating_sub(badge_text.width());
 
+    let fmt_tag = crate::filetype::status_format_tag(
+        app.table.bio_format(),
+        app.table.delimiter(),
+        app.excel_meta.is_some(),
+        app.member.is_some(),
+        app.table.is_synthetic_records(),
+    );
+    let fmt_badge = format!(" [{fmt_tag}]");
+    let is_protected = app.excel_meta.is_some()
+        || app.member.is_some()
+        || (app.source_path.is_some()
+            && (crate::filetype::is_native_protected_format(app.effective_protected_bio_format())
+                || crate::filetype::is_native_protected_format(app.table.bio_format())));
+    let has_unsaved = app.history.has_unsaved_changes_for_quit();
+    let mut priority_badges = String::new();
+    if has_unsaved {
+        priority_badges.push_str(" [+]");
+    }
+    if is_protected && app.excel_meta.is_none() {
+        priority_badges.push_str(" [Protected]");
+    }
+
     let full_tail = format!("{flags_seg} │ {row_seg}  {col_seg}");
+    let protected_tail = if app.excel_meta.is_some() {
+        format!(" │ [Original protected]{priority_badges} │ {row_seg}  {col_seg}")
+    } else if !priority_badges.is_empty() {
+        format!(" │ {} │ {row_seg}  {col_seg}", priority_badges.trim_start())
+    } else {
+        format!(" │ {row_seg}  {col_seg}")
+    };
+    let badges_only_tail = if app.excel_meta.is_some() {
+        format!(" │ [Original protected]{priority_badges}")
+    } else if !priority_badges.is_empty() {
+        format!(" │ {}", priority_badges.trim_start())
+    } else {
+        String::new()
+    };
+    let compact_protected_tail = if app.excel_meta.is_some() {
+        if has_unsaved {
+            " │ [+] [Protected]".to_string()
+        } else {
+            " │ [Protected]".to_string()
+        }
+    } else {
+        String::new()
+    };
+    let ultra_compact_badges = if has_unsaved && is_protected {
+        " │ [+] [RO]".to_string()
+    } else if is_protected {
+        " │ [RO]".to_string()
+    } else if has_unsaved {
+        " │ [+]".to_string()
+    } else {
+        String::new()
+    };
     let minimal_tail = format!(" │ {row_seg}  {col_seg}");
 
-    let tail = if full_tail.width() + 7 <= avail {
-        full_tail
-    } else {
-        minimal_tail
-    };
+    // Tiered narrow-width priority: keep mode + unsaved/protected ahead of row/col, view flags,
+    // and filetype badge. Never drop unsaved/protection indicators in favor of Row/Col.
+    let (tail, include_fmt_tag) =
+        if full_tail.width() + priority_badges.width() + fmt_badge.width() + 7 <= avail {
+            let with_prio = if priority_badges.is_empty() {
+                full_tail
+            } else {
+                format!("{priority_badges}{full_tail}")
+            };
+            (with_prio, true)
+        } else if full_tail.width() + priority_badges.width() + 7 <= avail {
+            let with_prio = if priority_badges.is_empty() {
+                full_tail
+            } else {
+                format!("{priority_badges}{full_tail}")
+            };
+            (with_prio, false)
+        } else if protected_tail.width() <= avail {
+            (protected_tail, false)
+        } else if !badges_only_tail.is_empty() && badges_only_tail.width() <= avail {
+            (badges_only_tail, false)
+        } else if !compact_protected_tail.is_empty() && compact_protected_tail.width() <= avail {
+            (compact_protected_tail, false)
+        } else if !ultra_compact_badges.is_empty() {
+            (ultra_compact_badges, false)
+        } else {
+            (minimal_tail, false)
+        };
 
-    let src_budget = avail.saturating_sub(tail.width() + 3); // 3 for " │ "
+    let fmt_suffix = if include_fmt_tag { fmt_badge.as_str() } else { "" };
+    let src_budget = avail.saturating_sub(tail.width() + fmt_suffix.width() + 3); // 3 for " │ "
     let info = if src_budget >= 4 {
         let src_shown = if app.member.is_some() {
             super::browser::tail(&clean_source, src_budget)
         } else {
             truncate_to_width(&clean_source, src_budget)
         };
-        format!(" │ {src_shown}{tail}")
+        format!(" │ {src_shown}{fmt_suffix}{tail}")
+    } else if !fmt_suffix.is_empty() && avail >= tail.width() + fmt_suffix.width() + 3 {
+        format!(" │ {}{tail}", fmt_suffix.trim_start())
     } else {
         tail
     };
@@ -517,15 +597,27 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
     );
 }
 
+pub(crate) struct PromptContext {
+    pub(crate) pane_top: u16,
+    pub(crate) cursor_col_w: Option<usize>,
+    pub(crate) on_collapsed_fold: bool,
+    pub(crate) diff_enter_opens_fields: bool,
+}
+
 pub(crate) fn draw_prompt_line(
     frame: &mut Frame,
     area: Rect,
-    pane_top: u16,
     app: &App,
-    cursor_col_w: Option<usize>,
     theme: Theme,
     diagnostic: Option<&ex::diagnostic::Diagnostic>,
+    ctx: PromptContext,
 ) -> Option<ex::GhostSource> {
+    let PromptContext {
+        pane_top,
+        cursor_col_w,
+        on_collapsed_fold,
+        diff_enter_opens_fields,
+    } = ctx;
     let mut visible_ghost = None;
     if area.width == 0 || area.height == 0 {
         return None;
@@ -1108,6 +1200,22 @@ pub(crate) fn draw_prompt_line(
                     " n/N:jump  g=:keep  g!:exclude  gF:filter  Esc:clear search  F1:help"
                 };
                 Line::from(Span::styled(hint, Style::default().fg(theme.accent_cyan)))
+            } else if matches!(app.mode, Mode::Normal)
+                && !on_collapsed_fold
+                && app.table_focus == TableFocus::Data
+                && app.table.bio_format() == crate::table::BioFormat::Sam
+                && app.current_phys_col() == Some(crate::sam::FLAG_COL)
+                && let Some(phys_row) = app.current_phys_row()
+            {
+                let raw = app.table.cell(phys_row as usize, crate::sam::FLAG_COL);
+                let enter_hint = if diff_enter_opens_fields {
+                    "gEnter:explain"
+                } else {
+                    "Enter:explain"
+                };
+                let summary =
+                    crate::sam::format_flag_status_bar(&raw, usize::from(area.width), enter_hint);
+                Line::from(Span::styled(summary, Style::default().fg(theme.accent_cyan)))
             } else if !app.view().transposed
                 && (!app.view().bookmarked_rows.is_empty() || app.view().marked_parent.is_some())
             {

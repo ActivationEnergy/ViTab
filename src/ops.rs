@@ -930,11 +930,24 @@ impl FrontMatterDirty {
     }
 }
 
+/// Metadata recorded alongside a source-reinterpretation history buffer so cross-interpretation
+/// undo/redo restores effective load options, format provenance, and `:cli` replay intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReinterpretMeta {
+    pub input_format: crate::filetype::InputFormat,
+    pub filetype_source: crate::filetype::FiletypeSource,
+    pub effective_load_opts: crate::table::LoadOptions,
+    pub explicit_delimiter: bool,
+}
+
 #[derive(Debug)]
 struct HistoryBuffer {
     id: u64,
+    interpretation_id: u64,
+    root_export_revision: u64,
     table: DataTable,
     from_source: bool,
+    reinterpret: Option<ReinterpretMeta>,
     edits: Option<BufferEdits>,
     meta_edited: bool,
     header_stripped: bool,
@@ -942,7 +955,7 @@ struct HistoryBuffer {
 
 /// Axes whose contents must survive an export after edits have been folded into
 /// a new backing store. Each history buffer owns one mask, shared by view steps.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct BufferEdits {
     pub rows: Vec<bool>,
     pub cols: Vec<ColumnEdit>,
@@ -1031,6 +1044,7 @@ pub struct HistoryStack {
     saved_removed_records: Arc<BTreeSet<u32>>,
     saved_extra_col_names: Vec<String>,
     saved_edit_buffer_id: u64,
+    saved_edit_had_data_edits: bool,
     saved_edit_target: Option<(std::path::PathBuf, Option<u8>)>,
 }
 
@@ -1076,6 +1090,7 @@ impl HistoryStack {
             saved_removed_records: Arc::default(),
             saved_extra_col_names,
             saved_edit_buffer_id: 0,
+            saved_edit_had_data_edits: false,
             saved_edit_target: None,
         }
     }
@@ -1126,12 +1141,83 @@ impl HistoryStack {
         Some(self.frames[self.pos].export_revision) != self.saved_export_revision
     }
 
+    pub(crate) fn has_data_edits_on_current_frame(&self) -> bool {
+        let frame = &self.frames[self.pos];
+        !frame.cell_edits.is_empty()
+            || frame.front_matter.is_some()
+            || frame.row_layout.is_some_and(|l| l.edited)
+            || !self.current_view.removed_records.is_empty()
+            || !frame.extra_cols.is_empty()
+            || self.has_edited_buffer()
+    }
+
+    /// True when the active frame is an unedited root view of a reinterpreted (or freshly opened)
+    /// source with no same-buffer export mismatch, invalidated save checkpoint, or cross-buffer
+    /// data-edit save gap.
+    pub(crate) fn is_clean_root_interpretation(&self) -> bool {
+        let frame = &self.frames[self.pos];
+        let root_rev = frame.buffer.as_ref().map_or(0, |b| b.root_export_revision);
+        if frame.export_revision != root_rev
+            || self.has_data_edits_on_current_frame()
+            || self.saved_in_different_buffer()
+        {
+            return false;
+        }
+        let Some(saved_rev) = self.saved_export_revision else {
+            return false;
+        };
+        saved_rev == root_rev || self.current_buffer_id() != self.saved_edit_buffer_id
+    }
+
+    /// True when quitting (`:q`, `:qa`, `ZZ`, `Ctrl+C`) requires confirmation or an explicit save.
+    /// Separates cleanly quittable unedited reinterpretation roots from exact target-export matches.
+    pub(crate) fn has_unsaved_changes_for_quit(&self) -> bool {
+        self.has_unsaved_export() && !self.is_clean_root_interpretation()
+    }
+
     pub(crate) fn mark_export_saved(&mut self) {
         self.saved_export_revision = Some(self.frames[self.pos].export_revision);
     }
 
-    fn current_buffer_id(&self) -> u64 {
+    pub(crate) fn current_buffer_id(&self) -> u64 {
         self.frames[self.pos].buffer.as_ref().map_or(0, |buffer| buffer.id)
+    }
+
+    pub(crate) fn current_interpretation_id(&self) -> u64 {
+        self.frames[self.pos]
+            .buffer
+            .as_ref()
+            .map_or(0, |buffer| buffer.interpretation_id)
+    }
+
+    pub(crate) fn current_reinterpret_meta(&self) -> Option<&ReinterpretMeta> {
+        self.frames[self.pos]
+            .buffer
+            .as_ref()
+            .and_then(|buffer| buffer.reinterpret.as_ref())
+    }
+
+    pub(crate) fn current_interpretation_root_table(&self) -> Option<DataTable> {
+        let buffer = self.frames[self.pos].buffer.as_ref()?;
+        if buffer.interpretation_id == 0 {
+            return None;
+        }
+        // Locate the root buffer for this interpretation (either this buffer if unedited or
+        // the earliest frame sharing `interpretation_id`).
+        if buffer.from_source {
+            return Some(buffer.table.buffer_snapshot());
+        }
+        let target_interp = buffer.interpretation_id;
+        self.frames
+            .iter()
+            .find_map(|f| {
+                let b = f.buffer.as_ref()?;
+                (b.id == target_interp && b.from_source).then(|| b.table.buffer_snapshot())
+            })
+    }
+
+    pub(crate) fn is_in_drilldown(&self) -> bool {
+        self.frames[self.pos].drilldown_depth > 0
     }
 
     pub(crate) fn buffer_edits(&self) -> Option<(&BufferEdits, usize)> {
@@ -1144,7 +1230,8 @@ impl HistoryStack {
     pub(crate) fn lost_structure_checkpoint(&self) -> bool {
         self.saved_export_revision.is_none()
             && (self.saved_row_layout.is_some_and(|layout| layout.edited)
-                || self.saved_front_matter.is_some() || self.saved_edit_buffer_id != 0)
+                || self.saved_front_matter.is_some()
+                || self.saved_edit_had_data_edits)
     }
 
     fn saved_current_buffer(&self) -> bool {
@@ -1199,9 +1286,12 @@ impl HistoryStack {
         if cur_is_generated {
             return false;
         }
-        self.saved_edit_buffer_id != 0
+        self.saved_edit_had_data_edits
             || !self.saved_cell_edits.is_empty()
             || self.saved_front_matter.is_some()
+            || self.saved_row_layout.is_some_and(|l| l.edited)
+            || !self.saved_removed_records.is_empty()
+            || !self.saved_extra_col_names.is_empty()
     }
 
     /// Current edits and cells restored to their import value since the last complete save.
@@ -1227,6 +1317,7 @@ impl HistoryStack {
     }
 
     pub(crate) fn mark_file_saved(&mut self, table: &DataTable, path: &std::path::Path, delimiter: Option<u8>) {
+        let had_data_edits = self.has_data_edits_on_current_frame();
         let frame = &self.frames[self.pos];
         self.saved_edit_target = Some((path.to_path_buf(), delimiter));
         self.saved_cell_edits = frame.cell_edits.clone();
@@ -1235,6 +1326,7 @@ impl HistoryStack {
         self.saved_removed_records = Arc::clone(&self.current_view.removed_records);
         self.saved_extra_col_names = frame.extra_cols.iter().map(|c| c.name.clone()).collect();
         self.saved_edit_buffer_id = self.current_buffer_id();
+        self.saved_edit_had_data_edits = had_data_edits;
         self.mark_export_saved();
     }
 
@@ -1564,8 +1656,11 @@ impl HistoryStack {
             original_table.set_front_matter(None);
             let original = Arc::new(HistoryBuffer {
                 id: 0,
+                interpretation_id: 0,
+                root_export_revision: 0,
                 table: original_table,
                 from_source: true,
+                reinterpret: None,
                 edits: None,
                 meta_edited: false,
                 header_stripped: false,
@@ -1574,6 +1669,8 @@ impl HistoryStack {
                 frame.buffer = Some(Arc::clone(&original));
             }
         }
+        let parent_interpretation_id = self.current_interpretation_id();
+        let parent_reinterpret = self.current_reinterpret_meta().cloned();
         let prev_fm_dirty = self.front_matter_dirty(before);
         let prev_meta_edited = before.has_edited_meta()
             || prev_fm_dirty.meta_dirty
@@ -1622,14 +1719,134 @@ impl HistoryStack {
         let frame = &mut self.frames[self.pos];
         frame.buffer = Some(Arc::new(HistoryBuffer {
             id: frame.id,
+            interpretation_id: parent_interpretation_id,
+            root_export_revision: u64::MAX,
             table: after.buffer_snapshot(),
             from_source: false,
+            reinterpret: parent_reinterpret,
             edits,
             meta_edited: prev_meta_edited,
             header_stripped: prev_header_stripped,
         }));
         frame.export_revision = frame.id;
         frame.hidden_columns = hidden_columns;
+    }
+
+    /// Records a source reinterpretation (`:set ft=...`) as a dedicated clean source buffer
+    /// (distinct from `Replace`/`Generated` edits), backfilling the original buffer on frame 0..=pos
+    /// so undo/redo restores both the table and its interpretation metadata cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_reinterpretation_buffer(
+        &mut self,
+        view: TableView,
+        cursor: (usize, usize),
+        before: &DataTable,
+        before_meta: ReinterpretMeta,
+        after: &DataTable,
+        after_meta: ReinterpretMeta,
+        label: String,
+    ) {
+        if let Some(existing) = self.frames[self.pos].buffer.as_ref() {
+            if existing.reinterpret.is_none() {
+                let target_id = existing.id;
+                let updated = Arc::new(HistoryBuffer {
+                    id: existing.id,
+                    interpretation_id: existing.interpretation_id,
+                    root_export_revision: existing.root_export_revision,
+                    table: existing.table.buffer_snapshot(),
+                    from_source: existing.from_source,
+                    reinterpret: Some(before_meta),
+                    edits: None,
+                    meta_edited: existing.meta_edited,
+                    header_stripped: existing.header_stripped,
+                });
+                for frame in &mut self.frames[..=self.pos] {
+                    if frame.buffer.as_ref().is_some_and(|b| b.id == target_id) {
+                        frame.buffer = Some(Arc::clone(&updated));
+                    }
+                }
+            }
+        } else {
+            let mut original_table = before.buffer_snapshot();
+            original_table.set_front_matter(None);
+            let original = Arc::new(HistoryBuffer {
+                id: 0,
+                interpretation_id: 0,
+                root_export_revision: 0,
+                table: original_table,
+                from_source: true,
+                reinterpret: Some(before_meta),
+                edits: None,
+                meta_edited: false,
+                header_stripped: false,
+            });
+            for frame in &mut self.frames[..=self.pos] {
+                frame.buffer = Some(Arc::clone(&original));
+            }
+        }
+        self.push_snapshot(
+            view,
+            cursor,
+            Vec::new(),
+            label,
+            Some(after.row_layout()),
+            None,
+            Arc::default(),
+            None,
+        );
+        let frame = &mut self.frames[self.pos];
+        frame.buffer = Some(Arc::new(HistoryBuffer {
+            id: frame.id,
+            interpretation_id: frame.id,
+            root_export_revision: frame.id,
+            table: after.buffer_snapshot(),
+            from_source: true,
+            reinterpret: Some(after_meta),
+            edits: None,
+            meta_edited: false,
+            header_stripped: false,
+        }));
+        frame.export_revision = frame.id;
+        frame.hidden_columns = Arc::default();
+    }
+
+    /// Updates the interpretation provenance stored on the active source buffer (and every
+    /// buffer in the stack sharing its `interpretation_id`, grouped by buffer ID so
+    /// `shares_buffer` / `Arc::ptr_eq` invariants stay intact) without pushing a new frame
+    /// or truncating redo.
+    pub(crate) fn update_current_reinterpret_meta(&mut self, meta: ReinterpretMeta) {
+        let Some(existing) = self.frames[self.pos].buffer.as_ref() else {
+            return;
+        };
+        if !existing.from_source || existing.edits.is_some() {
+            return;
+        }
+        let target_interp = existing.interpretation_id;
+        let mut replacements: HashMap<u64, Arc<HistoryBuffer>> = HashMap::new();
+        for frame in &mut self.frames {
+            let Some(buf) = frame.buffer.as_ref() else {
+                continue;
+            };
+            if buf.interpretation_id != target_interp {
+                continue;
+            }
+            let updated = replacements
+                .entry(buf.id)
+                .or_insert_with(|| {
+                    Arc::new(HistoryBuffer {
+                        id: buf.id,
+                        interpretation_id: buf.interpretation_id,
+                        root_export_revision: buf.root_export_revision,
+                        table: buf.table.buffer_snapshot(),
+                        from_source: buf.from_source,
+                        reinterpret: Some(meta.clone()),
+                        edits: buf.edits.clone(),
+                        meta_edited: buf.meta_edited,
+                        header_stripped: buf.header_stripped,
+                    })
+                });
+            frame.buffer = Some(Arc::clone(updated));
+        }
     }
 
     pub(crate) fn has_edited_buffer(&self) -> bool {

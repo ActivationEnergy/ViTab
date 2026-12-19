@@ -516,8 +516,8 @@ fn sam_flag_filter(app: &mut App, flags: &str) -> Result<String, String> {
             name => (
                 FLAGS
                     .iter()
-                    .find(|(label, _)| label == &name)
-                    .map(|(_, mask)| *mask)
+                    .find(|bit| bit.name == name)
+                    .map(|bit| bit.mask)
                     .ok_or_else(|| format!("Unknown SAM flag {name:?}"))?,
                 true,
             ),
@@ -530,7 +530,7 @@ fn sam_flag_filter(app: &mut App, flags: &str) -> Result<String, String> {
 
     let matching: std::collections::BTreeSet<_> = (0..app.table.num_rows())
         .filter_map(|row| {
-            let value = app.table.cell(row, 1);
+            let value = app.table.cell(row, crate::sam::FLAG_COL);
             let flag = value.parse::<u16>().ok()?;
             conditions
                 .iter()

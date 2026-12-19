@@ -191,6 +191,7 @@ impl ExportTarget {
         }
         if full && covers_edits {
             app.review_saved = Some(Checkpoint::capture(&app.table, app.view()));
+            app.review_saved_interpretation_id = app.history.current_interpretation_id();
             app.review_saved_path = if self.source {
                 app.source_path.clone()
             } else {
@@ -211,17 +212,41 @@ impl ExportTarget {
 
 impl App {
     pub(super) fn start_review(&mut self, which: &str) -> Result<(), String> {
-        let opened = match which.trim() {
-            "" | "saved" => false,
-            "opened" => true,
+        let mode = match which.trim() {
+            "" => 0u8,       // default (saved in current interpretation, or read-only interpretation baseline)
+            "saved" => 1u8,  // explicit saved baseline
+            "opened" => 2u8, // opened baseline
             _ => return Err("Usage: :diffself [saved|opened]".into()),
         };
+        let opened = mode == 2;
+        let cur_interp = self.history.current_interpretation_id();
         let base = if opened {
+            if cur_interp != 0 {
+                return Err(
+                    "Filetype interpretation changed since opening — undo (u) to review against opened file, or use :diffself for the current interpretation"
+                        .into(),
+                );
+            }
             self.review_opened.clone()
-        } else {
+        } else if self.review_saved_interpretation_id == cur_interp {
             self.review_saved
                 .clone()
                 .ok_or("Saved checkpoint overwritten · use :diffself opened")?
+        } else if mode == 1 {
+            return Err(
+                "Saved baseline belongs to a different filetype interpretation — save a copy in this interpretation or undo (u) to compare"
+                    .into(),
+            );
+        } else if let Some(root_table) = self.history.current_interpretation_root_table() {
+            // Read-only same-interpretation baseline for edits made after `:set ft=`, without
+            // mutating the disk-save checkpoint (`review_saved` / `review_saved_path`).
+            let root_view = TableView::initial(&root_table);
+            Checkpoint::capture(&root_table, &root_view)
+        } else {
+            return Err(
+                "Saved baseline belongs to a different filetype interpretation — save a copy or undo (u) to compare"
+                    .into(),
+            );
         };
         let original = &base.table;
         let mut entries = Vec::new();

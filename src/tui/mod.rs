@@ -31,6 +31,8 @@ mod substitute_pattern;
 mod table_edit;
 pub mod theme;
 pub(crate) mod widgets;
+#[cfg(test)]
+mod filetype_tests;
 
 use grid_search::{SearchHit, SearchMotion};
 pub use modals::{
@@ -811,6 +813,10 @@ impl ExLiveCaches {
         self.substitute_draft = None;
         self.substitute_result = None;
     }
+
+    pub fn clear_all(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Vertical focus level in Normal mode on the main table grid.
@@ -832,6 +838,7 @@ pub struct App {
     review_opened: Arc<review::Checkpoint>,
     review_saved: Option<Arc<review::Checkpoint>>,
     review_saved_path: Option<PathBuf>,
+    pub(super) review_saved_interpretation_id: u64,
     file_diff: Option<file_diff_view::DiffView>,
     comparison_member: bool,
     comparison_peer_path: Option<PathBuf>,
@@ -840,6 +847,17 @@ pub struct App {
     /// True when the user explicitly passed `-d` / `--delimiter` on CLI (needed so `:cli`
     /// preserves `-d '\t'` for stdin rather than falling back to stdin auto-detection; F07).
     pub explicit_delimiter: bool,
+    pub input_origin: crate::filetype::InputOrigin,
+    /// Retained shared reference to the original untouched UTF-8 input text so runtime
+    /// `:set ft=` remains available even after 200 history frames evict frame 0.
+    pub(crate) origin_raw_text: Option<Arc<String>>,
+    /// Monotonic native-source write protection latch (never downgrades on `:set ft=tsv` or undo).
+    pub(crate) protected_source: Option<crate::filetype::ProtectedSource>,
+    pub(crate) current_input_format: crate::filetype::InputFormat,
+    pub(crate) current_filetype_source: crate::filetype::FiletypeSource,
+    /// Previously bound save targets detached during cross-interpretation switches so
+    /// overwrite/compression protection remembers them even after saving another copy.
+    pub(super) detached_saved_paths: Vec<PathBuf>,
     pub source_path: Option<PathBuf>,
     member: Option<archive::Member>,
     source_label: Option<String>,
@@ -943,17 +961,47 @@ impl App {
             .unwrap_or_default();
         let checkpoint = review::Checkpoint::capture(&table, history.current_view());
         let review_saved_path = source_path.clone();
+        let origin_raw_text = table.raw_arena_text();
+        let protected_source = source_path
+            .as_deref()
+            .map(|p| crate::filetype::ProtectedSource::from_path(p, source_bio_format));
+        let input_origin = crate::filetype::InputOrigin {
+            requested_format: crate::filetype::InputFormat::Auto,
+            plain_opts: load_opts,
+            explicit_delimiter: false,
+            explicit_header: None,
+            explicit_quote: None,
+            is_stdin: source_path.is_none(),
+            source_path: source_path.clone(),
+            canonical_source_path: source_path
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok()),
+        };
+        let current_filetype_source = if table.is_synthetic_records() {
+            crate::filetype::FiletypeSource::Synthetic
+        } else if source_path.is_some() {
+            crate::filetype::FiletypeSource::Extension
+        } else {
+            crate::filetype::FiletypeSource::Auto
+        };
         Self {
             review: None,
             review_opened: checkpoint.clone(),
             review_saved: Some(checkpoint),
             review_saved_path,
+            review_saved_interpretation_id: 0,
             file_diff: None,
             comparison_member: false,
             comparison_peer_path: None,
             table,
             load_opts,
             explicit_delimiter: false,
+            input_origin,
+            origin_raw_text,
+            protected_source,
+            current_input_format: crate::filetype::InputFormat::Auto,
+            current_filetype_source,
+            detached_saved_paths: Vec::new(),
             source_path,
             member: None,
             source_label: None,
@@ -1016,6 +1064,467 @@ impl App {
             search_preview_revision: 0,
             last_interrupt: None,
         }
+    }
+
+    /// Attaches open-time input provenance and native-source protection to a newly built `App`.
+    pub fn configure_input_context(
+        &mut self,
+        origin: crate::filetype::InputOrigin,
+        filetype_source: crate::filetype::FiletypeSource,
+        protected: Option<crate::filetype::ProtectedSource>,
+    ) {
+        self.current_input_format = origin.requested_format;
+        self.current_filetype_source = filetype_source;
+        self.explicit_delimiter = origin.explicit_delimiter;
+        self.input_origin = origin;
+        if let Some(mut prot) = protected {
+            prot.arm_format(self.table.bio_format());
+            self.protected_source = Some(prot);
+        }
+    }
+
+    pub(crate) fn effective_protected_bio_format(&self) -> crate::table::BioFormat {
+        self.protected_source
+            .as_ref()
+            .and_then(|p| p.protected_bio_format)
+            .unwrap_or(self.source_bio_format)
+    }
+
+    pub(crate) fn current_reinterpret_meta(&self) -> crate::ops::ReinterpretMeta {
+        crate::ops::ReinterpretMeta {
+            input_format: self.current_input_format,
+            filetype_source: self.current_filetype_source,
+            effective_load_opts: self.load_opts,
+            explicit_delimiter: self.explicit_delimiter,
+        }
+    }
+
+    /// Single teardown/finalizer shared by `:set ft=...`, cross-interpretation undo, and redo.
+    pub(crate) fn finish_interpretation_transition(
+        &mut self,
+        meta: Option<crate::ops::ReinterpretMeta>,
+    ) {
+        if let Some(prev_target) = self.save_target.take()
+            && !self
+                .detached_saved_paths
+                .iter()
+                .any(|p| crate::writer::is_same_path(p, &prev_target))
+        {
+            self.detached_saved_paths.push(prev_target);
+        }
+        self.save_target_delimiter = None;
+        self.save_target_is_full = false;
+        self.save_target_bed = None;
+
+        self.row_copy_owner = Arc::new(());
+        if let Some(m) = meta {
+            self.current_input_format = m.input_format;
+            self.current_filetype_source = m.filetype_source;
+            self.load_opts = m.effective_load_opts;
+            self.explicit_delimiter = m.explicit_delimiter;
+        } else {
+            self.current_input_format = self.input_origin.requested_format;
+            self.explicit_delimiter = self.input_origin.explicit_delimiter;
+            self.load_opts = LoadOptions {
+                delimiter: self.table.delimiter(),
+                has_header: self.input_origin.plain_opts.has_header,
+                quote: self.input_origin.plain_opts.quote,
+            };
+        }
+        if let Some(prot) = self.protected_source.as_mut() {
+            prot.arm_format(self.table.bio_format());
+        }
+        self.refresh_file_metadata();
+        self.table_focus = TableFocus::Data;
+        self.rendered_col_start.set(0);
+        self.last_search = None;
+        self.last_search_field = None;
+        self.search_position = None;
+        self.search_meta_line = None;
+        self.last_substitute_pattern = None;
+        self.last_table_edit = None;
+        self.last_visual_scope = None;
+        self.analysis_returns.clear();
+        self.jump_list = jump_list::JumpList::default();
+        self.rendered_bar_columns.borrow_mut().clear();
+        *self.bar_stats_cache.borrow_mut() = render::BarStatsCache::default();
+        self.ex_live_caches.borrow_mut().clear_all();
+        self.advance_edit_epoch(None);
+    }
+
+    /// Checks whether the active table is eligible for a runtime `:set ft=<val>` switch.
+    pub(crate) fn check_filetype_switch_eligible(&self) -> Result<Arc<String>, String> {
+        if self.comparison_member {
+            return Err(
+                "Cannot change filetype inside a comparison split — close the diff split first"
+                    .into(),
+            );
+        }
+        if self.excel_meta.is_some() {
+            return Err(
+                "Excel workbooks do not support :set ft= — export to text and reopen it in a new session"
+                    .into(),
+            );
+        }
+        if self.member.is_some() {
+            return Err(
+                "ZIP archive entries do not support :set ft= — export a copy and reopen it in a new session"
+                    .into(),
+            );
+        }
+        if self.view().marked_parent.is_some() {
+            return Err(
+                "Return from marked rows with q before changing filetype".into(),
+            );
+        }
+        if self.history.is_in_drilldown() {
+            return Err(
+                "Leave drilldown view (q) before changing filetype".into(),
+            );
+        }
+        if self.table.is_synthetic_records() {
+            return Err(
+                "Synthetic or command-output tables do not have raw delimited source text for :set ft="
+                    .into(),
+            );
+        }
+        if !crate::filetype::is_switchable_bio_format(self.table.bio_format()) {
+            return Err(format!(
+                "Runtime :set ft= is not supported for {} tables yet (use :set ft? to inspect)",
+                crate::filetype::status_format_tag(
+                    self.table.bio_format(),
+                    self.table.delimiter(),
+                    false,
+                    false,
+                    false,
+                )
+            ));
+        }
+        if self.table.has_cell_edits()
+            || self.table.has_edited_front_matter()
+            || self.table.has_edited_layout()
+            || self.table.row_layout().edited
+            || self.table.has_extra_cols()
+            || !self.view().removed_records.is_empty()
+            || self.history.has_edited_buffer()
+        {
+            return Err(
+                "Cannot change filetype after editing data, headers, metadata, or derived columns — undo edits first (u), or save a complete copy and reopen it in a new session"
+                    .into(),
+            );
+        }
+        if !self.view().cli_prefix_ops.is_empty() || self.view().cli_replay_gap.is_some() {
+            return Err(
+                "Cannot reparse a table with fixed CLI startup operations — reopen without startup pipeline ops"
+                    .into(),
+            );
+        }
+        self.origin_raw_text.clone().ok_or_else(|| {
+            "Original raw source text is unavailable for this table — reopen from disk to change filetype"
+                .to_string()
+        })
+    }
+
+    /// Returns whether the current view has non-trivial view state that `:set ft=` will reset.
+    pub(crate) fn has_view_adjustments_for_switch(&self) -> bool {
+        let view = self.view();
+        let default_cols = view.col_order.len() == self.table.num_cols()
+            && view.col_order.iter().enumerate().all(|(i, &c)| i == c);
+        view.filter_rules.iter().any(|r| r.enabled)
+            || view.sort_spec.is_some()
+            || !default_cols
+            || view.transposed
+            || view.pinned_cols > 0
+            || view.transposed_pinned_cols > 0
+            || !view.bookmarked_rows.is_empty()
+    }
+
+    /// Re-parses the shared original raw text under `requested` (`auto`, `sam`, `tsv`, `csv`)
+    /// atomically, pushing a dedicated undoable reinterpretation frame on success.
+    pub(crate) fn switch_filetype(
+        &mut self,
+        requested: crate::filetype::InputFormat,
+    ) -> Result<String, String> {
+        use crate::filetype::{FiletypeSource, InputFormat, is_switchable_bio_format, status_format_tag};
+        use crate::table::{BioFormat, DataTable, detect_bio_format, detect_delimiter};
+
+        let raw_text = self.check_filetype_switch_eligible()?;
+        let origin = self.input_origin.clone();
+
+        let outcome = match requested {
+            InputFormat::Sam => {
+                let mut opts = origin.plain_opts;
+                opts.delimiter = b'\t';
+                opts.has_header = true;
+                opts.quote = None;
+                DataTable::from_shared_text(
+                    raw_text,
+                    opts,
+                    InputFormat::Sam,
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())?
+            }
+            InputFormat::Tsv => {
+                let mut opts = origin.plain_opts;
+                opts.delimiter = b'\t';
+                DataTable::from_shared_text(
+                    raw_text,
+                    opts,
+                    InputFormat::Tsv,
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())?
+            }
+            InputFormat::Csv => {
+                let mut opts = origin.plain_opts;
+                opts.delimiter = b',';
+                DataTable::from_shared_text(
+                    raw_text,
+                    opts,
+                    InputFormat::Csv,
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())?
+            }
+            InputFormat::Auto => {
+                let mut opts = origin.plain_opts;
+                let path_bio = origin.source_path.as_deref().map(detect_bio_format);
+                if !origin.explicit_delimiter {
+                    if let Some(path) = origin.source_path.as_deref() {
+                        opts.delimiter = detect_delimiter(path);
+                        if path_bio == Some(BioFormat::Standard)
+                            && let Some(sniffed) =
+                                crate::table::sniff_delimiter(raw_text.as_bytes(), opts, false)
+                        {
+                            opts.delimiter = sniffed;
+                        }
+                    } else if origin.is_stdin {
+                        opts.delimiter = b'\t';
+                    }
+                }
+                let auto_layout = !origin.explicit_delimiter && origin.is_stdin;
+                let allow_headless = origin.is_stdin
+                    && !origin.explicit_delimiter
+                    && origin.explicit_header.is_none()
+                    && origin.explicit_quote.is_none();
+                let mut out = DataTable::from_shared_text(
+                    raw_text,
+                    opts,
+                    InputFormat::Auto,
+                    path_bio,
+                    auto_layout,
+                    origin.explicit_delimiter,
+                    allow_headless,
+                )
+                .map_err(|e| e.to_string())?;
+                if out.table.is_synthetic_records()
+                    || !is_switchable_bio_format(out.table.bio_format())
+                {
+                    return Err(
+                        "Automatic detection resolves to a format that cannot be switched in-place — reopen the input directly"
+                            .into(),
+                    );
+                }
+                if out.table.bio_format() == BioFormat::Standard
+                    && let Some(path) = origin.source_path.as_deref()
+                    && !origin.explicit_delimiter
+                {
+                    let lower = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let inner = crate::compress::strip_compression_ext(&lower);
+                    let delim = out.table.delimiter();
+                    let ext_matches_delim = ((inner.ends_with(".tsv") || inner.ends_with(".tab"))
+                        && delim == b'\t')
+                        || (inner.ends_with(".csv") && delim == b',');
+                    if ext_matches_delim {
+                        out.filetype_source = FiletypeSource::Extension;
+                    } else {
+                        out.filetype_source = FiletypeSource::Delimiter;
+                    }
+                }
+                out
+            }
+        };
+
+        let new_table = outcome.table;
+        let same_interpretation = self.table.bio_format() == new_table.bio_format()
+            && self.table.delimiter() == new_table.delimiter()
+            && self.table.quote() == new_table.quote()
+            && self.table.headers().is_some() == new_table.headers().is_some();
+
+        if same_interpretation {
+            // Update provenance/replay intent without rebuilding table or touching history/redo.
+            self.current_input_format = requested;
+            self.current_filetype_source = outcome.filetype_source;
+            self.explicit_delimiter = requested.is_explicit() || origin.explicit_delimiter;
+            let updated_meta = self.current_reinterpret_meta();
+            self.history.update_current_reinterpret_meta(updated_meta);
+            let name = crate::filetype::effective_filetype_name(
+                self.table.bio_format(),
+                self.table.delimiter(),
+                false,
+                false,
+                false,
+            );
+            return Ok(format!(
+                "filetype={name} ({}) · unchanged",
+                self.current_filetype_source.query_label()
+            ));
+        }
+
+        let old_tag = status_format_tag(
+            self.table.bio_format(),
+            self.table.delimiter(),
+            false,
+            false,
+            false,
+        );
+        let new_tag = status_format_tag(
+            new_table.bio_format(),
+            new_table.delimiter(),
+            false,
+            false,
+            false,
+        );
+        // Verify factually whether the first SAM alignment record had previously been consumed as
+        // the plain-text column header before claiming "first row restored".
+        let first_row_restored = self.table.bio_format() == BioFormat::Standard
+            && new_table.bio_format() == BioFormat::Sam
+            && new_table.num_rows() == self.table.num_rows() + 1
+            && self
+                .table
+                .headers()
+                .and_then(|h| h.first())
+                .is_some_and(|first_hdr| {
+                    new_table.num_rows() > 0 && first_hdr.as_str() == new_table.cell(0, 0).as_ref()
+                });
+
+        let mut reset_items = Vec::new();
+        let cur_view = self.view();
+        if cur_view.filter_rules.iter().any(|r| r.enabled) {
+            reset_items.push("filters");
+        }
+        if cur_view.sort_spec.is_some() {
+            reset_items.push("sort");
+        }
+        let default_cols = cur_view.col_order.len() == self.table.num_cols()
+            && cur_view.col_order.iter().enumerate().all(|(i, &c)| i == c);
+        if !default_cols {
+            reset_items.push("columns");
+        }
+        if cur_view.transposed {
+            reset_items.push("transpose");
+        }
+        if cur_view.pinned_cols > 0 || cur_view.transposed_pinned_cols > 0 {
+            reset_items.push("pins");
+        }
+        if !cur_view.bookmarked_rows.is_empty() {
+            reset_items.push("marks");
+        }
+        let detached_target = self.save_target.is_some();
+
+        let before_meta = self.current_reinterpret_meta();
+        let after_load_opts = LoadOptions {
+            delimiter: new_table.delimiter(),
+            has_header: origin.plain_opts.has_header,
+            quote: origin.plain_opts.quote,
+        };
+        let after_meta = crate::ops::ReinterpretMeta {
+            input_format: requested,
+            filetype_source: outcome.filetype_source,
+            effective_load_opts: after_load_opts,
+            explicit_delimiter: requested.is_explicit() || origin.explicit_delimiter,
+        };
+
+        let new_view = TableView::initial(&new_table);
+        let new_records = new_table.num_rows();
+        let label = format!("set ft={}", requested.as_str());
+        let before_table = std::mem::replace(&mut self.table, new_table);
+        self.history.push_reinterpretation_buffer(
+            new_view,
+            (0, 0),
+            &before_table,
+            before_meta,
+            &self.table,
+            after_meta.clone(),
+            label,
+        );
+        self.finish_interpretation_transition(Some(after_meta));
+        self.cursor = (0, 0);
+        self.scroll_offset = (0, 0);
+        self.clamp_cursor_and_scroll();
+
+        let mut msg = format!("{old_tag} → {new_tag} · {new_records} records");
+        if first_row_restored {
+            msg.push_str(" · first row restored");
+        }
+        if !reset_items.is_empty() {
+            msg.push_str(&format!(" · reset {}", reset_items.join(", ")));
+        }
+        if detached_target {
+            msg.push_str(" · save target cleared (use :saveas)");
+        }
+        msg.push_str(" · u undo");
+        Ok(msg)
+    }
+
+    /// Returns `true` when the active table is eligible for `:set ft=sam` and its bounded
+    /// 64 KiB raw prefix carries either a SAM header (`@HD`/`@SQ`/...) or headless SAM records.
+    pub(crate) fn is_sam_plausible(&self) -> bool {
+        if self.table.bio_format() == crate::table::BioFormat::Sam {
+            return false;
+        }
+        let Ok(raw) = self.check_filetype_switch_eligible() else {
+            return false;
+        };
+        let bytes = raw.as_bytes();
+        let is_eof = bytes.len() <= crate::sam::HEADLESS_PROBE_MAX_BYTES;
+        let window = &bytes[..bytes.len().min(crate::sam::HEADLESS_PROBE_MAX_BYTES)];
+        let probe = if is_eof {
+            window
+        } else {
+            match memchr::memrchr(b'\n', window) {
+                Some(last_nl) => &window[..=last_nl],
+                None => return false,
+            }
+        };
+        crate::sam::has_header(probe)
+            || !matches!(
+                crate::sam::probe_headless_sam(probe, is_eof),
+                crate::sam::HeadlessSamProbe::None
+            )
+    }
+
+    /// Formats the read-only `:set ft?` / `:set filetype?` diagnostic summary.
+    pub(crate) fn format_filetype_query(&self) -> String {
+        let name = crate::filetype::effective_filetype_name(
+            self.table.bio_format(),
+            self.table.delimiter(),
+            self.excel_meta.is_some(),
+            self.member.is_some(),
+            self.table.is_synthetic_records(),
+        );
+        let mut msg = format!(
+            "filetype={name} ({})",
+            self.current_filetype_source.query_label()
+        );
+        if self.is_sam_plausible() {
+            msg.push_str(" · try :set ft=sam");
+        }
+        msg
     }
 
     /// Returns the active [`TableView`].
@@ -2184,7 +2693,7 @@ impl App {
                 {
                     return AppAction::Quit;
                 }
-                self.status_msg = Some(if self.history.has_unsaved_export() {
+                self.status_msg = Some(if self.history.has_unsaved_changes_for_quit() {
                     "Press Ctrl+C again to discard view changes and quit".into()
                 } else {
                     "Press Ctrl+C again to quit".into()
@@ -2628,31 +3137,40 @@ impl App {
         let old_front_matter = self.table.snapshot_front_matter();
         let visual = self.last_visual_export_scope().map(|scope| (scope, self.view().clone()));
         let old_storage = self.table.row_storage();
+        let old_interp = self.history.current_interpretation_id();
         let restored = if redo { self.history.redo(&mut self.table) } else {
             self.history.undo(&mut self.table)
         };
         if restored {
-            self.adjust_unpinned_start(old_pins, self.view().visible_pins(self.table.headers().is_some()));
-            if old_layout != self.table.row_layout()
-                || old_storage != self.table.row_storage()
-                || old_front_matter != self.table.snapshot_front_matter()
-            {
-                self.refresh_file_metadata();
-                if old_layout != self.table.row_layout() || old_storage != self.table.row_storage() {
-                    self.table_focus = TableFocus::Data;
-                    self.last_table_edit = None;
-                    self.last_search_field = None;
+            let new_interp = self.history.current_interpretation_id();
+            if old_interp != new_interp {
+                let meta = self.history.current_reinterpret_meta().cloned();
+                self.finish_interpretation_transition(meta);
+                self.cursor = self.history.current_cursor();
+                self.clamp_cursor_and_scroll();
+            } else {
+                self.adjust_unpinned_start(old_pins, self.view().visible_pins(self.table.headers().is_some()));
+                if old_layout != self.table.row_layout()
+                    || old_storage != self.table.row_storage()
+                    || old_front_matter != self.table.snapshot_front_matter()
+                {
+                    self.refresh_file_metadata();
+                    if old_layout != self.table.row_layout() || old_storage != self.table.row_storage() {
+                        self.table_focus = TableFocus::Data;
+                        self.last_table_edit = None;
+                        self.last_search_field = None;
+                    }
                 }
+                let visual = visual.and_then(|(scope, view)| {
+                    (old_layout == self.table.row_layout()
+                        && old_storage == self.table.row_storage()
+                        && old_front_matter == self.table.snapshot_front_matter()
+                        && self.same_visible_mapping(&view)).then_some(scope)
+                });
+                self.advance_edit_epoch(visual);
+                self.cursor = self.history.current_cursor();
+                self.clamp_cursor_and_scroll();
             }
-            let visual = visual.and_then(|(scope, view)| {
-                (old_layout == self.table.row_layout()
-                    && old_storage == self.table.row_storage()
-                    && old_front_matter == self.table.snapshot_front_matter()
-                    && self.same_visible_mapping(&view)).then_some(scope)
-            });
-            self.advance_edit_epoch(visual);
-            self.cursor = self.history.current_cursor();
-            self.clamp_cursor_and_scroll();
             let (step, total) = self.history.step_position();
             let action = if redo { "Redone" } else { "Undone" };
             let hint = if redo { "u to undo" } else { "Ctrl+r to redo" };
@@ -3203,9 +3721,10 @@ impl App {
         AppAction::Continue
     }
 
-    // ZZ closes the current table. Only a changed export revision requests a write.
+    // ZZ closes the current table. Only a changed export revision (excluding clean
+    // unedited reinterpretation roots) requests a write.
     fn save_if_changed_and_quit(&mut self) -> AppAction {
-        let changed = self.history.has_unsaved_export();
+        let changed = self.history.has_unsaved_changes_for_quit();
         let Some(target) = self.save_target.as_deref() else {
             if !changed {
                 return AppAction::Quit;
@@ -3929,11 +4448,13 @@ impl App {
 
     fn run_command(&mut self, cmd: &CommandState, input: &str) -> Result<AppAction, String> {
         let from_structure = cmd.visual_origin.is_none() && self.table_focus != TableFocus::Data;
+        let old_epoch = self.view_epoch;
         let action = ex::execute_ex_command(self, input)?;
         let command = input.trim_start().trim_start_matches(':').trim();
-        if from_structure && self.mode == Mode::Normal
-            && !matches!(command, "" | "noh" | "nohls" | "nohlsearch")
-        {
+        let preserve_focus = matches!(command, "" | "noh" | "nohls" | "nohlsearch")
+            || ex::is_read_only_set_query(command)
+            || (ex::is_filetype_set_command(command) && self.view_epoch == old_epoch);
+        if from_structure && self.mode == Mode::Normal && !preserve_focus {
             self.table_focus = TableFocus::Data;
         }
         self.record_command_history(input);
@@ -4826,7 +5347,18 @@ impl App {
                     // Before first draw (e.g. headless test), estimate upper bound conservatively.
                     let est_lines = display_rows
                         .get(detail.cursor)
-                        .map(|r| r.value.chars().count() / 24 + 1)
+                        .map(|r| {
+                            if detail.bio_format == crate::table::BioFormat::Sam
+                                && r.col_idx == crate::sam::FLAG_COL
+                                && r.kv_key.is_none()
+                                && !r.is_kv_header
+                                && detail.horizontal_offset.is_none()
+                            {
+                                crate::sam::format_flag_detail_lines(&r.value, 60).len()
+                            } else {
+                                r.value.chars().count() / 24 + 1
+                            }
+                        })
                         .unwrap_or(0);
                     detail.value_scroll = detail
                         .value_scroll
@@ -6327,9 +6859,14 @@ impl App {
                     }
                 });
                 let annotation = if self.table.bio_format() == crate::table::BioFormat::Sam {
-                    match (name.as_str(), value.as_str()) {
-                        ("FLAG", _) => value.parse::<u16>().ok().map(crate::sam::flag_description),
-                        ("MAPQ", "255") => Some("Mapping quality unavailable".into()),
+                    match (c, value.as_str()) {
+                        (crate::sam::FLAG_COL, _) => match crate::sam::parse_flag_cell(&value) {
+                            crate::sam::FlagCell::Valid(f) => {
+                                Some(crate::sam::flag_description(f))
+                            }
+                            _ => None,
+                        },
+                        (4, "255") => Some("Mapping quality unavailable".into()),
                         _ => annotation,
                     }
                 } else {

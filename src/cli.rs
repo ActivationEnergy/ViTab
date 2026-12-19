@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::excel::SheetSelector;
 use crate::expr::ColRef;
+use crate::filetype::InputFormat;
 use crate::ops::{
     CutItem, CutSpec, OpsError, PipelineOp, SortKey, TableView, apply_cut, invert_cut_spec, parse_cut_spec,
     parse_sort_spec,
@@ -31,6 +32,7 @@ const CLI_FLAGS: &[&str] = &[
     "--delimiter",
     "-D",
     "--out-delimiter",
+    "--filetype",
     "--header",
     "-H",
     "--no-header",
@@ -102,11 +104,14 @@ pub enum CliError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliArgs {
     pub file: Option<PathBuf>,
+    pub input_format: InputFormat,
     pub delimiter: Option<u8>,
     pub out_delimiter: Option<u8>,
     pub has_header: bool,
+    pub explicit_header: Option<bool>,
     pub no_quote: bool,
     pub quote: u8,
+    pub explicit_quote: Option<Option<u8>>,
     pub output: Option<PathBuf>,
     pub pretty: Option<PrettyStyle>,
     pub force_tui: bool,
@@ -125,11 +130,14 @@ impl Default for CliArgs {
     fn default() -> Self {
         Self {
             file: None,
+            input_format: InputFormat::Auto,
             delimiter: None,
             out_delimiter: None,
             has_header: true,
+            explicit_header: None,
             no_quote: false,
             quote: b'"',
+            explicit_quote: None,
             output: None,
             pretty: None,
             force_tui: false,
@@ -161,8 +169,9 @@ USAGE:
 GLOBAL OPTIONS:
   -d, --delimiter <DELIM>      Input delimiter (default: auto, then file suffix; presets: tab, comma, semicolon, pipe, space)
   -D, --out-delimiter <DELIM>  Output delimiter (default: inferred from -o or input delimiter; presets: tab, comma, semicolon, pipe, space)
+      --filetype <TYPE>        Input filetype override: auto (default), sam, tsv, csv
       --header                 First row is header (default)
-  -H, --no-header              Treat first row as data
+  -H, --no-header              Treat first row as data (in ViTab; note: in samtools view, -h includes SAM headers)
       --no-quote               Disable CSV quote handling
       --quote <CHAR>           Quote character (default: '\"')
   -o, --output <FILE>          Write result to FILE (.gz auto-compressed, .xlsx supported) and exit
@@ -200,12 +209,15 @@ ORDERED PIPELINE OPS (executed strictly left-to-right):
 
 INPUT FORMATS:
   TSV, CSV, custom-delimited text, .gz/.bgz/.zst/.bz2 and single-stream .xz (auto-decompressed),
-  GFF/GFF3/GTF, VCF, BED/narrowPeak/broadPeak/bedGraph, and Excel (.xlsx, .xlsm, .xls, .xlsb, .ods)
+  SAM (headed or high-confidence headless stdin, or --filetype sam), GFF/GFF3/GTF, VCF,
+  BED/narrowPeak/broadPeak/bedGraph, and Excel (.xlsx, .xlsm, .xls, .xlsb, .ods)
 
 EXAMPLES:
   vitab data.tsv
   vitab data.csv --head 20 --cut id,name
   vitab data.tsv --filter '$score > 10' --sort score:nr
+  samtools view reads.bam | vitab --filetype sam --cut QNAME,FLAG,MAPQ --no-tui
+  samtools view -h reads.bam | vitab --tui
 
 OUTPUT FORMATS:
   Delimited text (TSV/CSV/custom -D), .gz (auto-compressed), pretty/Markdown (-p/--style),
@@ -222,6 +234,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, Cl
     let mut out = CliArgs::default();
     let mut pretty_requested = false;
     let mut style_override: Option<PrettyStyle> = None;
+    let mut format_seen = false;
 
     if tokens.first().map(String::as_str) == Some("__complete") {
         let idx_str = tokens
@@ -256,13 +269,49 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, Cl
                 }
                 break;
             }
-            "--header" => out.has_header = true,
-            "-H" | "--no-header" => out.has_header = false,
-            "--no-quote" => out.no_quote = true,
+            "--header" => {
+                out.has_header = true;
+                out.explicit_header = Some(true);
+            }
+            "-H" | "--no-header" => {
+                out.has_header = false;
+                out.explicit_header = Some(false);
+            }
+            "--no-quote" => {
+                out.no_quote = true;
+                out.explicit_quote = Some(None);
+            }
             "--quote" => {
                 let val = take_next(&tokens, &mut i, "--quote")?;
                 out.no_quote = false;
                 out.quote = parse_single_byte("--quote", val)?;
+                out.explicit_quote = Some(Some(out.quote));
+            }
+            "--filetype" => {
+                let val = take_next(&tokens, &mut i, "--filetype")?;
+                if format_seen {
+                    return Err(CliError::InvalidValue {
+                        flag: "--filetype".to_string(),
+                        value: val.to_string(),
+                        detail: "cannot be specified more than once".to_string(),
+                    });
+                }
+                out.input_format = InputFormat::parse(val).map_err(|detail| CliError::InvalidValue {
+                    flag: "--filetype".to_string(),
+                    value: val.to_string(),
+                    detail,
+                })?;
+                format_seen = true;
+            }
+            "--diff" => {
+                if format_seen {
+                    return Err(CliError::InvalidValue {
+                        flag: "--filetype".to_string(),
+                        value: out.input_format.as_str().to_string(),
+                        detail: "cannot be combined with --diff".to_string(),
+                    });
+                }
+                return Err(CliError::UnknownOption(tok.to_string()));
             }
             "-d" | "--delimiter" => {
                 let val = take_next(&tokens, &mut i, tok)?;
@@ -429,6 +478,24 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, Cl
             _ if tok.starts_with("--quote=") => {
                 out.no_quote = false;
                 out.quote = parse_single_byte("--quote", &tok["--quote=".len()..])?;
+                out.explicit_quote = Some(Some(out.quote));
+            }
+            _ if tok.starts_with("--filetype=") => {
+                let raw = &tok["--filetype=".len()..];
+                if format_seen {
+                    return Err(CliError::InvalidValue {
+                        flag: "--filetype".to_string(),
+                        value: raw.to_string(),
+                        detail: "cannot be specified more than once".to_string(),
+                    });
+                }
+                out.input_format =
+                    InputFormat::parse(raw).map_err(|detail| CliError::InvalidValue {
+                        flag: "--filetype".to_string(),
+                        value: raw.to_string(),
+                        detail,
+                    })?;
+                format_seen = true;
             }
             _ if tok.starts_with("--output=") => {
                 out.output = Some(PathBuf::from(&tok["--output=".len()..]));
@@ -546,6 +613,59 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, Cl
 
     if pretty_requested || style_override.is_some() {
         out.pretty = Some(style_override.unwrap_or(PrettyStyle::Rounded));
+    }
+
+    match out.input_format {
+        InputFormat::Auto => {}
+        InputFormat::Sam => {
+            if let Some(d) = out.delimiter
+                && d != b'\t'
+            {
+                return Err(CliError::InvalidValue {
+                    flag: "--filetype".to_string(),
+                    value: "sam".to_string(),
+                    detail: "SAM requires tab delimiter (omit -d or use -d tab)".to_string(),
+                });
+            }
+            if let Some(Some(_)) = out.explicit_quote {
+                return Err(CliError::InvalidValue {
+                    flag: "--filetype".to_string(),
+                    value: "sam".to_string(),
+                    detail: "SAM does not use CSV quoting (omit --quote or use --no-quote)"
+                        .to_string(),
+                });
+            }
+            if out.explicit_header.is_some() {
+                return Err(CliError::InvalidValue {
+                    flag: "--filetype".to_string(),
+                    value: "sam".to_string(),
+                    detail: "SAM manages optional @ headers and standard columns automatically; do not combine with --header or -H"
+                        .to_string(),
+                });
+            }
+        }
+        InputFormat::Tsv => {
+            if let Some(d) = out.delimiter
+                && d != b'\t'
+            {
+                return Err(CliError::InvalidValue {
+                    flag: "--filetype".to_string(),
+                    value: "tsv".to_string(),
+                    detail: "TSV requires tab delimiter (omit -d or use -d tab)".to_string(),
+                });
+            }
+        }
+        InputFormat::Csv => {
+            if let Some(d) = out.delimiter
+                && d != b','
+            {
+                return Err(CliError::InvalidValue {
+                    flag: "--filetype".to_string(),
+                    value: "csv".to_string(),
+                    detail: "CSV requires comma delimiter (omit -d or use -d comma)".to_string(),
+                });
+            }
+        }
     }
 
     Ok(out)
@@ -938,6 +1058,20 @@ pub fn format_cli_command_full_with_explicit(
     table: &DataTable,
     view: &TableView,
 ) -> String {
+    format_cli_command_full_with_format(file, load_opts, explicit_delimiter, None, sheet, table, view)
+}
+
+/// Formats an equivalent shell-escaped `vitab ...` command, optionally emitting `--filetype <fmt>`
+/// and suppressing conflicting plain-text flags when `--filetype sam` is active.
+pub fn format_cli_command_full_with_format(
+    file: Option<&str>,
+    load_opts: Option<LoadOptions>,
+    explicit_delimiter: bool,
+    emit_format: Option<InputFormat>,
+    sheet: Option<&str>,
+    table: &DataTable,
+    view: &TableView,
+) -> String {
     let mut parts = Vec::new();
     parts.push("vitab".to_string());
     let file_arg = match file {
@@ -953,26 +1087,65 @@ pub fn format_cli_command_full_with_explicit(
         parts.push(format!("--sheet {}", shell_quote_arg(sheet_name)));
     }
 
+    let active_format = emit_format.filter(|f| f.is_explicit());
+    if let Some(fmt) = active_format {
+        parts.push(format!("--filetype {}", fmt.as_str()));
+    }
+
     if let Some(opts) = load_opts {
-        let is_stdin_input = matches!(file, None | Some("-"));
-        let default_delim = if is_stdin_input {
-            b'\t'
-        } else {
-            detect_delimiter(Path::new(file.unwrap_or("")))
-        };
-        if !opts.has_header {
-            parts.push("-H".to_string());
-        }
-        if opts.delimiter != default_delim || explicit_delimiter {
-            parts.push(format!("-d {}", format_delim_arg(opts.delimiter)));
-        }
-        match opts.quote {
-            None => parts.push("--no-quote".to_string()),
-            Some(q) if q != b'"' => {
-                let s = String::from(q as char);
-                parts.push(format!("--quote {}", shell_quote_arg(&s)));
+        match active_format {
+            Some(InputFormat::Sam) => {
+                // SAM fixes tab delimiter, no CSV quotes, and standard SAM columns/headers;
+                // never emit conflicting -H, --quote, --no-quote, or -d flags.
             }
-            Some(_) => {}
+            Some(InputFormat::Tsv) => {
+                if !opts.has_header {
+                    parts.push("-H".to_string());
+                }
+                match opts.quote {
+                    None => parts.push("--no-quote".to_string()),
+                    Some(q) if q != b'"' => {
+                        let s = String::from(q as char);
+                        parts.push(format!("--quote {}", shell_quote_arg(&s)));
+                    }
+                    Some(_) => {}
+                }
+            }
+            Some(InputFormat::Csv) => {
+                if !opts.has_header {
+                    parts.push("-H".to_string());
+                }
+                match opts.quote {
+                    None => parts.push("--no-quote".to_string()),
+                    Some(q) if q != b'"' => {
+                        let s = String::from(q as char);
+                        parts.push(format!("--quote {}", shell_quote_arg(&s)));
+                    }
+                    Some(_) => {}
+                }
+            }
+            None | Some(InputFormat::Auto) => {
+                let is_stdin_input = matches!(file, None | Some("-"));
+                let default_delim = if is_stdin_input {
+                    b'\t'
+                } else {
+                    detect_delimiter(Path::new(file.unwrap_or("")))
+                };
+                if !opts.has_header {
+                    parts.push("-H".to_string());
+                }
+                if opts.delimiter != default_delim || explicit_delimiter {
+                    parts.push(format!("-d {}", format_delim_arg(opts.delimiter)));
+                }
+                match opts.quote {
+                    None => parts.push("--no-quote".to_string()),
+                    Some(q) if q != b'"' => {
+                        let s = String::from(q as char);
+                        parts.push(format!("--quote {}", shell_quote_arg(&s)));
+                    }
+                    Some(_) => {}
+                }
+            }
         }
     }
 
@@ -1291,6 +1464,7 @@ complete -c vitab -c vitdiff -c vitabdiff -f -n __vitab_diff_value
 enum CompleteMode {
     Style,
     Theme,
+    Format,
     Completions,
     Delimiter,
     Quote,
@@ -1318,10 +1492,32 @@ fn is_colon_join_boundary(idx: usize, words: &[String]) -> bool {
     let Some(w) = words.get(idx).map(String::as_str) else {
         return true;
     };
-    matches!(
-        w,
-        "=" | "--" | "-k" | "-f" | "-v" | "--complement" | "-s" | "--sep"
-    ) || CLI_FLAGS.contains(&w)
+    let head = w.split_once('=').map_or(w, |(f, _)| f);
+    if w == "="
+        || matches!(
+            head,
+            "--" | "-k" | "-f" | "-v" | "--complement" | "-s" | "--sep"
+        )
+        || CLI_FLAGS.contains(&head)
+    {
+        return true;
+    }
+    if w.starts_with("-s")
+        && w.len() > 2
+        && words.get(idx - 1).map(String::as_str) == Some("--unpack")
+    {
+        return true;
+    }
+    if idx >= 2
+        && matches!(words.get(idx - 1).map(String::as_str), Some("-s" | "--sep"))
+        && words.get(idx - 2).map(String::as_str) == Some("--unpack")
+    {
+        return true;
+    }
+    idx >= 3
+        && words.get(idx - 1).map(String::as_str) == Some("=")
+        && words.get(idx - 2).map(String::as_str) == Some("--sep")
+        && words.get(idx - 3).map(String::as_str) == Some("--unpack")
 }
 
 /// Returns `true` if `words[idx]` is a trailing `:` or `=` of a preceding `--unpack`
@@ -1759,6 +1955,18 @@ pub fn dynamic_complete(index: usize, words: &[String]) -> Vec<String> {
                 .map(|s| format!("{out_prefix}{s}"))
                 .collect()
         }
+        CompleteMode::Format => {
+            let (out_prefix, prefix) = if let Some(rest) = cur_str.strip_prefix("--filetype=") {
+                ("--filetype=", rest)
+            } else {
+                ("", cur_str)
+            };
+            InputFormat::SELECTABLE_NAMES
+                .into_iter()
+                .filter(|s| matches_prefix_ci(s, prefix))
+                .map(|s| format!("{out_prefix}{s}"))
+                .collect()
+        }
         CompleteMode::HeadTail => {
             let (out_prefix, prefix) = if let Some(rest) = cur_str.strip_prefix("--head=") {
                 ("--head=", rest)
@@ -1928,6 +2136,9 @@ fn detect_complete_mode(cur: &str, prev: Option<&str>, prev2: Option<&str>) -> C
     }
     if eff_prev == Some("--theme") || cur.starts_with("--theme=") {
         return CompleteMode::Theme;
+    }
+    if eff_prev == Some("--filetype") || cur.starts_with("--filetype=") {
+        return CompleteMode::Format;
     }
     if eff_prev == Some("--completions") || cur.starts_with("--completions=") {
         return CompleteMode::Completions;
@@ -2475,13 +2686,24 @@ fn peek_kv_keys_from_words(
         &buf[..]
     };
     let quote_char = if opts.no_quote { None } else { Some(opts.quote) };
-    let format = detect_bio_format(opts.path);
-    let mut load = LoadOptions {
-        delimiter: opts.delimiter_override.unwrap_or_else(|| detect_delimiter(opts.path)),
-        has_header: opts.has_header,
-        quote: quote_char,
+    let format = match opts.input_format {
+        InputFormat::Sam => BioFormat::Sam,
+        InputFormat::Tsv | InputFormat::Csv => BioFormat::Standard,
+        InputFormat::Auto => detect_bio_format(opts.path),
     };
-    if opts.delimiter_override.is_none() && format == BioFormat::Standard {
+    let mut load = LoadOptions {
+        delimiter: opts
+            .input_format
+            .fixed_delimiter()
+            .or(opts.delimiter_override)
+            .unwrap_or_else(|| detect_delimiter(opts.path)),
+        has_header: opts.has_header || opts.input_format == InputFormat::Sam,
+        quote: if format == BioFormat::Sam { None } else { quote_char },
+    };
+    if opts.input_format == InputFormat::Auto
+        && opts.delimiter_override.is_none()
+        && format == BioFormat::Standard
+    {
         load.delimiter = crate::table::sniff_delimiter(&buf, load, false).unwrap_or(load.delimiter);
     }
     let Ok(table) = DataTable::from_reader_with_format_and_explicit_delimiter(
@@ -2532,6 +2754,7 @@ fn peek_kv_keys_from_words(
 
 struct PeekFileOpts<'a> {
     path: &'a Path,
+    input_format: InputFormat,
     has_header: bool,
     delimiter_override: Option<u8>,
     no_quote: bool,
@@ -2540,13 +2763,156 @@ struct PeekFileOpts<'a> {
     sheet_arg: Option<&'a str>,
 }
 
-fn consume_opt_value<'a>(words: &'a [String], i: &mut usize) -> Option<&'a str> {
-    if words.get(*i + 1).map(String::as_str) == Some("=") {
+fn consume_opt_value<'a>(
+    words: &'a [String],
+    i: &mut usize,
+    cursor_index: usize,
+) -> Option<&'a str> {
+    let is_long = words.get(*i).is_some_and(|w| w.starts_with("--"));
+    if is_long && words.get(*i + 1).map(String::as_str) == Some("=") {
+        if *i + 1 == cursor_index {
+            *i += 1;
+            return None;
+        }
         *i += 2;
+        if *i == cursor_index {
+            return None;
+        }
         words.get(*i).map(String::as_str)
     } else {
         *i += 1;
+        if *i == cursor_index {
+            return None;
+        }
         words.get(*i).map(String::as_str)
+    }
+}
+
+fn skip_unpack_args(words: &[String], i: &mut usize, cursor_index: usize) {
+    if words.get(*i + 1).map(String::as_str) == Some("=") {
+        if *i + 1 == cursor_index {
+            *i += 1;
+            return;
+        }
+        *i += 2;
+        if *i != cursor_index {
+            skip_bash_colon_tail(words, i, cursor_index);
+        }
+        return;
+    }
+    if *i + 1 == cursor_index {
+        *i += 1;
+        return;
+    }
+    if let Some(next) = words.get(*i + 1).map(String::as_str) {
+        if matches!(next, "-s" | "--sep") {
+            *i += 1;
+            let _ = consume_opt_value(words, i, cursor_index);
+            if *i == cursor_index {
+                return;
+            }
+            if is_sep_value_break(*i + 1, words) && *i + 1 != cursor_index {
+                *i += 1;
+            }
+        } else if next.starts_with("--sep=") || (next.starts_with("-s") && next.len() > 2) {
+            *i += 1;
+            if is_sep_value_break(*i + 1, words) && *i + 1 != cursor_index {
+                *i += 1;
+            }
+        }
+    }
+    if *i + 1 == cursor_index {
+        *i += 1;
+        return;
+    }
+    *i += 1;
+    if *i != cursor_index {
+        skip_bash_colon_tail(words, i, cursor_index);
+    }
+}
+
+fn skip_cut_args(words: &[String], i: &mut usize, cursor_index: usize) {
+    if words.get(*i + 1).map(String::as_str) == Some("=") {
+        if *i + 1 == cursor_index {
+            *i += 1;
+        } else {
+            *i += 2;
+        }
+        return;
+    }
+    if *i + 1 == cursor_index {
+        *i += 1;
+        return;
+    }
+    if let Some(next) = words.get(*i + 1).map(String::as_str)
+        && matches!(next, "-v" | "--complement")
+    {
+        *i += 1;
+        if *i + 1 == cursor_index {
+            *i += 1;
+            return;
+        }
+    }
+    if words.get(*i + 1).map(String::as_str) == Some("-f") {
+        *i += 1;
+        if *i + 1 == cursor_index {
+            *i += 1;
+            return;
+        }
+        if let Some(next) = words.get(*i + 1).map(String::as_str)
+            && matches!(next, "-v" | "--complement")
+        {
+            *i += 1;
+            if *i + 1 == cursor_index {
+                *i += 1;
+                return;
+            }
+        }
+    }
+    *i += 1;
+}
+
+fn skip_sort_args(words: &[String], i: &mut usize, cursor_index: usize) {
+    if words.get(*i + 1).map(String::as_str) == Some("=") {
+        if *i + 1 == cursor_index {
+            *i += 1;
+            return;
+        }
+        *i += 2;
+        if *i != cursor_index {
+            skip_bash_colon_tail(words, i, cursor_index);
+        }
+        return;
+    }
+    let mut consumed_k = false;
+    while let Some(next) = words.get(*i + 1) {
+        if *i + 1 == cursor_index {
+            *i += 1;
+            return;
+        }
+        if next == "-k" {
+            *i += 1;
+            if *i + 1 == cursor_index {
+                *i += 1;
+                return;
+            }
+            *i += 1;
+            skip_bash_colon_tail(words, i, cursor_index);
+            consumed_k = true;
+        } else if next.starts_with("-k") && next.len() > 2 {
+            *i += 1;
+            skip_bash_colon_tail(words, i, cursor_index);
+            consumed_k = true;
+        } else {
+            break;
+        }
+    }
+    if !consumed_k
+        && *i + 1 != cursor_index
+        && words.get(*i + 1).is_some_and(|w| !w.starts_with('-'))
+    {
+        *i += 1;
+        skip_bash_colon_tail(words, i, cursor_index);
     }
 }
 
@@ -2562,19 +2928,29 @@ fn strip_matching_shell_quotes(s: &str) -> &str {
     }
 }
 
-/// Skips any trailing Bash `COMP_WORDBREAKS` colon-split fragments (`:`, `val`) attached to an option value.
-fn skip_bash_colon_tail(words: &[String], i: &mut usize) {
+/// Skips any trailing Bash `COMP_WORDBREAKS` colon-split fragments (`:`, `val`) attached to an option value,
+/// stopping before consuming tokens past `cursor_index`.
+fn skip_bash_colon_tail(words: &[String], i: &mut usize, cursor_index: usize) {
+    if *i == cursor_index {
+        return;
+    }
     // Handle leading `:` values like `--unpack :ID,gene` split into `["--unpack", ":", "ID,gene"]`.
     if words.get(*i).map(String::as_str) == Some(":")
         && *i + 1 < words.len()
+        && *i + 1 != cursor_index
         && words[*i + 1] != ":"
         && !is_colon_join_boundary(*i + 1, words)
     {
         *i += 1;
     }
     while words.get(*i + 1).map(String::as_str) == Some(":") {
+        if *i + 1 == cursor_index {
+            *i += 1;
+            return;
+        }
         *i += 1;
         if *i + 1 < words.len()
+            && *i + 1 != cursor_index
             && words[*i + 1] != ":"
             && !is_colon_join_boundary(*i + 1, words)
         {
@@ -2583,7 +2959,54 @@ fn skip_bash_colon_tail(words: &[String], i: &mut usize) {
     }
 }
 
+fn peek_input_format_from_words(index: usize, words: &[String]) -> InputFormat {
+    let mut i = 1;
+    let mut fmt = InputFormat::Auto;
+    while i < words.len() {
+        if i == index {
+            i += 1;
+            continue;
+        }
+        let w = words[i].as_str();
+        match w {
+            "--" => break,
+            "--filetype" => {
+                if let Some(val) = consume_opt_value(words, &mut i, index)
+                    && let Ok(parsed) = InputFormat::parse(strip_matching_shell_quotes(val))
+                {
+                    fmt = parsed;
+                }
+            }
+            "-d" | "--delimiter" | "-D" | "--out-delimiter" | "--quote" | "-o" | "--output"
+            | "--style" | "--theme" | "--sheet" | "--completions" | "--head" | "--tail"
+            | "--max-bytes" => {
+                let _ = consume_opt_value(words, &mut i, index);
+            }
+            "--filter" | "-F" | "--vcf-filter" | "--group" | "--addcol" | "--dedup"
+            | "--crosstab" => {
+                let _ = consume_opt_value(words, &mut i, index);
+                if i != index {
+                    skip_bash_colon_tail(words, &mut i, index);
+                }
+            }
+            "--unpack" => skip_unpack_args(words, &mut i, index),
+            "--cut" => skip_cut_args(words, &mut i, index),
+            "--sort" => skip_sort_args(words, &mut i, index),
+            _ => {
+                if let Some(rest) = w.strip_prefix("--filetype=")
+                    && let Ok(parsed) = InputFormat::parse(strip_matching_shell_quotes(rest))
+                {
+                    fmt = parsed;
+                }
+            }
+        }
+        i += 1;
+    }
+    fmt
+}
+
 fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<PeekFileOpts<'a>> {
+    let mut input_format = InputFormat::Auto;
     let mut has_header = true;
     let mut delimiter_override: Option<u8> = None;
     let mut no_quote = false;
@@ -2604,7 +3027,7 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
             "--header" => has_header = true,
             "--no-quote" => no_quote = true,
             "--quote" => {
-                if let Some(val) = consume_opt_value(words, &mut i)
+                if let Some(val) = consume_opt_value(words, &mut i, index)
                     && let Ok(q) = parse_single_byte("--quote", strip_matching_shell_quotes(val))
                 {
                     no_quote = false;
@@ -2612,14 +3035,14 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
                 }
             }
             "-d" | "--delimiter" => {
-                if let Some(val) = consume_opt_value(words, &mut i)
+                if let Some(val) = consume_opt_value(words, &mut i, index)
                     && let Ok(d) = parse_delimiter(w, strip_matching_shell_quotes(val))
                 {
                     delimiter_override = Some(d);
                 }
             }
             "--sheet" => {
-                let val = consume_opt_value(words, &mut i).map(strip_matching_shell_quotes);
+                let val = consume_opt_value(words, &mut i, index).map(strip_matching_shell_quotes);
                 #[cfg(feature = "excel")]
                 if val.is_some_and(|v| v != "?") {
                     sheet_arg = val;
@@ -2627,34 +3050,17 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
                 #[cfg(not(feature = "excel"))]
                 let _ = val;
             }
-            "--unpack" => {
-                if words.get(i + 1).map(String::as_str) == Some("=") {
-                    i += 2;
-                    skip_bash_colon_tail(words, &mut i);
-                } else {
-                    if let Some(next) = words.get(i + 1).map(String::as_str) {
-                        if matches!(next, "-s" | "--sep") {
-                            i += 1;
-                            let _ = consume_opt_value(words, &mut i);
-                            if is_sep_value_break(i + 1, words) {
-                                i += 1;
-                            }
-                        } else if next.starts_with("--sep=")
-                            || (next.starts_with("-s") && next.len() > 2)
-                        {
-                            i += 1;
-                            if is_sep_value_break(i + 1, words) {
-                                i += 1;
-                            }
-                        }
-                    }
-                    let _ = consume_opt_value(words, &mut i);
-                    skip_bash_colon_tail(words, &mut i);
+            "--unpack" => skip_unpack_args(words, &mut i, index),
+            "--filetype" => {
+                if let Some(val) = consume_opt_value(words, &mut i, index)
+                    && let Ok(parsed) = InputFormat::parse(strip_matching_shell_quotes(val))
+                {
+                    input_format = parsed;
                 }
             }
             "-D" | "--out-delimiter" | "-o" | "--output" | "--style" | "--theme"
-            | "--completions" | "--head" | "--tail" => {
-                let _ = consume_opt_value(words, &mut i);
+            | "--completions" | "--head" | "--tail" | "--max-bytes" => {
+                let _ = consume_opt_value(words, &mut i, index);
             }
             "--" => {
                 if candidate_file.is_none()
@@ -2666,57 +3072,16 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
                         candidate_file = Some(p);
                     }
                 }
-                i += 1;
+                break;
             }
             "--filter" | "-F" | "--vcf-filter" | "--group" | "--addcol" | "--dedup" | "--crosstab" => {
-                let _ = consume_opt_value(words, &mut i);
-                skip_bash_colon_tail(words, &mut i);
-            }
-            "--cut" => {
-                if words.get(i + 1).map(String::as_str) == Some("=") {
-                    i += 2;
-                } else {
-                    if let Some(next) = words.get(i + 1).map(String::as_str)
-                        && matches!(next, "-v" | "--complement")
-                    {
-                        i += 1;
-                    }
-                    if words.get(i + 1).map(String::as_str) == Some("-f") {
-                        i += 1;
-                        if let Some(next) = words.get(i + 1).map(String::as_str)
-                            && matches!(next, "-v" | "--complement")
-                        {
-                            i += 1;
-                        }
-                    }
-                    i += 1;
+                let _ = consume_opt_value(words, &mut i, index);
+                if i != index {
+                    skip_bash_colon_tail(words, &mut i, index);
                 }
             }
-            "--sort" => {
-                if words.get(i + 1).map(String::as_str) == Some("=") {
-                    i += 2;
-                    skip_bash_colon_tail(words, &mut i);
-                } else {
-                    let mut consumed_k = false;
-                    while let Some(next) = words.get(i + 1) {
-                        if next == "-k" {
-                            i += 2;
-                            skip_bash_colon_tail(words, &mut i);
-                            consumed_k = true;
-                        } else if next.starts_with("-k") && next.len() > 2 {
-                            i += 1;
-                            skip_bash_colon_tail(words, &mut i);
-                            consumed_k = true;
-                        } else {
-                            break;
-                        }
-                    }
-                    if !consumed_k && words.get(i + 1).is_some_and(|w| !w.starts_with('-')) {
-                        i += 1;
-                        skip_bash_colon_tail(words, &mut i);
-                    }
-                }
-            }
+            "--cut" => skip_cut_args(words, &mut i, index),
+            "--sort" => skip_sort_args(words, &mut i, index),
             _ if w.starts_with("--sheet=") => {
                 #[cfg(feature = "excel")]
                 {
@@ -2737,6 +3102,13 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
                     strip_matching_shell_quotes(&w["--delimiter=".len()..]),
                 ) {
                     delimiter_override = Some(d);
+                }
+            }
+            _ if w.starts_with("--filetype=") => {
+                if let Ok(parsed) =
+                    InputFormat::parse(strip_matching_shell_quotes(&w["--filetype=".len()..]))
+                {
+                    input_format = parsed;
                 }
             }
             _ if w.starts_with("--quote=") => {
@@ -2763,6 +3135,7 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
 
     Some(PeekFileOpts {
         path: candidate_file?,
+        input_format,
         has_header,
         delimiter_override,
         no_quote,
@@ -2773,6 +3146,9 @@ fn peek_input_file_and_opts<'a>(index: usize, words: &'a [String]) -> Option<Pee
 }
 
 fn peek_headers_from_words(index: usize, words: &[String]) -> Vec<String> {
+    if peek_input_format_from_words(index, words) == InputFormat::Sam {
+        return crate::sam::COLUMNS.map(str::to_string).to_vec();
+    }
     let Some(opts) = peek_input_file_and_opts(index, words) else {
         return Vec::new();
     };
@@ -2783,6 +3159,9 @@ fn peek_headers_from_words(index: usize, words: &[String]) -> Vec<String> {
 }
 
 fn peek_input_columns(opts: &PeekFileOpts<'_>) -> Vec<String> {
+    if opts.input_format == InputFormat::Sam {
+        return crate::sam::COLUMNS.map(str::to_string).to_vec();
+    }
     #[cfg(feature = "excel")]
     if crate::excel::is_excel_path(opts.path) {
         let sel = opts.sheet_arg.map(|raw| {
@@ -2810,20 +3189,23 @@ fn peek_input_columns(opts: &PeekFileOpts<'_>) -> Vec<String> {
         return Vec::new();
     }
     let delim = opts
-        .delimiter_override
+        .input_format
+        .fixed_delimiter()
+        .or(opts.delimiter_override)
         .unwrap_or_else(|| detect_delimiter(opts.path));
     let quote_char = if opts.no_quote { None } else { Some(opts.quote) };
-    read_first_row_headers_inner(
+    read_first_row_headers_inner_with_format(
         opts.path,
+        opts.input_format,
         delim,
         quote_char,
-        opts.delimiter_override.is_some(),
+        opts.delimiter_override.is_some() || opts.input_format.is_explicit(),
     )
 }
 
 #[cfg(test)]
 fn read_first_row_headers(path: &Path, delimiter: u8, quote: Option<u8>) -> Vec<String> {
-    read_first_row_headers_inner(path, delimiter, quote, false)
+    read_first_row_headers_inner_with_format(path, InputFormat::Auto, delimiter, quote, false)
 }
 
 fn trim_trailing_ascii_spaces(mut s: &[u8]) -> &[u8] {
@@ -2837,8 +3219,9 @@ fn trim_trailing_ascii_spaces(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn read_first_row_headers_inner(
+fn read_first_row_headers_inner_with_format(
     path: &Path,
+    input_format: InputFormat,
     mut delimiter: u8,
     mut quote: Option<u8>,
     explicit_delimiter: bool,
@@ -2847,7 +3230,14 @@ fn read_first_row_headers_inner(
     if crate::excel::is_excel_path(path) {
         return Vec::new();
     }
-    let mut format = detect_bio_format(path);
+    if input_format == InputFormat::Sam {
+        return crate::sam::COLUMNS.map(str::to_string).to_vec();
+    }
+    let mut format = if input_format.is_explicit() {
+        BioFormat::Standard
+    } else {
+        detect_bio_format(path)
+    };
     if format == BioFormat::Gff {
         return gff_headers().iter().map(|&s| s.to_string()).collect();
     }

@@ -69,7 +69,30 @@ pub(super) fn format_json_value(value: &str) -> Option<std::sync::Arc<str>> {
     Some(output.into())
 }
 
-fn detail_lines(row: &super::RowDetailDisplayRow, column: Option<usize>, width: usize) -> Vec<String> {
+fn is_expanded_sam_flag(
+    row: &super::RowDetailDisplayRow,
+    bio_format: crate::table::BioFormat,
+    is_cur: bool,
+    column: Option<usize>,
+) -> bool {
+    is_cur
+        && column.is_none()
+        && bio_format == crate::table::BioFormat::Sam
+        && row.col_idx == crate::sam::FLAG_COL
+        && row.kv_key.is_none()
+        && !row.is_kv_header
+}
+
+fn detail_lines(
+    row: &super::RowDetailDisplayRow,
+    bio_format: crate::table::BioFormat,
+    is_cur: bool,
+    column: Option<usize>,
+    width: usize,
+) -> Vec<String> {
+    if is_expanded_sam_flag(row, bio_format, is_cur, column) {
+        return crate::sam::format_flag_detail_lines(&row.value, width);
+    }
     if let Some(start) = column
         && let Some(value) = row.value.get(start..)
     {
@@ -198,8 +221,11 @@ pub(crate) fn draw_row_detail_modal(
             let mut used = 0usize;
             let mut cursor_fits = false;
             for (i, row) in display.iter().enumerate().take(cursor + 1).skip(start) {
-                let horizontal = if i == cursor { detail.horizontal_offset } else { None };
-                let h = detail_lines(row, horizontal, val_w).len().max(1);
+                let is_cur = i == cursor;
+                let horizontal = if is_cur { detail.horizontal_offset } else { None };
+                let h = detail_lines(row, detail.bio_format, is_cur, horizontal, val_w)
+                    .len()
+                    .max(1);
                 if i == cursor {
                     cursor_fits = used + h <= vp || used == 0;
                     break;
@@ -220,7 +246,9 @@ pub(crate) fn draw_row_detail_modal(
         while idx < display.len() && y < vp {
             let row = &display[idx];
             let is_cur = idx == detail.cursor;
-            let wrapped = detail_lines(row, if is_cur { detail.horizontal_offset } else { None }, val_w);
+            let horizontal = if is_cur { detail.horizontal_offset } else { None };
+            let flag_expanded = is_expanded_sam_flag(row, detail.bio_format, is_cur, horizontal);
+            let wrapped = detail_lines(row, detail.bio_format, is_cur, horizontal, val_w);
             let row_style = if is_cur {
                 Style::default().bg(theme.bg_modal_selected)
             } else {
@@ -299,6 +327,7 @@ pub(crate) fn draw_row_detail_modal(
                 spans.push(Span::styled(" │ ", row_style.fg(theme.fg_muted)));
                 spans.push(Span::styled(chunk.clone(), row_style.patch(val_style)));
                 if is_first_shown
+                    && !flag_expanded
                     && let Some(ref ann) = row.annotation
                     && !ann.is_empty()
                 {

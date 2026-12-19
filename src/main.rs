@@ -12,6 +12,7 @@ use vitab::cli::{
     CliError, ThemeMode, completion_script, dynamic_complete, parse_args, usage_text,
 };
 use vitab::excel::{ExcelWorkbookMeta, is_excel_path, list_sheets, load_excel_sheet};
+use vitab::filetype::{FiletypeSource, InputFormat, InputOrigin, ProtectedSource};
 #[cfg(test)]
 use vitab::ops::run_pipeline;
 use vitab::ops::{OpsError, run_pipeline_with_reports};
@@ -178,14 +179,23 @@ fn run() -> Result<(), RunExit> {
         ));
     }
 
-    let delimiter = args.delimiter.unwrap_or_else(|| {
+    let plain_delimiter = args.delimiter.unwrap_or_else(|| {
         if is_stdin {
             b'\t'
         } else {
             detect_delimiter(args.file.as_deref().expect("checked non-stdin file"))
         }
     });
+    let delimiter = args
+        .input_format
+        .fixed_delimiter()
+        .unwrap_or(plain_delimiter);
     let quote = if args.no_quote { None } else { Some(args.quote) };
+    let plain_opts = LoadOptions {
+        delimiter: plain_delimiter,
+        has_header: args.has_header,
+        quote,
+    };
     let mut opts = LoadOptions {
         delimiter,
         has_header: args.has_header,
@@ -197,9 +207,17 @@ fn run() -> Result<(), RunExit> {
         || args.no_tui
         || (!io::stdout().is_terminal() && !args.force_tui);
 
-    if !is_stdin && args.file.as_deref().is_some_and(|path| {
-        path.is_dir() || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-    }) {
+    if !is_stdin
+        && args.file.as_deref().is_some_and(|path| {
+            path.is_dir() || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        })
+    {
+        if args.input_format.is_explicit() {
+            return Err(RunExit::UsageError(format!(
+                "--filetype {} cannot be used with directories or ZIP archives",
+                args.input_format.as_str()
+            )));
+        }
         if headless || args.list_sheets {
             return Err(RunExit::UsageError(
                 "Directory and ZIP browsing requires the interactive terminal. Select a table in ViTab or pass a regular file for batch operations.".into(),
@@ -210,7 +228,7 @@ fn run() -> Result<(), RunExit> {
         return run_tui(app).map_err(|e| RunExit::Error(e.to_string()));
     }
 
-    let head_prefix_limit = if headless {
+    let head_prefix_limit = if headless && !args.input_format.is_explicit() {
         match args.ops.first() {
             Some(vitab::ops::PipelineOp::Head(n)) => Some(*n),
             _ => None,
@@ -220,6 +238,12 @@ fn run() -> Result<(), RunExit> {
     };
 
     let excel_input = !is_stdin && args.file.as_deref().is_some_and(is_excel_path);
+    if excel_input && args.input_format.is_explicit() {
+        return Err(RunExit::UsageError(format!(
+            "--filetype {} cannot override an Excel workbook",
+            args.input_format.as_str()
+        )));
+    }
     if !excel_input && (args.list_sheets || args.sheet.is_some() || args.pick_sheet) {
         let flag = if args.list_sheets {
             "--list-sheets"
@@ -238,14 +262,18 @@ fn run() -> Result<(), RunExit> {
         )));
     }
     let loading = LoadNotice::start();
-    if args.delimiter.is_none()
+    if args.input_format == InputFormat::Auto
+        && args.delimiter.is_none()
         && !excel_input
         && !is_stdin
         && let Some(path) = args.file.as_deref()
     {
         opts.delimiter = detect_file_delimiter(path, opts);
     }
-    if headless && args.output.is_none() && args.pretty.is_none()
+    if headless
+        && args.input_format == InputFormat::Auto
+        && args.output.is_none()
+        && args.pretty.is_none()
         && args.out_delimiter.is_none_or(|out| out == opts.delimiter)
         && let Some(path) = args.file.as_deref().filter(|p| *p != Path::new("-"))
         && let [vitab::ops::PipelineOp::Filter(expr)] = args.ops.as_slice()
@@ -264,19 +292,52 @@ fn run() -> Result<(), RunExit> {
             Err(err) => Err(RunExit::Error(err.to_string())),
         };
     }
-    let (table, excel_meta): (DataTable, Option<ExcelWorkbookMeta>) = if is_stdin {
+
+    let origin = InputOrigin {
+        requested_format: args.input_format,
+        plain_opts,
+        explicit_delimiter: args.delimiter.is_some(),
+        explicit_header: args.explicit_header,
+        explicit_quote: args.explicit_quote,
+        is_stdin,
+        source_path: if is_stdin { None } else { args.file.clone() },
+        canonical_source_path: if is_stdin {
+            None
+        } else {
+            args.file.as_deref().and_then(|p| std::fs::canonicalize(p).ok())
+        },
+    };
+    let allow_headless_sam = origin.allows_headless_sam_auto();
+
+    let (table, excel_meta, filetype_source, weak_sam_hint): (
+        DataTable,
+        Option<ExcelWorkbookMeta>,
+        FiletypeSource,
+        bool,
+    ) = if is_stdin {
         let stdin = io::stdin();
-        let t = if args.delimiter.is_some() && let Some(rows) = head_prefix_limit {
-            DataTable::from_stdin_head_prefix(stdin, opts, rows)
+        if args.input_format == InputFormat::Auto
+            && args.delimiter.is_some()
+            && let Some(rows) = head_prefix_limit
+        {
+            let t = DataTable::from_stdin_head_prefix(stdin, opts, rows)
+                .map_err(|e| RunExit::Error(e.to_string()))?;
+            (t, None, FiletypeSource::Explicit, false)
         } else {
             let mut reader = BufReader::new(stdin.lock());
             let (prefix, compression) = vitab::compress::peek_compression(&mut reader)
                 .map_err(|e| RunExit::Error(e.to_string()))?;
-            DataTable::from_stdin_auto_compressed(
-                Cursor::new(prefix).chain(reader), compression, opts, args.delimiter.is_some(),
+            let outcome = DataTable::from_stdin_with_format(
+                Cursor::new(prefix).chain(reader),
+                compression,
+                opts,
+                args.input_format,
+                args.delimiter.is_some(),
+                allow_headless_sam,
             )
-        }.map_err(|e| RunExit::Error(e.to_string()))?;
-        (t, None)
+            .map_err(|e| RunExit::Error(e.to_string()))?;
+            (outcome.table, None, outcome.filetype_source, outcome.weak_sam_hint)
+        }
     } else {
         let path = args.file.as_deref().expect("checked non-stdin file");
         if excel_input {
@@ -297,24 +358,41 @@ fn run() -> Result<(), RunExit> {
             }
             let (t, meta) = load_excel_sheet(path, args.sheet.as_ref(), opts.has_header)
                 .map_err(|e| RunExit::Error(e.to_string()))?;
-            (t, Some(meta))
-        } else {
-            let t = if let Some(n) = head_prefix_limit {
-                DataTable::from_path_head_prefix(path, opts, args.delimiter.is_some(), n)
+            (t, Some(meta), FiletypeSource::Workbook, false)
+        } else if let Some(n) = head_prefix_limit {
+            let t = DataTable::from_path_head_prefix(path, opts, args.delimiter.is_some(), n)
+                .map_err(|e| RunExit::Error(e.to_string()))?;
+            let src = if args.delimiter.is_some() {
+                FiletypeSource::Explicit
             } else {
-                DataTable::from_path_with_explicit_delimiter(path, opts, args.delimiter.is_some())
-            }
+                FiletypeSource::Extension
+            };
+            (t, None, src, false)
+        } else {
+            let outcome = DataTable::from_path_with_format(
+                path,
+                opts,
+                args.input_format,
+                args.delimiter.is_some(),
+            )
             .map_err(|e| RunExit::Error(e.to_string()))?;
-            (t, None)
+            (outcome.table, None, outcome.filetype_source, outcome.weak_sam_hint)
         }
     };
     drop(loading);
 
     let source_bio_format = table.bio_format();
-    if !excel_input && args.delimiter.is_none() {
+    if !excel_input && args.delimiter.is_none() && !args.input_format.is_explicit() {
         opts.delimiter = table.delimiter();
     }
     let source_path = if is_stdin { None } else { args.file.clone() };
+    let protected_source = source_path
+        .as_deref()
+        .map(|p| ProtectedSource::from_path(p, source_bio_format));
+    let effective_protected_bio_format = protected_source
+        .as_ref()
+        .and_then(|p| p.protected_bio_format)
+        .unwrap_or(source_bio_format);
     let (table, view, table_replaced, pipeline_reports) =
         run_pipeline_with_reports(table, &args.ops).map_err(|err| match err {
             OpsError::FilterSyntax { expression, source } => RunExit::FilterSyntax { expression, source },
@@ -335,6 +413,13 @@ fn run() -> Result<(), RunExit> {
             let sheet_name = excel_meta
                 .as_ref()
                 .map_or("Sheet1", ExcelWorkbookMeta::active_sheet_name);
+            vitab::writer::check_native_bio_overwrite_protected(
+                protected_source.as_ref(),
+                source_path.as_deref(),
+                effective_protected_bio_format,
+                out_path,
+            )
+            .map_err(RunExit::Error)?;
             vitab::writer::export_to_path(
                 out_path,
                 &table,
@@ -345,7 +430,7 @@ fn run() -> Result<(), RunExit> {
                     pretty: args.pretty,
                     policy: vitab::writer::OverwritePolicy::Replace,
                     source_path: source_path.as_deref(),
-                    source_bio_format,
+                    source_bio_format: effective_protected_bio_format,
                     source_is_excel: excel_meta.is_some(),
                     excel_sheet_name: sheet_name,
                 },
@@ -353,6 +438,11 @@ fn run() -> Result<(), RunExit> {
             .map_err(RunExit::Error)?;
             for msg in &pipeline_reports {
                 write_stderr_report(msg);
+            }
+            if weak_sam_hint {
+                write_stderr_report(
+                    "vitab: input looks like headerless SAM (row 1 treated as header); pass --filetype sam to parse as SAM",
+                );
             }
             return Ok(());
         }
@@ -375,6 +465,11 @@ fn run() -> Result<(), RunExit> {
                 for msg in &pipeline_reports {
                     write_stderr_report(msg);
                 }
+                if weak_sam_hint {
+                    write_stderr_report(
+                        "vitab: input looks like headerless SAM (row 1 treated as header); pass --filetype sam to parse as SAM",
+                    );
+                }
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(RunExit::Clean),
@@ -390,7 +485,7 @@ fn run() -> Result<(), RunExit> {
         opts,
         table_replaced,
     );
-    app.explicit_delimiter = args.delimiter.is_some();
+    app.configure_input_context(origin, filetype_source, protected_source);
     set_startup_theme(&mut app, args.theme);
     if !pipeline_reports.is_empty() && app.status_msg.is_none() {
         let clean_msgs: Vec<&str> = pipeline_reports
@@ -399,10 +494,24 @@ fn run() -> Result<(), RunExit> {
             .collect();
         app.status_msg = Some(clean_msgs.join(" · "));
     }
-    if !excel_input && source_bio_format == vitab::table::BioFormat::Standard
-        && args.delimiter.is_none() && app.status_msg.is_none()
+    if !excel_input
+        && source_bio_format == vitab::table::BioFormat::Standard
+        && args.delimiter.is_none()
+        && !args.input_format.is_explicit()
+        && app.status_msg.is_none()
     {
-        app.status_msg = Some(format!("Delimiter: {} (auto)", delimiter_label(opts.delimiter)));
+        if weak_sam_hint {
+            app.status_msg = Some(format!(
+                "Delimiter: {} (auto) · looks like headerless SAM (row 1 may be header) — try :set ft=sam",
+                delimiter_label(opts.delimiter)
+            ));
+        } else {
+            app.status_msg = Some(format!("Delimiter: {} (auto)", delimiter_label(opts.delimiter)));
+        }
+    } else if weak_sam_hint && app.status_msg.is_none() {
+        app.status_msg = Some(
+            "Input looks like headerless SAM (row 1 may be header) — try :set ft=sam".to_string(),
+        );
     }
     if let Some(meta) = excel_meta {
         let multi = meta.sheets.len() > 1;

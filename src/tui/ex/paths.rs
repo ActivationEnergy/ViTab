@@ -688,7 +688,7 @@ pub(super) fn native(app: &App, prefix: &str, cmd: &str, args: &str, tail: &str)
             .trim_start_matches('!');
         let labels: Vec<_> = ["mapped", "primary"]
             .into_iter()
-            .chain(crate::sam::FLAGS.iter().map(|v| v.0))
+            .chain(crate::sam::FLAGS.iter().map(|bit| bit.name))
             .collect();
         return with_tail(
             options(

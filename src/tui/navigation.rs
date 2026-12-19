@@ -25,7 +25,8 @@ impl FileTrail {
     }
 
     pub(super) fn has_unsaved(&self) -> bool {
-        self.dormant().any(|app| app.history.has_unsaved_export())
+        self.dormant()
+            .any(|app| app.history.has_unsaved_changes_for_quit())
     }
 
     pub(super) fn open_paths(&self) -> impl Iterator<Item = &Path> {
@@ -45,7 +46,7 @@ impl FileTrail {
 
     pub(super) fn branch(&mut self) {
         self.modified.extend(self.newer.drain(..).filter(|app| {
-            app.history.has_unsaved_export()
+            app.history.has_unsaved_changes_for_quit()
                 || app.table.has_cell_edits()
                 || app.history.has_edited_buffer()
         }));
@@ -70,10 +71,11 @@ fn load_table(path: PathBuf, member: Option<String>, initial: Option<&Initial>) 
     let defaults = Initial::default();
     let options = initial.unwrap_or(&defaults);
     let mut opts = options.opts;
-    let (table, workbook) = if crate::excel::is_excel_path(input) {
+    let plain_opts = opts;
+    let (table, workbook, filetype_source) = if crate::excel::is_excel_path(input) {
         let (table, workbook) = crate::excel::load_excel_sheet(input, options.sheet.as_ref(), opts.has_header)
             .map_err(|err| err.to_string())?;
-        (table, Some(workbook))
+        (table, Some(workbook), crate::filetype::FiletypeSource::Workbook)
     } else {
         if options.sheet.is_some() || options.pick_sheet {
             return Err("Choose an Excel workbook to use --sheet".into());
@@ -82,16 +84,37 @@ fn load_table(path: PathBuf, member: Option<String>, initial: Option<&Initial>) 
             opts.delimiter = detect_delimiter(input);
             opts.delimiter = crate::table::detect_file_delimiter(input, opts);
         }
-        let table = DataTable::from_path_with_explicit_delimiter(input, opts, options.explicit)
-            .map_err(|err| err.to_string())?;
-        opts.delimiter = table.delimiter();
-        (table, None)
+        let outcome = DataTable::from_path_with_format(
+            input,
+            opts,
+            crate::filetype::InputFormat::Auto,
+            options.explicit,
+        )
+        .map_err(|err| err.to_string())?;
+        opts.delimiter = outcome.table.delimiter();
+        let src = if member.is_some() {
+            crate::filetype::FiletypeSource::Archive
+        } else {
+            outcome.filetype_source
+        };
+        (outcome.table, None, src)
     };
     let format = table.bio_format();
     let (table, view, replaced, reports) = crate::ops::run_pipeline_with_reports(table, &options.ops)
         .map_err(|e| e.to_string())?;
+    let protected = crate::filetype::ProtectedSource::from_path(&path, format);
+    let origin = crate::filetype::InputOrigin {
+        requested_format: crate::filetype::InputFormat::Auto,
+        plain_opts,
+        explicit_delimiter: options.explicit,
+        explicit_header: None,
+        explicit_quote: None,
+        is_stdin: false,
+        source_path: Some(path.clone()),
+        canonical_source_path: std::fs::canonicalize(&path).ok(),
+    };
     let mut app = super::build_tui_app(table, Some(path), format, view, opts, replaced);
-    app.explicit_delimiter = options.explicit;
+    app.configure_input_context(origin, filetype_source, Some(protected));
     app.member = member.map(|name| archive::Member {
         name,
         _workbook: staged.filter(|_| workbook.is_some()),
@@ -192,11 +215,19 @@ impl App {
 
     /// A complete :w can be the only saved copy even without a :saveas target.
     pub(super) fn protected_output_paths(&self) -> impl Iterator<Item = &Path> {
-        // A full review copy can outlive a later filtered export.
+        // A full review copy can outlive a later filtered export, and detached save targets
+        // from prior filetype interpretations stay protected too.
         // Source paths are protected by the caller and can be compared directly.
-        self.save_target.as_deref().into_iter()
+        self.save_target
+            .as_deref()
+            .into_iter()
             .chain(self.history.saved_edit_target())
-            .chain(self.review_saved_path.as_deref().filter(|&p| Some(p) != self.source_path.as_deref()))
+            .chain(
+                self.review_saved_path
+                    .as_deref()
+                    .filter(|&p| Some(p) != self.source_path.as_deref()),
+            )
+            .chain(self.detached_saved_paths.iter().map(PathBuf::as_path))
     }
 
     pub(super) fn open_cell_file(&mut self) {

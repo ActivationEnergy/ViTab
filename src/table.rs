@@ -8,9 +8,20 @@ use std::sync::{Arc, RwLock, Weak};
 use rayon::prelude::*;
 
 use crate::compress::{
-    Compression, decompress_to_vec, format_byte_limit, max_decompress_bytes,
-    open_decompressed_reader, peek_compression, strip_compression_ext, try_decompress_bgzf_parallel,
+    Compression, decompress_to_vec, decompress_to_vec_with_early_check,
+    detect_binary_alignment_magic, format_byte_limit, max_decompress_bytes,
+    open_decompressed_reader, peek_bgzf_binary_alignment_magic, peek_compression,
+    strip_compression_ext, try_decompress_bgzf_parallel,
 };
+use crate::filetype::{FiletypeSource, InputFormat};
+
+/// Result of loading or re-parsing a table with format provenance metadata.
+#[derive(Debug)]
+pub struct TableLoadOutcome {
+    pub table: DataTable,
+    pub filetype_source: FiletypeSource,
+    pub weak_sam_hint: bool,
+}
 
 /// Options controlling how delimited text input is parsed into a [`DataTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1191,6 +1202,26 @@ impl DataTable {
         Arc::as_ptr(&self.backing).cast()
     }
 
+    /// Returns a shared reference to the untouched UTF-8 arena text if this table is arena-backed.
+    pub fn raw_arena_text(&self) -> Option<Arc<String>> {
+        match self.backing.as_ref() {
+            RowBacking::Arena { arena, .. } => Some(Arc::clone(arena)),
+            RowBacking::Owned(_) => None,
+        }
+    }
+
+    pub(crate) fn is_synthetic_records(&self) -> bool {
+        self.synthetic_records
+    }
+
+    pub(crate) fn has_edited_layout(&self) -> bool {
+        self.edited_layout
+    }
+
+    pub(crate) fn has_extra_cols(&self) -> bool {
+        !self.extra_cols.is_empty()
+    }
+
     pub(crate) fn is_genomic_result(&self) -> bool {
         self.bio_format == BioFormat::Bed && self.synthetic_records
     }
@@ -1255,13 +1286,46 @@ impl DataTable {
         opts: LoadOptions,
         explicit_delimiter: bool,
     ) -> Result<Self, TableError> {
-        Self::from_reader_impl(
+        Self::from_stdin_with_format(
             reader,
             compression,
             opts,
-            None,
-            !explicit_delimiter,
+            InputFormat::Auto,
             explicit_delimiter,
+            false,
+        )
+        .map(|outcome| outcome.table)
+    }
+
+    /// Loads a table from stdin with explicit or automatic [`InputFormat`] resolution and
+    /// early BAM/CRAM magic rejection on streaming inputs.
+    pub fn from_stdin_with_format<R: Read>(
+        reader: R,
+        compression: Compression,
+        opts: LoadOptions,
+        requested_format: InputFormat,
+        explicit_delimiter: bool,
+        allow_headless_sam: bool,
+    ) -> Result<TableLoadOutcome, TableError> {
+        let buf = match decompress_to_vec_with_early_check(reader, compression, max_decompress_bytes())
+        {
+            Ok(b) => b,
+            Err(e) if e.to_string().contains("Convert BAM/CRAM first with samtools view -h") => {
+                return Err(TableError::InvalidOptions(
+                    "Convert BAM/CRAM first with samtools view -h".into(),
+                ));
+            }
+            Err(e) => return Err(TableError::Io(e)),
+        };
+        let auto_detect_layout = requested_format == InputFormat::Auto && !explicit_delimiter;
+        Self::from_raw_bytes_with_format(
+            buf,
+            opts,
+            requested_format,
+            None,
+            auto_detect_layout,
+            explicit_delimiter,
+            allow_headless_sam,
         )
     }
 
@@ -1300,17 +1364,93 @@ impl DataTable {
         auto_detect_layout: bool,
         explicit_delimiter: bool,
     ) -> Result<Self, TableError> {
-        let buf = decompress_to_vec(reader, compression)?;
+        let buf = match decompress_to_vec_with_early_check(reader, compression, max_decompress_bytes())
+        {
+            Ok(b) => b,
+            Err(e) if e.to_string().contains("Convert BAM/CRAM first with samtools view -h") => {
+                return Err(TableError::InvalidOptions(
+                    "Convert BAM/CRAM first with samtools view -h".into(),
+                ));
+            }
+            Err(e) => return Err(TableError::Io(e)),
+        };
         Self::from_raw_bytes(buf, opts, explicit_format, auto_detect_layout, explicit_delimiter)
     }
 
     fn from_raw_bytes(
         buf: Vec<u8>,
-        mut opts: LoadOptions,
+        opts: LoadOptions,
         explicit_format: Option<BioFormat>,
         auto_detect_layout: bool,
         explicit_delimiter: bool,
     ) -> Result<Self, TableError> {
+        let (requested, path_bio) = match explicit_format {
+            Some(BioFormat::Sam) => (InputFormat::Auto, Some(BioFormat::Sam)),
+            Some(BioFormat::Standard) => (InputFormat::Auto, Some(BioFormat::Standard)),
+            Some(other) => (InputFormat::Auto, Some(other)),
+            None => (InputFormat::Auto, None),
+        };
+        Self::from_raw_bytes_with_format(
+            buf,
+            opts,
+            requested,
+            path_bio,
+            auto_detect_layout,
+            explicit_delimiter,
+            false,
+        )
+        .map(|outcome| outcome.table)
+    }
+
+    fn from_raw_bytes_with_format(
+        buf: Vec<u8>,
+        opts: LoadOptions,
+        requested_format: InputFormat,
+        path_bio_format: Option<BioFormat>,
+        auto_detect_layout: bool,
+        explicit_delimiter: bool,
+        allow_headless_sam: bool,
+    ) -> Result<TableLoadOutcome, TableError> {
+        if let Some(msg) = detect_binary_alignment_magic(&buf) {
+            return Err(TableError::InvalidOptions(msg.into()));
+        }
+        if path_bio_format == Some(BioFormat::Bed)
+            && requested_format == InputFormat::Auto
+            && matches!(buf.get(..3), Some([0x6c, 0x1b, 0 | 1]))
+        {
+            return Err(TableError::InvalidOptions(
+                "PLINK binary BED is not a genomic interval table".into(),
+            ));
+        }
+        // Validate UTF-8 once and wrap into a shared `Arc<String>` so runtime `:set ft=`
+        // re-parses reuse the exact same text allocation without copying.
+        let text_owned =
+            String::from_utf8(buf).map_err(|e| TableError::InvalidUtf8(e.utf8_error()))?;
+        Self::from_shared_text(
+            Arc::new(text_owned),
+            opts,
+            requested_format,
+            path_bio_format,
+            auto_detect_layout,
+            explicit_delimiter,
+            allow_headless_sam,
+        )
+    }
+
+    /// Parses (or re-parses) a table from a shared, already-validated UTF-8 [`Arc<String>`]
+    /// without duplicating the underlying text buffer.
+    pub fn from_shared_text(
+        arena: Arc<String>,
+        mut opts: LoadOptions,
+        requested_format: InputFormat,
+        path_bio_format: Option<BioFormat>,
+        auto_detect_layout: bool,
+        explicit_delimiter: bool,
+        allow_headless_sam: bool,
+    ) -> Result<TableLoadOutcome, TableError> {
+        if let Some(fixed) = requested_format.fixed_delimiter() {
+            opts.delimiter = fixed;
+        }
         if !opts.delimiter.is_ascii() {
             return Err(TableError::InvalidOptions(format!(
                 "delimiter byte 0x{:02x} must be valid 7-bit ASCII",
@@ -1323,7 +1463,7 @@ impl DataTable {
                     "quote byte 0x{q:02x} must be valid 7-bit ASCII"
                 )));
             }
-            if !auto_detect_layout && q == opts.delimiter {
+            if !auto_detect_layout && requested_format != InputFormat::Sam && q == opts.delimiter {
                 let ch = (q as char).escape_default();
                 return Err(TableError::InvalidOptions(format!(
                     "delimiter and quote character cannot both be '{ch}' (use --no-quote or a different --quote)"
@@ -1331,33 +1471,98 @@ impl DataTable {
             }
         }
 
-        if buf.starts_with(b"BAM\x01") || buf.starts_with(b"CRAM") && matches!(buf.get(4..6), Some([1..=4, 0..=1])) {
-            return Err(TableError::InvalidOptions("Convert BAM/CRAM first with samtools view -h".into()));
-        }
-        if explicit_format == Some(BioFormat::Bed)
-            && matches!(buf.get(..3), Some([0x6c, 0x1b, 0 | 1]))
-        {
-            return Err(TableError::InvalidOptions("PLINK binary BED is not a genomic interval table".into()));
-        }
-        // Validate UTF-8 once and take ownership of the input buffer.
-        let text_owned = String::from_utf8(buf).map_err(|e| TableError::InvalidUtf8(e.utf8_error()))?;
-        let text = text_owned.as_str();
-        let buf = text_owned.as_bytes();
+        let text = arena.as_str();
+        let buf = text.as_bytes();
 
-        let mut format = match explicit_format {
-            Some(f) => f,
-            None if opts.has_header => detect_bio_format_from_bytes(buf),
-            None => BioFormat::Standard,
-        };
+        let (mut format, mut filetype_source, weak_sam_hint, run_auto_layout) =
+            match requested_format {
+                InputFormat::Sam => (BioFormat::Sam, FiletypeSource::Explicit, false, false),
+                InputFormat::Tsv | InputFormat::Csv => {
+                    (BioFormat::Standard, FiletypeSource::Explicit, false, false)
+                }
+                InputFormat::Auto => match path_bio_format {
+                    Some(BioFormat::Standard) => (
+                        BioFormat::Standard,
+                        if explicit_delimiter {
+                            FiletypeSource::Explicit
+                        } else {
+                            FiletypeSource::Auto
+                        },
+                        false,
+                        auto_detect_layout,
+                    ),
+                    Some(BioFormat::Sam) if !opts.has_header => {
+                        // `-H` / `--no-header` on a `.sam` file inspects raw lines without
+                        // synthesizing SAM headers or enabling SAM-only invariants; disable
+                        // RFC-4180 quoting so Phred Q=1 `"` in QUAL never swallows later lines,
+                        // and honor any explicit `-d` delimiter.
+                        if !explicit_delimiter {
+                            opts.delimiter = b'\t';
+                        }
+                        opts.quote = None;
+                        (
+                            BioFormat::Standard,
+                            if explicit_delimiter {
+                                FiletypeSource::Explicit
+                            } else {
+                                FiletypeSource::Extension
+                            },
+                            false,
+                            false,
+                        )
+                    }
+                    Some(f) => (f, FiletypeSource::Extension, false, false),
+                    None => {
+                        let header_detected = if opts.has_header {
+                            detect_bio_format_from_bytes(buf)
+                        } else {
+                            BioFormat::Standard
+                        };
+                        if header_detected != BioFormat::Standard {
+                            (header_detected, FiletypeSource::Header, false, false)
+                        } else if allow_headless_sam {
+                            match crate::sam::probe_headless_sam(buf, true) {
+                                crate::sam::HeadlessSamProbe::Strong => {
+                                    (BioFormat::Sam, FiletypeSource::Records, false, false)
+                                }
+                                crate::sam::HeadlessSamProbe::Weak => (
+                                    BioFormat::Standard,
+                                    FiletypeSource::Auto,
+                                    true,
+                                    auto_detect_layout,
+                                ),
+                                crate::sam::HeadlessSamProbe::None => (
+                                    BioFormat::Standard,
+                                    FiletypeSource::Auto,
+                                    false,
+                                    auto_detect_layout,
+                                ),
+                            }
+                        } else {
+                            (
+                                BioFormat::Standard,
+                                if explicit_delimiter {
+                                    FiletypeSource::Explicit
+                                } else {
+                                    FiletypeSource::Auto
+                                },
+                                false,
+                                auto_detect_layout,
+                            )
+                        }
+                    }
+                },
+            };
+
         if format == BioFormat::Bed
             && let Some(refined) = refine_bed_format_from_bytes(buf)
         {
             format = refined;
         }
         if matches!(format, BioFormat::Gff | BioFormat::Vcf | BioFormat::Sam) || format.is_bed_like() {
-            // GFF3/GTF, VCF, and UCSC BED formats do not use RFC-4180 record-spanning quoting;
-            // disabling quote mode prevents literal `"` in notes/names/attributes from swallowing
-            // subsequent rows or silently truncating suffixes like `"5"-UTR`.
+            // GFF3/GTF, VCF, SAM, and UCSC BED formats do not use RFC-4180 record-spanning quoting;
+            // disabling quote mode prevents literal `"` in notes/names/attributes/QUAL from
+            // swallowing subsequent rows or silently truncating suffixes like `"5"-UTR`.
             opts.quote = None;
             if format == BioFormat::Sam {
                 opts.delimiter = b'\t';
@@ -1371,14 +1576,19 @@ impl DataTable {
             }
         }
 
-        if auto_detect_layout && format == BioFormat::Standard {
+        if run_auto_layout && format == BioFormat::Standard {
             let detected = sniff_delimiter(buf, opts, true);
             if let Some(mut table) = try_parse_stdin_command_output(text, opts, detected.is_some()) {
                 table.synthetic_records = true;
-                return Ok(table);
+                return Ok(TableLoadOutcome {
+                    table,
+                    filetype_source: FiletypeSource::Synthetic,
+                    weak_sam_hint: false,
+                });
             }
             if let Some(delimiter) = detected {
                 opts.delimiter = delimiter;
+                filetype_source = FiletypeSource::Delimiter;
             }
             if opts.quote == Some(opts.delimiter) {
                 let ch = char::from(opts.delimiter).escape_default();
@@ -1396,30 +1606,48 @@ impl DataTable {
         let bounds = scan_record_bounds(buf, start_offset, opts.delimiter, effective_quote);
 
         if bounds.is_empty() {
-            return Ok(Self {
+            let table = Self {
                 backing: Arc::new(RowBacking::Arena {
-                    arena: Arc::new(text_owned),
+                    arena,
                     bounds: Vec::new(),
                     has_quotes: false,
                 }),
                 data_start: 0,
                 edited_layout: false,
-            synthetic_records: false,
-                headers: (format == BioFormat::Sam).then(|| crate::sam::COLUMNS.map(str::to_string).to_vec()),
+                synthetic_records: false,
+                headers: (format == BioFormat::Sam)
+                    .then(|| crate::sam::COLUMNS.map(str::to_string).to_vec()),
                 meta_lines: Arc::default(),
                 front_matter: None,
                 vcf_dict: None,
                 vcf_header_end: None,
-                base_headers_len: if format == BioFormat::Sam { crate::sam::COLUMNS.len() } else { 0 },
+                base_headers_len: if format == BioFormat::Sam {
+                    crate::sam::COLUMNS.len()
+                } else {
+                    0
+                },
                 inferred_bed_headers: false,
-                num_cols: if format == BioFormat::Sam { crate::sam::COLUMNS.len() } else { 0 },
-                base_num_cols: if format == BioFormat::Sam { crate::sam::COLUMNS.len() } else { 0 },
+                num_cols: if format == BioFormat::Sam {
+                    crate::sam::COLUMNS.len()
+                } else {
+                    0
+                },
+                base_num_cols: if format == BioFormat::Sam {
+                    crate::sam::COLUMNS.len()
+                } else {
+                    0
+                },
                 extra_cols: Vec::new(),
                 delimiter: opts.delimiter,
                 quote: opts.quote,
                 bio_format: format,
                 cell_edits: Arc::default(),
                 numeric_cache: RwLock::new(HashMap::new()),
+            };
+            return Ok(TableLoadOutcome {
+                table,
+                filetype_source,
+                weak_sam_hint,
             });
         }
 
@@ -1592,13 +1820,18 @@ impl DataTable {
                         }
                         if records.is_empty() && crate::sam::header(line) {
                             meta_lines.push(line.to_string());
-                        } else if crate::sam::valid_record(line) {
-                            records.push((start, end));
                         } else {
-                            return Err(TableError::InvalidOptions(format!(
-                                "Invalid SAM record at line {} (expected 11 required fields and valid FLAG, POS, MAPQ)",
-                                index + 1,
-                            )));
+                            match crate::sam::validate_record(line, index + 1) {
+                                Ok(_) => records.push((start, end)),
+                                Err(msg) => {
+                                    let detail = if filetype_source == FiletypeSource::Records {
+                                        format!("{msg} (if this is plain TSV, pass --filetype tsv)")
+                                    } else {
+                                        msg
+                                    };
+                                    return Err(TableError::InvalidOptions(detail));
+                                }
+                            }
                         }
                     }
                     (Some(crate::sam::COLUMNS.map(str::to_string).to_vec()), records)
@@ -1691,9 +1924,9 @@ impl DataTable {
             None
         };
 
-        Ok(Self {
+        let table = Self {
             backing: Arc::new(RowBacking::Arena {
-                arena: Arc::new(text_owned),
+                arena,
                 bounds: data_bounds,
                 has_quotes,
             }),
@@ -1715,6 +1948,11 @@ impl DataTable {
             bio_format: format,
             cell_edits: Arc::default(),
             numeric_cache: RwLock::new(HashMap::new()),
+        };
+        Ok(TableLoadOutcome {
+            table,
+            filetype_source,
+            weak_sam_hint,
         })
     }
 
@@ -1730,12 +1968,30 @@ impl DataTable {
         opts: LoadOptions,
         explicit_delimiter: bool,
     ) -> Result<Self, TableError> {
-        if path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("bam") || extension.eq_ignore_ascii_case("cram")
-        }) {
-            return Err(TableError::InvalidOptions("Convert BAM/CRAM first with samtools view -h".into()));
+        Self::from_path_with_format(path, opts, InputFormat::Auto, explicit_delimiter)
+            .map(|outcome| outcome.table)
+    }
+
+    /// Loads a table from a file path with explicit or automatic [`InputFormat`] resolution,
+    /// returning the loaded table along with format-detection provenance.
+    pub fn from_path_with_format(
+        path: &Path,
+        opts: LoadOptions,
+        requested_format: InputFormat,
+        explicit_delimiter: bool,
+    ) -> Result<TableLoadOutcome, TableError> {
+        if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("bam") || extension.eq_ignore_ascii_case("cram")
+            })
+        {
+            return Err(TableError::InvalidOptions(
+                "Convert BAM/CRAM first with samtools view -h".into(),
+            ));
         }
-        let format = detect_bio_format(path);
+        let path_bio = detect_bio_format(path);
         let mut file = File::open(path)?;
         let file_len = file
             .metadata()
@@ -1752,10 +2008,37 @@ impl DataTable {
         };
         let limit = max_decompress_bytes();
 
+        let refine_source = |mut outcome: TableLoadOutcome| -> TableLoadOutcome {
+            if requested_format == InputFormat::Auto
+                && outcome.table.bio_format() == BioFormat::Standard
+                && outcome.filetype_source == FiletypeSource::Auto
+            {
+                let lower = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let inner = strip_compression_ext(&lower);
+                let delim = outcome.table.delimiter();
+                let ext_matches_delim = ((inner.ends_with(".tsv") || inner.ends_with(".tab"))
+                    && delim == b'\t')
+                    || (inner.ends_with(".csv") && delim == b',');
+                if ext_matches_delim {
+                    outcome.filetype_source = FiletypeSource::Extension;
+                } else {
+                    outcome.filetype_source = FiletypeSource::Delimiter;
+                }
+            }
+            outcome
+        };
+
         // Fast path 1: uncompressed regular file -> 1 pre-sized allocation, zero Vec doublings!
         if comp == Compression::None
             && let Some(len_u64) = file_len
         {
+            if let Some(msg) = detect_binary_alignment_magic(&prefix) {
+                return Err(TableError::InvalidOptions(msg.into()));
+            }
             if limit != usize::MAX && len_u64 > limit as u64 {
                 return Err(TableError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1769,14 +2052,27 @@ impl DataTable {
             let mut buf = Vec::with_capacity(cap);
             buf.extend_from_slice(&prefix);
             let remaining = limit.saturating_sub(prefix.len());
-            file.take((remaining as u64).saturating_add(1)).read_to_end(&mut buf)?;
+            file.take((remaining as u64).saturating_add(1))
+                .read_to_end(&mut buf)?;
             if buf.len() > limit {
                 return Err(TableError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("input exceeds maximum decompressed size limit of {} (pass --max-bytes to override)", format_byte_limit(limit)),
+                    format!(
+                        "input exceeds maximum decompressed size limit of {} (pass --max-bytes to override)",
+                        format_byte_limit(limit)
+                    ),
                 )));
             }
-            return Self::from_raw_bytes(buf, opts, Some(format), false, explicit_delimiter);
+            return Self::from_raw_bytes_with_format(
+                buf,
+                opts,
+                requested_format,
+                Some(path_bio),
+                false,
+                explicit_delimiter,
+                false,
+            )
+            .map(refine_source);
         }
 
         // Fast path 2: BGZF-compressed file (`.vcf.gz`/`.gff.gz`/`.bed.gz`/`.bgz`) -> parallel block inflate!
@@ -1786,27 +2082,67 @@ impl DataTable {
             && let Some(len_u64) = file_len
             && len_u64 <= (limit as u64).min(2 * 1024 * 1024 * 1024)
         {
-            let cap = usize::try_from(len_u64).unwrap_or(prefix.len());
+            // Peek the opening block before reading/inflating a potentially huge renamed BAM file.
+            let mut probe = Vec::with_capacity(4096);
+            probe.extend_from_slice(&prefix);
+            file.by_ref().take(4096).read_to_end(&mut probe)?;
+            if let Some(msg) = peek_bgzf_binary_alignment_magic(&probe) {
+                return Err(TableError::InvalidOptions(msg.into()));
+            }
+            let cap = usize::try_from(len_u64).unwrap_or(probe.len());
             let mut compressed = Vec::with_capacity(cap);
-            compressed.extend_from_slice(&prefix);
+            compressed.extend_from_slice(&probe);
             file.read_to_end(&mut compressed)?;
             if let Some(bgzf_res) = try_decompress_bgzf_parallel(&compressed, limit) {
                 let raw = bgzf_res?;
-                return Self::from_raw_bytes(raw, opts, Some(format), false, explicit_delimiter);
+                return Self::from_raw_bytes_with_format(
+                    raw,
+                    opts,
+                    requested_format,
+                    Some(path_bio),
+                    false,
+                    explicit_delimiter,
+                    false,
+                )
+                .map(refine_source);
             }
             let raw = decompress_to_vec(Cursor::new(compressed), Compression::Gzip)?;
-            return Self::from_raw_bytes(raw, opts, Some(format), false, explicit_delimiter);
+            return Self::from_raw_bytes_with_format(
+                raw,
+                opts,
+                requested_format,
+                Some(path_bio),
+                false,
+                explicit_delimiter,
+                false,
+            )
+            .map(refine_source);
         }
 
         let br = BufReader::with_capacity(256 * 1024, file);
-        Self::from_reader_impl(
+        let buf = match decompress_to_vec_with_early_check(
             Cursor::new(prefix).chain(br),
             comp,
+            limit,
+        ) {
+            Ok(b) => b,
+            Err(e) if e.to_string().contains("Convert BAM/CRAM first with samtools view -h") => {
+                return Err(TableError::InvalidOptions(
+                    "Convert BAM/CRAM first with samtools view -h".into(),
+                ));
+            }
+            Err(e) => return Err(TableError::Io(e)),
+        };
+        Self::from_raw_bytes_with_format(
+            buf,
             opts,
-            Some(format),
+            requested_format,
+            Some(path_bio),
             false,
             explicit_delimiter,
+            false,
         )
+        .map(refine_source)
     }
 
     /// Streaming fast path for headless pipelines starting with `--head N`: reads only the
@@ -1822,6 +2158,17 @@ impl DataTable {
         explicit_delimiter: bool,
         max_data_rows: usize,
     ) -> Result<Self, TableError> {
+        if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("bam") || extension.eq_ignore_ascii_case("cram")
+            })
+        {
+            return Err(TableError::InvalidOptions(
+                "Convert BAM/CRAM first with samtools view -h".into(),
+            ));
+        }
         let format = detect_bio_format(path);
         if format == BioFormat::Sam || format.is_bed_like() || max_data_rows > 50_000 {
             return Self::from_path_with_explicit_delimiter(path, opts, explicit_delimiter);
@@ -1839,12 +2186,31 @@ impl DataTable {
         max_data_rows: usize,
     ) -> Result<Self, TableError> {
         let mut reader = open_decompressed_reader(BufReader::with_capacity(TABULAR_PROBE_BYTES, reader), None)?;
+        let mut buf = Self::peek_head_magic(&mut reader)?;
         if max_data_rows > 50_000 {
-            let mut buf = Vec::new();
             reader.read_to_end(&mut buf)?;
             return Self::from_raw_bytes(buf, opts, None, false, true);
         }
-        Self::read_head_prefix(reader, opts, None, true, max_data_rows)
+        Self::read_head_prefix_with_buf(reader, buf, opts, None, true, max_data_rows)
+    }
+
+    fn peek_head_magic(reader: &mut impl Read) -> Result<Vec<u8>, TableError> {
+        let peek_len = 6usize.min(max_decompress_bytes());
+        let mut buf = Vec::with_capacity(peek_len);
+        let mut scratch = [0u8; 6];
+        while buf.len() < peek_len {
+            let want = (peek_len - buf.len()).min(scratch.len());
+            match reader.read(&mut scratch[..want]) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(TableError::Io(e)),
+            }
+        }
+        if let Some(msg) = detect_binary_alignment_magic(&buf) {
+            return Err(TableError::InvalidOptions(msg.into()));
+        }
+        Ok(buf)
     }
 
     fn read_head_prefix(
@@ -1854,11 +2220,22 @@ impl DataTable {
         explicit_delimiter: bool,
         max_data_rows: usize,
     ) -> Result<Self, TableError> {
+        let buf = Self::peek_head_magic(&mut reader)?;
+        Self::read_head_prefix_with_buf(reader, buf, opts, format, explicit_delimiter, max_data_rows)
+    }
+
+    fn read_head_prefix_with_buf(
+        mut reader: impl Read,
+        mut buf: Vec<u8>,
+        opts: LoadOptions,
+        format: Option<BioFormat>,
+        explicit_delimiter: bool,
+        max_data_rows: usize,
+    ) -> Result<Self, TableError> {
         // Parse complete physical lines with the normal parser. The final parsed row may
         // still be inside a quoted field, so only trust rows preceding it until EOF.
         // Doubling the window keeps total reparsing linear for long records or metadata.
-        let mut buf = Vec::new();
-        let mut window = TABULAR_PROBE_BYTES;
+        let mut window = TABULAR_PROBE_BYTES.saturating_sub(buf.len());
         loop {
             let n = reader.by_ref().take(window as u64).read_to_end(&mut buf)?;
             if n < window {
@@ -1876,7 +2253,7 @@ impl DataTable {
                     return Ok(prefix);
                 }
             }
-            window = buf.len();
+            window = buf.len().max(TABULAR_PROBE_BYTES);
         }
     }
 

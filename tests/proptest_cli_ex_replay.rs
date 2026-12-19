@@ -326,3 +326,151 @@ fn addcol_with_spaces_and_dedup_replay_faithfully_via_cli() {
     assert_eq!(rt.cell(0, 3), "20");
     assert_eq!(rt.cell(2, 3), "60");
 }
+
+#[test]
+fn format_flag_cli_replay_equivalence_for_sam_tsv_csv_and_spaces() {
+    use vitab::filetype::{FiletypeSource, InputFormat, InputOrigin, ProtectedSource};
+    use vitab::table::BioFormat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sam_txt = dir.path().join("my alignment reads.txt");
+    let sam_body = "pair01\t99\tchr1\t101\t60\t4M\t=\t151\t54\tACGT\tIIII\tNM:i:0\npair01\t147\tchr1\t151\t45\t4M\t=\t101\t-54\tTGCA\tIIII\tNM:i:1\n";
+    std::fs::write(&sam_txt, sam_body).unwrap();
+
+    // 1. Open `.txt` as TSV, switch to SAM, filter + cut, replay emitted `:cli` end-to-end
+    let plain_opts = LoadOptions::default();
+    let loaded = DataTable::from_path_with_format(&sam_txt, plain_opts, InputFormat::Auto, false).unwrap();
+    let mut app = App::new(loaded.table, Some(sam_txt.clone()), None);
+    app.configure_input_context(
+        InputOrigin {
+            requested_format: InputFormat::Auto,
+            plain_opts,
+            explicit_delimiter: false,
+            explicit_header: None,
+            explicit_quote: None,
+            is_stdin: false,
+            source_path: Some(sam_txt.clone()),
+            canonical_source_path: std::fs::canonicalize(&sam_txt).ok(),
+        },
+        loaded.filetype_source,
+        Some(ProtectedSource::from_path(&sam_txt, BioFormat::Standard)),
+    );
+    ex::execute_ex_command(&mut app, "set ft=sam").unwrap();
+    ex::execute_ex_command(&mut app, "filter $MAPQ >= 50").unwrap();
+    ex::execute_ex_command(&mut app, "cut QNAME,FLAG,MAPQ").unwrap();
+    ex::execute_ex_command(&mut app, "cli").unwrap();
+    let cmd_sam = app.last_yanked.clone().unwrap();
+    assert!(cmd_sam.contains("--filetype sam"), "cmd={cmd_sam}");
+    let parsed_sam = parse_args(shell_split(&cmd_sam).unwrap())
+        .unwrap_or_else(|e| panic!("failed to parse `{cmd_sam}`: {e}"));
+    assert_eq!(parsed_sam.input_format, InputFormat::Sam);
+    let replay_path = parsed_sam.file.as_ref().expect("file path in replay");
+    let replay_opts = LoadOptions {
+        delimiter: parsed_sam
+            .input_format
+            .fixed_delimiter()
+            .or(parsed_sam.delimiter)
+            .unwrap_or(b'\t'),
+        has_header: parsed_sam.has_header,
+        quote: if parsed_sam.no_quote { None } else { Some(parsed_sam.quote) },
+    };
+    let replay_loaded = DataTable::from_path_with_format(
+        replay_path,
+        replay_opts,
+        parsed_sam.input_format,
+        parsed_sam.delimiter.is_some(),
+    )
+    .unwrap();
+    let (rt, rv, _) = run_pipeline(replay_loaded.table, &parsed_sam.ops).unwrap();
+    assert_eq!(rt.bio_format(), BioFormat::Sam);
+    assert_eq!(rv.row_indices, app.view().row_indices);
+    assert_eq!(rv.col_order, app.view().col_order);
+    assert_eq!(rt.cell(rv.row_indices[0] as usize, rv.col_order[0]), "pair01");
+    assert_eq!(rt.cell(rv.row_indices[0] as usize, rv.col_order[1]), "99");
+    assert_eq!(rt.cell(rv.row_indices[0] as usize, rv.col_order[2]), "60");
+
+    // 2. Switch a `.tsv`-named CSV payload to `:set ft=csv`, filter, replay `:cli`
+    let csv_txt = dir.path().join("my comma data.tsv");
+    std::fs::write(&csv_txt, "gene,score\nTP53,90\nEGFR,40\n").unwrap();
+    let csv_loaded = DataTable::from_path_with_format(&csv_txt, plain_opts, InputFormat::Tsv, false).unwrap();
+    let mut app_csv = App::new(csv_loaded.table, Some(csv_txt.clone()), None);
+    app_csv.configure_input_context(
+        InputOrigin {
+            requested_format: InputFormat::Tsv,
+            plain_opts,
+            explicit_delimiter: false,
+            explicit_header: None,
+            explicit_quote: None,
+            is_stdin: false,
+            source_path: Some(csv_txt.clone()),
+            canonical_source_path: std::fs::canonicalize(&csv_txt).ok(),
+        },
+        FiletypeSource::Explicit,
+        Some(ProtectedSource::from_path(&csv_txt, BioFormat::Standard)),
+    );
+    ex::execute_ex_command(&mut app_csv, "set ft=csv").unwrap();
+    ex::execute_ex_command(&mut app_csv, "filter $score >= 50").unwrap();
+    ex::execute_ex_command(&mut app_csv, "cli").unwrap();
+    let cmd_csv = app_csv.last_yanked.clone().unwrap();
+    assert!(cmd_csv.contains("--filetype csv"), "cmd={cmd_csv}");
+    let parsed_csv = parse_args(shell_split(&cmd_csv).unwrap())
+        .unwrap_or_else(|e| panic!("failed to parse `{cmd_csv}`: {e}"));
+    assert_eq!(parsed_csv.input_format, InputFormat::Csv);
+    let replay_csv_opts = LoadOptions {
+        delimiter: parsed_csv
+            .input_format
+            .fixed_delimiter()
+            .or(parsed_csv.delimiter)
+            .unwrap_or(b'\t'),
+        has_header: parsed_csv.has_header,
+        quote: if parsed_csv.no_quote { None } else { Some(parsed_csv.quote) },
+    };
+    let replay_csv = DataTable::from_path_with_format(
+        parsed_csv.file.as_ref().unwrap(),
+        replay_csv_opts,
+        parsed_csv.input_format,
+        parsed_csv.delimiter.is_some(),
+    )
+    .unwrap();
+    let (rt_csv, rv_csv, _) = run_pipeline(replay_csv.table, &parsed_csv.ops).unwrap();
+    assert_eq!(rt_csv.delimiter(), b',');
+    assert_eq!(rv_csv.row_indices, app_csv.view().row_indices);
+    assert_eq!(rt_csv.cell(rv_csv.row_indices[0] as usize, 0), "TP53");
+    assert_eq!(rt_csv.cell(rv_csv.row_indices[0] as usize, 1), "90");
+
+    // 3. Explicit `:set ft=tsv` on `.sam` replays with `--filetype tsv` as Standard TSV
+    let sam_file = dir.path().join("my reads.sam");
+    std::fs::write(&sam_file, sam_body).unwrap();
+    let sam_loaded = DataTable::from_path_with_format(&sam_file, plain_opts, InputFormat::Auto, false).unwrap();
+    let mut app_tsv = App::new(sam_loaded.table, Some(sam_file.clone()), None);
+    app_tsv.configure_input_context(
+        InputOrigin {
+            requested_format: InputFormat::Auto,
+            plain_opts,
+            explicit_delimiter: false,
+            explicit_header: None,
+            explicit_quote: None,
+            is_stdin: false,
+            source_path: Some(sam_file.clone()),
+            canonical_source_path: std::fs::canonicalize(&sam_file).ok(),
+        },
+        sam_loaded.filetype_source,
+        Some(ProtectedSource::from_path(&sam_file, BioFormat::Sam)),
+    );
+    ex::execute_ex_command(&mut app_tsv, "set ft=tsv").unwrap();
+    ex::execute_ex_command(&mut app_tsv, "cli").unwrap();
+    let cmd_tsv = app_tsv.last_yanked.clone().unwrap();
+    assert!(cmd_tsv.contains("--filetype tsv"), "cmd={cmd_tsv}");
+    let parsed_tsv = parse_args(shell_split(&cmd_tsv).unwrap())
+        .unwrap_or_else(|e| panic!("failed to parse `{cmd_tsv}`: {e}"));
+    assert_eq!(parsed_tsv.input_format, InputFormat::Tsv);
+    let replay_tsv = DataTable::from_path_with_format(
+        parsed_tsv.file.as_ref().unwrap(),
+        plain_opts,
+        parsed_tsv.input_format,
+        parsed_tsv.delimiter.is_some(),
+    )
+    .unwrap();
+    assert_eq!(replay_tsv.table.bio_format(), BioFormat::Standard);
+    assert_eq!(replay_tsv.table.num_rows(), app_tsv.table.num_rows());
+}

@@ -57,6 +57,30 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Rejects in-place overwrite of a native GFF/VCF/BED/SAM source file, checking both
+/// direct source info and any monotonic [`crate::filetype::ProtectedSource`] latch.
+pub fn check_native_bio_overwrite_protected(
+    protected: Option<&crate::filetype::ProtectedSource>,
+    source_path: Option<&Path>,
+    source_bio_format: BioFormat,
+    target: &Path,
+) -> Result<(), String> {
+    if let Some(prot) = protected
+        && let Some(prot_fmt) = prot.protected_bio_format
+        && prot.matches_target(target)
+    {
+        return Err(
+            if prot_fmt == BioFormat::Sam {
+                "Refusing in-place overwrite of native SAM source — export to a new path"
+            } else {
+                "Refusing in-place overwrite of native GFF/VCF/BED source — export to a new path"
+            }
+            .to_string(),
+        );
+    }
+    check_native_bio_overwrite(source_path, source_bio_format, target)
+}
+
 /// Rejects in-place overwrite of a native GFF/VCF/BED source file (even with force/bang or CLI `-o`),
 /// because ViTab exports delimited text rather than native GFF/VCF/BED headers and directives.
 pub fn check_native_bio_overwrite(

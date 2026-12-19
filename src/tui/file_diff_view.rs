@@ -339,6 +339,43 @@ impl DiffDecoration<'_> {
     pub(super) fn is_right(&self) -> bool {
         self.side == 1
     }
+
+    pub(super) fn cursor_on_collapsed_fold(&self, app: &App) -> bool {
+        if app.table_focus != TableFocus::Data || app.view().transposed {
+            return false;
+        }
+        let Some(window) = self.window else {
+            return false;
+        };
+        window
+            .slots
+            .get(app.cursor.0)
+            .copied()
+            .and_then(|slot| window.folded_count(slot))
+            .is_some()
+    }
+
+    pub(super) fn enter_opens_diff_fields(&self, app: &App) -> bool {
+        if self.diff.error.is_some()
+            || app.table_focus != TableFocus::Data
+            || app.pending_key.is_some()
+        {
+            return false;
+        }
+        app.current_phys_row().is_some_and(|phys| {
+            matches!(
+                self.marks().get(phys as usize),
+                Some(DiffKind::Changed | DiffKind::Added | DiffKind::Removed)
+            ) && self.diff.pair_for(self.side, Some(phys)).is_some()
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_diff_error(app: &mut App, err: Option<String>) {
+    if let Some(diff) = app.file_diff.as_mut() {
+        diff.error = err;
+    }
 }
 
 fn peer_columns(left: &DataTable, right: &DataTable, result: &FileDiff) -> [Vec<Option<usize>>; 2] {
@@ -1213,8 +1250,8 @@ impl DiffView {
             AppAction::EditInVim { scope, line } => return WindowAction::EditInVim { scope, line },
             AppAction::QuitAll { force } => {
                 if force
-                    || (!left.history.has_unsaved_export() && !left.files.has_unsaved()
-                        && !self.right.history.has_unsaved_export() && !self.right.files.has_unsaved())
+                    || (!left.history.has_unsaved_changes_for_quit() && !left.files.has_unsaved()
+                        && !self.right.history.has_unsaved_changes_for_quit() && !self.right.files.has_unsaved())
                 {
                     return WindowAction::Quit;
                 }
@@ -1325,7 +1362,7 @@ impl DiffView {
                 };
             }
             KeyCode::Char('c' | 'q') if plain => {
-                if self.active(left).history.has_unsaved_export() || self.active(left).files.has_unsaved() {
+                if self.active(left).history.has_unsaved_changes_for_quit() || self.active(left).files.has_unsaved() {
                     self.active(left).status_msg = Some("Save this pane before closing it".into());
                 } else {
                     return self.close_active();

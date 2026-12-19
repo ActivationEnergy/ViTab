@@ -22,6 +22,7 @@ pub mod command;
 pub mod compress;
 pub mod excel;
 pub mod file_diff;
+pub mod filetype;
 pub mod expr;
 pub mod kv;
 pub mod meta;

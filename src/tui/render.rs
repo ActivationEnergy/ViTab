@@ -116,10 +116,24 @@ pub(super) fn draw_pane(frame: &mut Frame, area: Rect, app: &App, decoration: Op
         Mode::Command(cmd) => super::ex::diagnostic::inspect(app, cmd),
         _ => None,
     };
+    let on_collapsed_fold = decoration.is_some_and(|d| d.cursor_on_collapsed_fold(app));
+    let diff_enter_opens_fields = decoration.is_some_and(|d| d.enter_opens_diff_fields(app));
     let visible_ghost = if search_input_in_popup {
         None
     } else {
-        crate::tui::chrome::draw_prompt_line(frame, prompt_area, area.y, app, cursor_col_w, theme, diagnostic.as_ref())
+        crate::tui::chrome::draw_prompt_line(
+            frame,
+            prompt_area,
+            app,
+            theme,
+            diagnostic.as_ref(),
+            crate::tui::chrome::PromptContext {
+                pane_top: area.y,
+                cursor_col_w,
+                on_collapsed_fold,
+                diff_enter_opens_fields,
+            },
+        )
     };
 
     let mut modal_rows = 0;

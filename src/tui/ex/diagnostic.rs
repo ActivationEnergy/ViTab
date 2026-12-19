@@ -155,22 +155,85 @@ fn check(app: &App, input: &str) -> Option<Diagnostic> {
             "Use :diffself [saved|opened]".into()
         }
         "set" => {
+            let mut spans = Vec::new();
             let mut tail = args;
             for word in args.split_whitespace() {
                 tail = tail.trim_start();
                 let at = input.len() - tail.len();
                 tail = &tail[word.len()..];
+                spans.push((word, at, at + word.len()));
+            }
+            let has_ft = spans.iter().any(|(w, _, _)| super::is_filetype_set_token(w));
+            if has_ft && spans.len() > 1 {
+                let (_, start, end) = spans
+                    .iter()
+                    .find(|(w, _, _)| super::is_filetype_set_token(w))
+                    .copied()
+                    .unwrap_or(("", 0, input.len()));
+                return Some(Diagnostic::new(
+                    start..end,
+                    "Filetype (ft / filetype) cannot be combined with other :set options",
+                ));
+            }
+            for (word, at, end) in spans {
+                let lower = word.to_ascii_lowercase();
+                if super::is_filetype_set_token(word) {
+                    if matches!(lower.as_str(), "ft?" | "filetype?") {
+                        continue;
+                    }
+                    if matches!(lower.as_str(), "ft!" | "filetype!") {
+                        return Some(Diagnostic::new(
+                            at..end,
+                            "Force modifier '!' is not supported for filetype",
+                        ));
+                    }
+                    if matches!(lower.as_str(), "ft" | "filetype") {
+                        if end == input.len() {
+                            continue;
+                        }
+                        return Some(Diagnostic::new(
+                            at..end,
+                            "Use :set ft? to query or :set ft=<auto|sam|tsv|csv>",
+                        ));
+                    }
+                    if let Some((_, val)) = lower.split_once('=') {
+                        if val.is_empty() {
+                            // Allow `:set ft=` while typing to show completion candidates.
+                            if end == input.len() {
+                                continue;
+                            }
+                            return Some(Diagnostic::new(
+                                at..end,
+                                "Missing filetype value (valid: auto, sam, tsv, csv)",
+                            ));
+                        }
+                        if crate::filetype::InputFormat::parse(val).is_ok() {
+                            continue;
+                        }
+                        if end == input.len()
+                            && crate::filetype::InputFormat::SELECTABLE_NAMES
+                                .iter()
+                                .any(|name| name.starts_with(val))
+                        {
+                            continue;
+                        }
+                        let msg = crate::filetype::InputFormat::parse(val)
+                            .err()
+                            .unwrap_or_else(|| format!("Unknown filetype '{val}'"));
+                        return Some(Diagnostic::new(at..end, msg));
+                    }
+                }
                 let valid = super::VALID_SET_OPTS.contains(&word)
                     || ["cw=", "colwidth="].iter().any(|prefix| {
                         word.strip_prefix(prefix)
                             .is_some_and(|s| s.parse::<usize>().is_ok())
                     });
                 if !valid
-                    && !(at + word.len() == input.len()
+                    && !(end == input.len()
                         && super::VALID_SET_OPTS.iter().any(|v| v.starts_with(word)))
                 {
                     return Some(Diagnostic::new(
-                        at..at + word.len(),
+                        at..end,
                         format!("Unknown or invalid option '{word}'"),
                     ));
                 }

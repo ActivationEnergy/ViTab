@@ -178,7 +178,7 @@ impl RowRoleControl {
 
 impl App {
     pub(super) fn offers_row_roles(&self) -> bool {
-        matches!(self.source_bio_format, BioFormat::Standard)
+        matches!(self.table.bio_format(), BioFormat::Standard)
             && self.table.has_source_record_layout()
             && !self.table.has_edited_front_matter()
             && !self.view().transposed

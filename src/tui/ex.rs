@@ -441,7 +441,9 @@ pub fn execute_ex_command(app: &mut App, input: &str) -> Result<AppAction, Strin
     let (cmd_name, bang, args) = split_command_and_args(rest);
     // Resolve the verb first: a bad range can fail before dispatch. Keep live
     // diagnostics, command completion, searches and view-only actions read-only.
-    if matches!(cmd_name, "vi" | "vim" | "mutate" | "addcol" | "dedup" | "unpack" | "kv") {
+    if matches!(cmd_name, "vi" | "vim" | "mutate" | "addcol" | "dedup" | "unpack" | "kv")
+        || (cmd_name == "set" && range_prefix.is_some() && is_mutating_filetype_args(args))
+    {
         app.last_table_edit = None;
     }
     let scope = match range_prefix {
@@ -897,7 +899,7 @@ fn dispatch_command(
             Ok(AppAction::Continue)
         }
         "wq" | "x" => {
-            if app.history.has_unsaved_export() && range.is_some_and(|s| s != ExportScope::AllVisible) {
+            if app.history.has_unsaved_changes_for_quit() && range.is_some_and(|s| s != ExportScope::AllVisible) {
                 return Err("Unsaved view changes. Use :wq <file> to export the full view, or :w <file> to export just the range.".into());
             }
             execute_write(app, range, is_visual_range, args, bang, true)?;
@@ -911,13 +913,13 @@ fn dispatch_command(
                     return Ok(AppAction::QuitAll { force: bang });
                 }
                 if !app.files.is_empty() {
-                    if !bang && (app.history.has_unsaved_export() || app.files.has_unsaved()) {
+                    if !bang && (app.history.has_unsaved_changes_for_quit() || app.files.has_unsaved()) {
                         return Err("Unsaved changes in an open table. Save first or use :qa! to discard all.".into());
                     }
                     return Ok(AppAction::QuitAll { force: bang });
                 }
             }
-            if !bang && app.history.has_unsaved_export() {
+            if !bang && app.history.has_unsaved_changes_for_quit() {
                 return Err("Unsaved view changes. Use :w <file> to export or :q! to discard.".into());
             }
             Ok(AppAction::Quit)
@@ -1168,9 +1170,18 @@ fn dispatch_command(
             Ok(AppAction::InspectDiff(panel))
         }
         "set" => {
-            reject_range(range, cmd)?;
-            reject_bang(bang, cmd)?;
-            execute_set(app, args)?;
+            let mutating_ft = is_mutating_filetype_args(args);
+            let res = (|| {
+                reject_range(range, cmd)?;
+                reject_bang(bang, cmd)?;
+                execute_set(app, args)
+            })();
+            if res.is_err() && mutating_ft {
+                // Rejected mutating `:set ft=` attempts clear `.` so a follow-up `.` never
+                // replays an older destructive edit, while preserving undo/redo intact.
+                app.last_table_edit = None;
+            }
+            res?;
             Ok(AppAction::Continue)
         }
         "cli" => {
@@ -1261,9 +1272,10 @@ pub(super) fn check_write_target_policy(
             ));
         }
     }
-    crate::writer::check_native_bio_overwrite(
+    crate::writer::check_native_bio_overwrite_protected(
+        app.protected_source.as_ref(),
         app.source_path.as_deref(),
-        app.source_bio_format,
+        app.effective_protected_bio_format(),
         target,
     )?;
     // Atomic writes follow symlinks, while the encoder uses the supplied
@@ -1394,7 +1406,7 @@ fn write_target_with_visual(
             pretty: None,
             policy,
             source_path: app.source_path.as_deref(),
-            source_bio_format: app.source_bio_format,
+            source_bio_format: app.effective_protected_bio_format(),
             source_is_excel: app.excel_meta.is_some(),
             excel_sheet_name: sheet_name,
         },
@@ -1883,16 +1895,96 @@ const VALID_SET_OPTS: &[&str] = &[
     "wrap", "nowrap", "wrap!", "invwrap", "number", "nonumber", "number!", "nu", "nonu",
     "nu!", "invnumber", "invnu", "colwidth=", "cw=", "bar", "nobar", "bar!", "invbar",
     "semantic", "nosemantic", "semantic!", "invsemantic", "light", "dark", "theme=light",
-    "theme=dark", "mono", "theme=mono", "align", "noalign", "theme=auto",
+    "theme=dark", "mono", "theme=mono", "align", "noalign", "theme=auto", "ft?", "filetype?",
+    "ft=", "filetype=",
 ];
+
+pub(super) fn is_filetype_set_token(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(lower.as_str(), "ft?" | "filetype?" | "ft!" | "filetype!" | "ft" | "filetype")
+        || lower.starts_with("ft=")
+        || lower.starts_with("filetype=")
+}
+
+pub(super) fn is_filetype_query_token(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(lower.as_str(), "ft?" | "filetype?")
+}
+
+fn is_mutating_filetype_args(args: &str) -> bool {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    if words.len() == 1 && is_filetype_query_token(words[0]) {
+        return false;
+    }
+    words.iter().any(|w| is_filetype_set_token(w))
+}
+
+/// Returns `true` when `command` (stripped of leading `:`) is a `:set ft...` / `:set filetype...` command.
+pub(super) fn is_filetype_set_command(command: &str) -> bool {
+    let mut parts = command.split_whitespace();
+    let Some(verb) = parts.next() else {
+        return false;
+    };
+    verb == "set" && parts.any(is_filetype_set_token)
+}
+
+/// Returns `true` when `command` (stripped of leading `:`) is a read-only `:set ft?` / `:set filetype?` query.
+pub(super) fn is_read_only_set_query(command: &str) -> bool {
+    let mut parts = command.split_whitespace();
+    let Some(verb) = parts.next() else {
+        return false;
+    };
+    if verb != "set" {
+        return false;
+    }
+    let Some(arg) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && is_filetype_query_token(arg)
+}
 
 fn execute_set(app: &mut App, args: &str) -> Result<(), String> {
     let opts: Vec<&str> = args.split_whitespace().collect();
     if opts.is_empty() {
         return Err(
-            "Usage: :set <wrap|nowrap|wrap!|number|nonumber|colwidth=<N>|cw=<N>|bar|nobar|bar!|semantic|nosemantic|semantic!|light|dark|theme=light|theme=dark|theme=auto>"
+            "Usage: :set <ft?|ft=auto|sam|tsv|csv|wrap|nowrap|wrap!|number|nonumber|colwidth=<N>|cw=<N>|bar|nobar|bar!|semantic|nosemantic|semantic!|light|dark|theme=light|theme=dark|theme=auto>"
                 .to_string(),
         );
+    }
+
+    if opts.iter().any(|opt| is_filetype_set_token(opt)) {
+        if opts.len() > 1 {
+            return Err(
+                "Filetype option (ft / filetype) cannot be combined with other :set options"
+                    .to_string(),
+            );
+        }
+        let tok = opts[0];
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.as_str(), "ft?" | "filetype?") {
+            app.status_msg = Some(app.format_filetype_query());
+            return Ok(());
+        }
+        if matches!(lower.as_str(), "ft!" | "filetype!") {
+            return Err(
+                "Force modifier '!' is not supported for filetype — use :set ft=<auto|sam|tsv|csv>"
+                    .to_string(),
+            );
+        }
+        if matches!(lower.as_str(), "ft" | "filetype") {
+            return Err(
+                "Specify a filetype value (:set ft=<auto|sam|tsv|csv>) or query with :set ft?"
+                    .to_string(),
+            );
+        }
+        let val = tok
+            .split_once('=')
+            .map(|(_, v)| v)
+            .unwrap_or("");
+        let requested = crate::filetype::InputFormat::parse(val)?;
+        let msg = app.switch_filetype(requested)?;
+        app.status_msg = Some(msg);
+        return Ok(());
     }
     let mut next_wrap = app.view().wrap;
     let mut wrap_touched = false;
@@ -1960,11 +2052,17 @@ fn execute_set(app: &mut App, args: &str) -> Result<(), String> {
             "align" => next_align = true,
             "noalign" => next_align = false,
             _ => {
+                let key_probe = opt.split_once('=').map(|(k, _)| format!("{k}="));
                 let hint = crate::did_you_mean(opt, VALID_SET_OPTS)
+                    .or_else(|| {
+                        key_probe
+                            .as_deref()
+                            .and_then(|k| crate::did_you_mean(k, VALID_SET_OPTS))
+                    })
                     .map(|s| format!(" — did you mean '{s}'?"))
                     .unwrap_or_default();
                 return Err(format!(
-                    "Unknown option '{opt}'{hint} (valid: wrap, number, colwidth=6..120, bar, semantic, theme=light|dark|mono|auto)"
+                    "Unknown option '{opt}'{hint} (valid: ft?, ft=auto|sam|tsv|csv, wrap, number, colwidth=6..120, bar, semantic, theme=light|dark|mono|auto)"
                 ));
             }
         }
@@ -2174,10 +2272,26 @@ fn execute_cli(app: &mut App) -> Result<(), String> {
             None
         }
     });
-    let cli_cmd = crate::cli::format_cli_command_full_with_explicit(
+    let emit_format = if app.current_input_format.is_explicit() {
+        Some(app.current_input_format)
+    } else if app.table.bio_format() == crate::table::BioFormat::Sam
+        && app.current_filetype_source == crate::filetype::FiletypeSource::Records
+    {
+        Some(crate::filetype::InputFormat::Sam)
+    } else {
+        None
+    };
+    let replay_load_opts = match emit_format {
+        Some(crate::filetype::InputFormat::Tsv | crate::filetype::InputFormat::Csv) => {
+            app.input_origin.plain_opts
+        }
+        _ => app.load_opts,
+    };
+    let cli_cmd = crate::cli::format_cli_command_full_with_format(
         file_str.as_deref(),
-        Some(app.load_opts),
+        Some(replay_load_opts),
         app.explicit_delimiter,
+        emit_format,
         sheet_opt.as_deref(),
         &app.table,
         app.view(),
@@ -5731,7 +5845,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                     })
                     .collect();
                 (
-                    if app.history.has_unsaved_export() && !cmd_tok.ends_with('!') {
+                    if app.history.has_unsaved_changes_for_quit() && !cmd_tok.ends_with('!') {
                         "Unsaved changes · save first or use :sheet! <name | index>".into()
                     } else if cmd_tok.ends_with('!') {
                         "Choose a name or 1-based index · discards unsaved changes".into()
@@ -5756,6 +5870,96 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
         "set" => {
             let (tok_prefix, last) = split_last_ws_token(arg_prefix);
             let q = last.to_lowercase();
+            let has_prior_tokens = !tok_prefix.trim().is_empty();
+            // Exclusivity: once any ft/filetype token appears earlier, do not suggest more options.
+            if tok_prefix.split_whitespace().any(is_filetype_set_token) {
+                return Some(attach_cursor_tail(
+                    ExArgPalette {
+                        title: " Filetype (:set ft=) ".to_string(),
+                        syntax_hint:
+                            "Filetype must be the sole option in :set (cannot mix with wrap/number/etc.)"
+                                .to_string(),
+                        candidates: Vec::new(),
+                        is_fs_path: false,
+                    },
+                    head,
+                    tail,
+                ));
+            }
+            // Live filetype candidates when typing `:set ft=` or `:set filetype=` as the sole token.
+            if !has_prior_tokens
+                && let Some((ft_prefix, val_q)) = q
+                    .strip_prefix("filetype=")
+                    .map(|r| ("filetype=", r))
+                    .or_else(|| q.strip_prefix("ft=").map(|r| ("ft=", r)))
+            {
+                let cur_name = crate::filetype::effective_filetype_name(
+                    app.table.bio_format(),
+                    app.table.delimiter(),
+                    app.excel_meta.is_some(),
+                    app.member.is_some(),
+                    app.table.is_synthetic_records(),
+                );
+                let eligibility = app.check_filetype_switch_eligible();
+                let sam_plausible = app.is_sam_plausible();
+                let mut choices: Vec<(&str, &str)> = if sam_plausible {
+                    vec![
+                        ("sam", "Parse raw input as SAM alignments (QNAME..tags)"),
+                        ("tsv", "Parse raw input as tab-separated text"),
+                        ("csv", "Parse raw input as comma-separated text"),
+                        ("auto", "Re-run automatic detection using opening options"),
+                    ]
+                } else {
+                    vec![
+                        ("auto", "Re-run automatic detection using opening options"),
+                        ("sam", "Parse raw input as SAM alignments (QNAME..tags)"),
+                        ("tsv", "Parse raw input as tab-separated text"),
+                        ("csv", "Parse raw input as comma-separated text"),
+                    ]
+                };
+                choices.retain(|(name, _)| val_q.is_empty() || name.starts_with(val_q));
+                let candidates = choices
+                    .into_iter()
+                    .map(|(name, desc)| {
+                        let badge = if (name == "auto" && app.current_input_format == crate::filetype::InputFormat::Auto)
+                            || name == cur_name
+                        {
+                            "active"
+                        } else if name == "sam" && sam_plausible {
+                            "recommended"
+                        } else {
+                            "format"
+                        };
+                        ExArgCandidate::new(
+                            format!("{ft_prefix}{name}"),
+                            badge,
+                            desc,
+                            format!("{prefix}{tok_prefix}{ft_prefix}{name}"),
+                        )
+                    })
+                    .collect();
+                let syntax_hint = if let Err(reason) = eligibility {
+                    reason
+                } else if app.has_view_adjustments_for_switch() {
+                    "Reparse all input · filters, sort, columns, pins and marks will reset · u restores them"
+                        .to_string()
+                } else {
+                    format!(
+                        "Current: {cur_name} ({}) │ Tab fills candidate, Enter applies · u undoes",
+                        app.current_filetype_source.query_label()
+                    )
+                };
+                return Some(attach_cursor_tail(
+                    ExArgPalette {
+                        title: " Filetype (:set ft=) ".to_string(),
+                        syntax_hint,
+                        candidates,
+                        is_fs_path: false,
+                    },
+                    head,
+                    tail,
+                ));
+            }
             // Live numeric presets when typing `:set colwidth=` or `:set cw=`
             if let Some((cw_prefix, num_q)) = q
                 .strip_prefix("colwidth=")
@@ -5793,7 +5997,14 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 ));
             }
             let on_off = |b: bool| if b { "ON" } else { "OFF" };
-            let opts: Vec<(&str, String, &str)> = vec![
+            let cur_ft = crate::filetype::effective_filetype_name(
+                app.table.bio_format(),
+                app.table.delimiter(),
+                app.excel_meta.is_some(),
+                app.member.is_some(),
+                app.table.is_synthetic_records(),
+            );
+            let mut opts: Vec<(&str, String, &str)> = vec![
                 ("wrap!", on_off(view.wrap).to_string(), "Toggle multi-line cell wrapping"),
                 ("wrap", on_off(view.wrap).to_string(), "Enable multi-line cell wrapping"),
                 ("nowrap", on_off(!view.wrap).to_string(), "Disable multi-line cell wrapping"),
@@ -5816,6 +6027,12 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                 ("theme=auto", String::new(), "Auto-detect terminal theme"),
                 ("colwidth=", format!("now {}", app.max_col_width), "Set max column width (6..120)"),
             ];
+            if !has_prior_tokens {
+                opts.push(("ft?", cur_ft.to_string(), "Inspect current filetype and detection source"));
+                opts.push(("ft=", cur_ft.to_string(), "Re-parse input as auto, sam, tsv, or csv"));
+                opts.push(("filetype?", cur_ft.to_string(), "Inspect current filetype and detection source"));
+                opts.push(("filetype=", cur_ft.to_string(), "Re-parse input as auto, sam, tsv, or csv"));
+            }
             let mut scored: Vec<(u8, usize, ExArgCandidate)> = opts
                 .into_iter()
                 .enumerate()
@@ -6002,7 +6219,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
         "qa" | "qall" | "quitall" => paths::hint(cmd_tok, if cmd_tok.ends_with('!') { "Discard changes and quit all panes" } else { "Quit all panes" }),
         "q" | "quit" => ExArgPalette {
             title: " Quit (:q) ".to_string(),
-            syntax_hint: match (app.comparison_member, cmd_tok.ends_with('!'), app.history.has_unsaved_export()) {
+            syntax_hint: match (app.comparison_member, cmd_tok.ends_with('!'), app.history.has_unsaved_changes_for_quit()) {
                 (true, true, _) => "Discard changes and close this pane",
                 (false, true, _) => "Discard changes and exit ViTab",
                 (_, false, true) => "Unsaved changes · use :w <file> to save first",

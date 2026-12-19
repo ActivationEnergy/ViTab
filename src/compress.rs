@@ -748,6 +748,101 @@ pub fn try_decompress_bgzf_parallel(
     Some(Ok(out))
 }
 
+/// Detects binary BAM (`BAM\x01`) or CRAM (`CRAM` + supported major/minor version) magic
+/// in decompressed bytes.
+pub fn detect_binary_alignment_magic(prefix: &[u8]) -> Option<&'static str> {
+    if prefix.starts_with(b"BAM\x01") {
+        return Some("Convert BAM/CRAM first with samtools view -h");
+    }
+    if prefix.starts_with(b"CRAM") && matches!(prefix.get(4..6), Some([1..=4, 0..=1])) {
+        return Some("Convert BAM/CRAM first with samtools view -h");
+    }
+    None
+}
+
+/// Peeks the first decompressed bytes of a BGZF/gzip slice to reject binary BAM/CRAM
+/// before spinning up parallel full-file BGZF decompression.
+pub fn peek_bgzf_binary_alignment_magic(bytes: &[u8]) -> Option<&'static str> {
+    let prefix = decompress_prefix(bytes, Compression::Gzip, 6).ok()?;
+    detect_binary_alignment_magic(&prefix)
+}
+
+fn read_prefix_exact_or_eof<R: Read>(reader: &mut R, limit: usize) -> io::Result<Vec<u8>> {
+    let mut prefix = Vec::with_capacity(limit);
+    let mut scratch = [0u8; 6];
+    while prefix.len() < limit {
+        let want = (limit - prefix.len()).min(scratch.len());
+        match reader.read(&mut scratch[..want]) {
+            Ok(0) => break,
+            Ok(n) => prefix.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(prefix)
+}
+
+fn drain_checked_stream<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut bounded = BoundedReader {
+        inner: &mut reader,
+        read_so_far: 0,
+        limit: max_bytes,
+    };
+    // Only peek up to min(6, max_bytes) bytes first so BAM/CRAM magic is rejected without
+    // reading the rest of the stream or exceeding tight `--max-bytes` limits.
+    let peek_len = 6usize.min(max_bytes);
+    let mut out = if peek_len > 0 {
+        read_prefix_exact_or_eof(&mut bounded, peek_len)?
+    } else {
+        Vec::new()
+    };
+    if let Some(msg) = detect_binary_alignment_magic(&out) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+    }
+    if out.len() < peek_len {
+        return Ok(out);
+    }
+    let mut chunk = [0u8; 8192];
+    loop {
+        match bounded.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Decompresses `reader` up to `max_bytes`, rejecting BAM/CRAM binary streams as soon as
+/// the first 4–6 decompressed bytes arrive (without reopening the decoder or reading the
+/// rest of the stream for plain, gzip/BGZF, zstd, and bzip2 inputs).
+pub fn decompress_to_vec_with_early_check<R: Read>(
+    reader: R,
+    compression: Compression,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    match compression {
+        Compression::None => drain_checked_stream(reader, max_bytes),
+        Compression::Gzip => drain_checked_stream(MultiGzDecoder::new(reader), max_bytes),
+        Compression::Zstd => drain_checked_stream(
+            MultiZstdDecoder::new(BufReader::with_capacity(8192, reader)),
+            max_bytes,
+        ),
+        Compression::Bzip2 => drain_checked_stream(
+            MultiBzip2Decoder::new(BufReader::with_capacity(8192, reader)),
+            max_bytes,
+        ),
+        Compression::Xz => {
+            let out = decompress_to_vec_limited(reader, compression, max_bytes)?;
+            if let Some(msg) = detect_binary_alignment_magic(&out) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Decompresses all bytes (including concatenated Gzip, Zstandard and Bzip2 streams) from
 /// `reader` using `compression`, enforcing the active [`max_decompress_bytes`] safety limit.
 pub fn decompress_to_vec<R: Read>(reader: R, compression: Compression) -> io::Result<Vec<u8>> {
@@ -920,10 +1015,15 @@ struct BoundedReader<R> {
 
 impl<R: Read> Read for BoundedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.limit == usize::MAX {
+        if self.limit == usize::MAX || buf.is_empty() {
             return self.inner.read(buf);
         }
-        let n = self.inner.read(buf)?;
+        let remaining_plus_one = self
+            .limit
+            .saturating_sub(self.read_so_far)
+            .saturating_add(1);
+        let capped_len = buf.len().min(remaining_plus_one);
+        let n = self.inner.read(&mut buf[..capped_len])?;
         self.read_so_far = self.read_so_far.saturating_add(n);
         if self.read_so_far > self.limit {
             return Err(io::Error::new(
@@ -1239,5 +1339,157 @@ mod tests {
             decompress_to_vec(eintr_r, Compression::Zstd).unwrap(),
             expected_double
         );
+    }
+
+    #[test]
+    fn early_check_rejects_bam_and_cram_before_draining_stream_or_hitting_small_limit() {
+        use flate2::{Compression as GzLevel, write::GzEncoder};
+
+        // 1. Raw BAM\x01 with huge trailing payload: custom Read panics if read past 32 bytes.
+        struct GuardedBamReader {
+            prefix: &'static [u8],
+            pos: usize,
+            max_allowed: usize,
+            eintr_once: bool,
+        }
+        impl Read for GuardedBamReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.eintr_once && self.pos == 2 {
+                    self.eintr_once = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                assert!(
+                    self.pos < self.max_allowed,
+                    "reader drained past early-check boundary ({})",
+                    self.pos
+                );
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let take = buf.len().min(2);
+                for slot in &mut buf[..take] {
+                    *slot = self.prefix.get(self.pos).copied().unwrap_or(0xAA);
+                    self.pos += 1;
+                }
+                Ok(take)
+            }
+        }
+        let err = decompress_to_vec_with_early_check(
+            GuardedBamReader {
+                prefix: b"BAM\x01extra_payload",
+                pos: 0,
+                max_allowed: 16,
+                eintr_once: false,
+            },
+            Compression::None,
+            48,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("samtools view -h"), "err={err}");
+
+        // 2. CRAM magic rejected early even under tight max_bytes
+        let err = decompress_to_vec_with_early_check(
+            GuardedBamReader {
+                prefix: b"CRAM\x03\x00extra_payload",
+                pos: 0,
+                max_allowed: 16,
+                eintr_once: false,
+            },
+            Compression::None,
+            48,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("samtools view -h"), "err={err}");
+
+        // 3. Multi-block incompressible gzipped BAM (simulating multi-block BGZF BAM > 128 KiB
+        // compressed) MUST reject early WITHOUT reading the full compressed stream!
+        let mut gz_bam = Vec::new();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for blk in 0..8 {
+            let mut raw = Vec::with_capacity(24 * 1024);
+            if blk == 0 {
+                raw.extend_from_slice(b"BAM\x01");
+            }
+            while raw.len() < 24 * 1024 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                raw.extend_from_slice(&state.to_le_bytes());
+            }
+            let mut gz = GzEncoder::new(Vec::new(), GzLevel::fast());
+            gz.write_all(&raw).unwrap();
+            gz_bam.extend_from_slice(&gz.finish().unwrap());
+        }
+        assert!(
+            gz_bam.len() > 128 * 1024,
+            "compressed incompressible BAM fixture must exceed 128 KiB, got {}",
+            gz_bam.len()
+        );
+
+        struct CountingReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = (self.data.len() - self.pos).min(buf.len()).min(1024);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut reader = CountingReader {
+            data: &gz_bam,
+            pos: 0,
+        };
+        let err = decompress_to_vec_with_early_check(&mut reader, Compression::Gzip, 48)
+            .unwrap_err();
+        assert!(err.to_string().contains("samtools view -h"), "err={err}");
+        assert!(
+            reader.pos < gz_bam.len() / 2,
+            "early BAM check drained too much of the compressed stream: read {} of {} bytes",
+            reader.pos,
+            gz_bam.len()
+        );
+
+        // 4. Legitimate gzipped text passes through intact without losing or duplicating prefix bytes
+        let text = b"pair01\t99\tchr1\t101\t60\t4M\t=\t151\t54\tACGT\tIIII\tNM:i:0\n";
+        let mut gz_ok = GzEncoder::new(Vec::new(), GzLevel::default());
+        gz_ok.write_all(text).unwrap();
+        let gz_ok = gz_ok.finish().unwrap();
+        let out = decompress_to_vec_with_early_check(gz_ok.as_slice(), Compression::Gzip, 4096)
+            .unwrap();
+        assert_eq!(out, text);
+
+        // 5. Short 1..3 byte inputs never panic or falsely trigger BAM/CRAM rejection
+        for short in [&b"B"[..], &b"BA"[..], &b"BAM"[..], &b"CRA"[..], &b"\x1f"[..]] {
+            let out = decompress_to_vec_with_early_check(short, Compression::None, 4096).unwrap();
+            assert_eq!(out, short);
+        }
+
+        // 6. Corrupted gzip/zstd/bzip2 streams fail cleanly without misreporting BAM/CRAM
+        for (comp, bad) in [
+            (Compression::Gzip, &b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xffCORRUPT"[..]),
+            (Compression::Zstd, &b"\x28\xb5\x2f\xfdCORRUPT"[..]),
+            (Compression::Bzip2, &b"BZh9CORRUPT"[..]),
+        ] {
+            let err = decompress_to_vec_with_early_check(bad, comp, 4096).unwrap_err();
+            assert!(
+                !err.to_string().contains("samtools view -h"),
+                "corrupted {comp:?} stream should not misreport BAM/CRAM: {err}"
+            );
+        }
+
+        // 7. BoundedReader clamps read length to limit+1
+        let data = vec![b'A'; 4096];
+        let mut br = BoundedReader {
+            inner: Cursor::new(data),
+            read_so_far: 0,
+            limit: 16,
+        };
+        let mut big_buf = vec![0u8; 2048];
+        let err = br.read(&mut big_buf).unwrap_err();
+        assert!(err.to_string().contains("maximum decompressed size limit"));
+        assert_eq!(br.read_so_far, 17);
     }
 }
