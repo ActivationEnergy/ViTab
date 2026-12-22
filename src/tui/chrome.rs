@@ -291,6 +291,19 @@ pub(crate) fn draw_query_bar(frame: &mut Frame, area: Rect, app: &App, theme: Th
     );
 }
 
+pub(super) fn source_label(app: &App) -> std::borrow::Cow<'_, str> {
+    let root_label = app
+        .source_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .or(app.source_label.as_deref())
+        .unwrap_or("stdin");
+
+    let member_label = app.member.as_ref().map(|member| format!("{root_label}!/{}", member.name));
+    member_label.map_or(std::borrow::Cow::Borrowed(root_label), std::borrow::Cow::Owned)
+}
+
 pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     if matches!(app.mode, Mode::Search(_)) && let Some(message) = app.status_msg.as_deref() {
         frame.render_widget(
@@ -358,16 +371,8 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         Mode::Help(_) => ("HELP", theme.accent_cyan),
     };
 
-    let root_label = app
-        .source_path
-        .as_deref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .or(app.source_label.as_deref())
-        .unwrap_or("stdin");
-
-    let member_label = app.member.as_ref().map(|member| format!("{root_label}!/{}", member.name));
-    let root_label = member_label.as_deref().unwrap_or(root_label);
+    let label = source_label(app);
+    let root_label = label.as_ref();
     let view = app.view();
     let (vis_rows, vis_cols) = app.visible_dims();
     let (orig_rows, orig_cols) = if view.transposed {
@@ -853,6 +858,8 @@ pub(crate) fn draw_prompt_line(
                         CutModalMode::ChipPicker => {
                             if cut.chip_query.is_empty() {
                                 " [CUT INPUT] Enter:apply  Esc:list  Tab:toggle  ←→:cur  Shift+←→:reorder  ^z:undo"
+                            } else if cut.query_selected {
+                                " [CUT MULTI] Enter:apply picked  →:edit  Esc:clear query  ↑↓:move  ^z:undo"
                             } else {
                                 " [CUT INPUT] Enter:apply  Esc:clear query  Tab:add/complete  →:complete  ^u:clear  ^z:undo"
                             }

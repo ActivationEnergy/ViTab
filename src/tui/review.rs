@@ -116,18 +116,28 @@ fn record_role_changes(original: &DataTable, current: &DataTable, entries: &mut 
 
 // Keep the differing part visible even for long names or lines with a shared prefix.
 fn change_preview(before: Option<&str>, after: Option<&str>) -> String {
-    let skip = before.unwrap_or_default().chars().zip(after.unwrap_or_default().chars())
-        .take_while(|(a, b)| a == b).count().saturating_sub(8);
+    let [a, b] = preview_values(before, after, 26);
+    format!("{a} → {b}")
+}
+
+pub(super) fn preview_values(before: Option<&str>, after: Option<&str>, width: usize) -> [String; 2] {
+    let (a, b) = (before.unwrap_or_default(), after.unwrap_or_default());
+    let skip = if a.len().max(b.len()) <= width {
+        0
+    } else {
+        a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
+            .saturating_sub((width.saturating_sub(5) / 2).min(8))
+    };
     let preview = |value: Option<&str>| match value {
         None => "∅".to_string(),
         Some("") => "\"\"".to_string(),
         Some(value) => {
             let mut text = if skip == 0 { String::new() } else { "…".to_string() };
-            text.extend(value.chars().skip(skip).take(32).flat_map(char::escape_debug));
-            truncate_to_width(&sanitize_single_line(&text), 26)
+            text.extend(value.chars().skip(skip).take(width + 1).flat_map(char::escape_debug));
+            truncate_to_width(&sanitize_single_line(&text), width)
         }
     };
-    format!("{} → {}", preview(before), preview(after))
+    [preview(before), preview(after)]
 }
 
 fn first_metadata_change<S: AsRef<str>>(

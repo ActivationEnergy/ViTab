@@ -672,8 +672,9 @@ fn draw_cut_chip_picker(
     cut: &CutModalState,
     theme: Theme,
 ) {
+    let focus = if cut.query_selected { "MULTI" } else { "INPUT" };
     let title = format!(
-        " Cut & Reorder Columns [INPUT] ({}/{} picked) ",
+        " Cut & Reorder Columns [{focus}] ({}/{} picked) ",
         cut.chips.len(),
         cut.items.len().max(cut.chip_candidates.len())
     );
@@ -789,15 +790,18 @@ fn draw_cut_chip_picker(
                     .add_modifier(Modifier::BOLD),
             ));
             if !display_query.is_empty() {
+                let mut style = Style::default().fg(theme.fg_primary);
+                if cut.query_selected {
+                    style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+                }
                 chip_spans.push(Span::styled(
                     display_query.clone(),
-                    Style::default().fg(theme.fg_primary),
+                    style,
                 ));
             }
-            chip_spans.push(Span::styled(
-                "█",
-                Style::default().fg(theme.accent_yellow),
-            ));
+            if !cut.query_selected {
+                chip_spans.push(Span::styled("█", Style::default().fg(theme.accent_yellow)));
+            }
             if let Some((_, ghost_suffix)) = cut.chip_ghost() {
                 chip_spans.push(Span::styled(
                     format!("{} ", sanitize_single_line(&ghost_suffix)),
@@ -955,6 +959,11 @@ fn draw_cut_chip_picker(
             "Enter:apply  Esc:list  Tab/Space:toggle  ^u:clear  ^w/BS:del  ←→:cur  Shift+←→:reorder  ^z:undo",
             Style::default().fg(theme.fg_muted),
         ))
+    } else if cut.query_selected {
+        Line::from(Span::styled(
+            "Tab:add next  Space:toggle  Type:new search  Enter:apply picked  →:edit  Esc:clear query",
+            Style::default().fg(theme.accent_cyan),
+        ))
     } else if is_spec_q {
         Line::from(Span::styled(
             "Enter:apply spec  Tab/→:complete col  ↑/↓:pick  Esc:clear  ^u:clear  ^w/BS:del",
@@ -962,7 +971,7 @@ fn draw_cut_chip_picker(
         ))
     } else {
         Line::from(Span::styled(
-            "Enter:apply  Tab:add  →:complete  ↑/↓:pick  Esc:clear query  ^u:clear  ^w/BS:del  ^z:undo",
+            "Tab:add & keep search  Enter:add & apply  →:complete  ↑/↓:pick  Esc:clear query  ^z:undo",
             Style::default().fg(theme.fg_muted),
         ))
     };

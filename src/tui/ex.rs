@@ -197,7 +197,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "diffonly",
         aliases: &[],
-        desc: "List current differences and jump to a record",
+        desc: "Toggle differences only in both comparison panes",
     },
     CommandSpec {
         name: "diffdetail",
@@ -1366,12 +1366,22 @@ fn write_target_with_visual(
         return Err("Delimiter options apply to delimited text output".into());
     }
     let policy = check_write_target_policy(app, target, bang, cmd_name, true, true)?;
-    let save_gap = edit_save_gap(app, target, scope);
+    let include_meta = is_visual_range && app.visual_export_force_meta(scope);
+    let columns = if scope == ExportScope::AllVisible {
+        Some(app.view().col_order.as_slice())
+    } else if cmd_name == "saveas" && out_delim.is_some() {
+        selected_save_columns(app, scope, include_meta)
+    } else {
+        None
+    };
+    let full_checkpoint = columns.is_some_and(|cols| cols.len() == app.view().col_order.len())
+        && is_full_table_checkpoint(app, target);
+    let save_gap = edit_save_gap(app, target, columns, full_checkpoint);
+    let covers_edits = columns.is_some() && save_gap.is_none();
     if cmd_name == "wq" && let Some(gap) = &save_gap {
         return Err(gap.clone());
     }
     let destination = super::review::ExportTarget::new(app, target);
-    let full_checkpoint = is_full_table_checkpoint(app, target, scope);
     if destination.other_bed_result(app) && (cmd_name == "wq" || !bang) {
         return Err("That file belongs to a different BED result. Use :saveas new.tsv or :w! separately.".into());
     }
@@ -1390,7 +1400,7 @@ fn write_target_with_visual(
             crate::writer::MetadataWrite::None
         }
         ExportScope::RowRange(_, _) | ExportScope::RectBlock { .. }
-            if is_visual_range && app.visual_export_force_meta(scope) =>
+            if include_meta =>
         {
             crate::writer::MetadataWrite::ForceInclude
         }
@@ -1420,10 +1430,13 @@ fn write_target_with_visual(
     } else if destination.default && delimiter.is_some() {
         app.save_target_delimiter = out_delim;
     }
-    destination.finish(app, target, out_delim, full_checkpoint,
-        scope == ExportScope::AllVisible && save_gap.is_none());
+    destination.finish(app, target, out_delim, full_checkpoint, covers_edits);
     let sheet_note = report.xlsx_sheet.as_ref().map_or_else(String::new, |name| format!(" (sheet: {name})"));
-    let verb = if cmd_name == "saveas" && save_gap.is_none() { "Saved" } else { "Wrote" };
+    let verb = if cmd_name == "saveas" && covers_edits && !app.history.has_unsaved_changes_for_quit() {
+        "Saved"
+    } else {
+        "Wrote"
+    };
     let format_note = out_delim.map_or_else(String::new, |d| format!(" · Delimiter: {}", crate::table::delimiter_label(d)));
     let contents = match scope {
         ExportScope::Bookmarked => {
@@ -1472,12 +1485,28 @@ fn write_target_with_visual(
     })
 }
 
-/// Returns `true` only when the exported view represents the complete, lossless table
-/// suitable for rebasing the `:diffself` saved checkpoint.
-fn is_full_table_checkpoint(app: &App, target: &Path, scope: ExportScope) -> bool {
+/// A delimited :saveas of entire columns can cover edits just like :cut followed by
+/// :saveas. Keep the writer's actual selection and never add omitted file comments.
+fn selected_save_columns(app: &App, scope: ExportScope, include_meta: bool) -> Option<&[usize]> {
     let view = app.view();
-    scope == ExportScope::AllVisible
-        && !view.transposed
+    if view.transposed || app.table.bio_format() != crate::table::BioFormat::Standard
+        || (!include_meta && app.table.standard_metadata_records().len() != 0)
+    {
+        return None;
+    }
+    let last = view.row_indices.len().checked_sub(1)?;
+    match scope {
+        ExportScope::RowRange(0, end) if end == last => Some(&view.col_order),
+        ExportScope::RectBlock { r1: 0, r2, c1, c2 } if r2 == last => view.col_order.get(c1..=c2),
+        _ => None,
+    }
+}
+
+/// Returns `true` only when the entire view represents the complete, lossless table
+/// suitable for rebasing the `:diffself` saved checkpoint.
+fn is_full_table_checkpoint(app: &App, target: &Path) -> bool {
+    let view = app.view();
+    !view.transposed
         && !crate::writer::is_markdown_path(target)
         && !crate::excel::is_xlsx_path(target)
         && crate::table::detect_bio_format(target) == crate::table::BioFormat::Standard
@@ -1488,9 +1517,11 @@ fn is_full_table_checkpoint(app: &App, target: &Path, scope: ExportScope) -> boo
 }
 
 /// A full ordinary delimited view can represent all edited fields, including restored values.
-fn edit_save_gap(app: &App, target: &Path, scope: ExportScope) -> Option<String> {
+fn edit_save_gap(
+    app: &App, target: &Path, columns: Option<&[usize]>, full_checkpoint: bool,
+) -> Option<String> {
     if app.table.has_source_record_layout() && app.history.lost_structure_checkpoint()
-        && !is_full_table_checkpoint(app, target, scope)
+        && !full_checkpoint
     {
         return Some("Structure still unsaved · restore the full table and save as TSV or CSV".into());
     }
@@ -1521,11 +1552,11 @@ fn edit_save_gap(app: &App, target: &Path, scope: ExportScope) -> Option<String>
             "Edits still unsaved. Export an ordinary TSV or CSV view to save the edited fields".into()
         });
     }
-    if scope != ExportScope::AllVisible {
-        return Some("Range omits edits · write the full view to save all edits".into());
-    }
+    let Some(columns) = columns else {
+        return Some("Range export only · write the full view to save all edits".into());
+    };
     if app.view().row_indices.len() == app.table.num_rows()
-        && app.view().col_order.iter().copied().eq(0..app.table.num_cols())
+        && columns.iter().copied().eq(0..app.table.num_cols())
     {
         return None;
     }
@@ -1610,13 +1641,16 @@ fn edit_save_gap(app: &App, target: &Path, scope: ExportScope) -> Option<String>
             break;
         }
     }
-    for col in &app.view().col_order {
+    for col in columns {
         omitted_cols.remove(col);
     }
     let missing_rows = omitted_rows.len() + missing.iter().enumerate()
         .filter(|&(row, &changed)| changed && !omitted_rows.contains(&(start + row))).count();
     if missing_rows == 0 && omitted_cols.is_empty() {
         return None;
+    }
+    if !omitted_cols.is_empty() && columns.len() < app.view().col_order.len() {
+        return Some("Edits still unsaved · include all edited rows and columns in the selection".into());
     }
     let hint = match (missing_rows == 0, omitted_cols.is_empty()) {
         (false, false) => "show the edited rows and columns first",

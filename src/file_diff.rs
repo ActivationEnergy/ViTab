@@ -414,6 +414,13 @@ struct PairCells<'a> {
     right: Vec<Cow<'a, str>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordMatch {
+    Exact,
+    Similar(u32),
+    Different,
+}
+
 impl<'a> PairCells<'a> {
     fn equal_base(
         &mut self,
@@ -432,6 +439,40 @@ impl<'a> PairCells<'a> {
         pairs
             .iter()
             .all(|&(x, y)| field(&self.left, x) == field(&self.right, y))
+    }
+
+    // Give each field the same weight, irrespective of its length. Blank
+    // padding is not evidence of identity. Similarity only affects alignment.
+    fn compare_fields(&self, pairs: &[(usize, usize)]) -> RecordMatch {
+        if self.equal_fields(pairs) {
+            return RecordMatch::Exact;
+        }
+        let mut points = 0;
+        let mut fields = 0;
+        for &(x, y) in pairs {
+            let (a, b) = (field(&self.left, x), field(&self.right, y));
+            if a.is_empty() && b.is_empty() {
+                continue;
+            }
+            fields += 1;
+            if a == b {
+                points += 100;
+            } else if !a.is_empty() && !b.is_empty() {
+                // Linear in field length even for very long text. A separator
+                // change can leave most character positions unchanged.
+                let common = a.chars().zip(b.chars()).filter(|(a, b)| a == b).count();
+                points += 100 * common / a.chars().count().max(b.chars().count());
+            }
+        }
+        // At least half the content agrees. Prefer a strong correspondence
+        // over several borderline matches, such as a shared category alone.
+        const MIN_SIMILARITY: usize = 50;
+        let percent = points / fields;
+        if percent >= MIN_SIMILARITY {
+            RecordMatch::Similar((percent - MIN_SIMILARITY + 1) as u32)
+        } else {
+            RecordMatch::Different
+        }
     }
 
     fn equal(
@@ -530,7 +571,7 @@ fn table_alignment<'a>(
     left: &'a DataTable,
     right: &'a DataTable,
     pairs: &'a [(usize, usize)],
-) -> OrderedDiff<impl FnMut(usize, usize) -> bool + 'a> {
+) -> OrderedDiff<impl FnMut(usize, usize) -> RecordMatch + 'a> {
     ordered_records(
         TableRecords {
             table: left,
@@ -548,16 +589,26 @@ fn ordered_records<'a>(
     left: TableRecords<'a>,
     right: TableRecords<'a>,
     pairs: &'a [(usize, usize)],
-) -> OrderedDiff<impl FnMut(usize, usize) -> bool + 'a> {
+) -> OrderedDiff<impl FnMut(usize, usize) -> RecordMatch + 'a> {
     let mut fields = PairCells::default();
+    let mut last_left = None;
+    // Name matching may compare just a few columns but still decode wide rows.
+    let width = if pairs.is_empty() {
+        0
+    } else {
+        left.table.base_num_cols().max(right.table.base_num_cols())
+    };
     OrderedDiff::new(
         fingerprints(left, pairs.iter().map(|pair| pair.0)),
         fingerprints(right, pairs.iter().map(|pair| pair.1)),
-        pairs.len(),
+        width,
         move |a, b| {
-            left.fields(a, &mut fields.left);
+            if last_left != Some(a) {
+                left.fields(a, &mut fields.left);
+                last_left = Some(a);
+            }
             right.fields(b, &mut fields.right);
-            fields.equal_fields(pairs)
+            fields.compare_fields(pairs)
         },
     )
 }
@@ -580,7 +631,7 @@ fn metadata_changes(left: &[String], right: &[String]) -> Vec<DiffRow> {
             .collect()
     };
     OrderedDiff::new(fingerprints(left), fingerprints(right), 1, |a, b| {
-        left[a] == right[b]
+        if left[a] == right[b] { RecordMatch::Exact } else { RecordMatch::Different }
     })
     .align()
     .into_iter()
@@ -592,24 +643,24 @@ struct OrderedDiff<F> {
     left_hashes: Vec<Fingerprint>,
     right_hashes: Vec<Fingerprint>,
     compared_cols: usize,
-    same_values: F,
+    compare_values: F,
     budget: usize,
     byte_budget: usize,
     rows: Vec<DiffRow>,
 }
 
-impl<F: FnMut(usize, usize) -> bool> OrderedDiff<F> {
+impl<F: FnMut(usize, usize) -> RecordMatch> OrderedDiff<F> {
     fn new(
         left_hashes: Vec<Fingerprint>,
         right_hashes: Vec<Fingerprint>,
         compared_cols: usize,
-        same_values: F,
+        compare_values: F,
     ) -> Self {
         Self {
             left_hashes,
             right_hashes,
             compared_cols,
-            same_values,
+            compare_values,
             budget: 1_000_000,
             byte_budget: 64 * 1024 * 1024,
             rows: Vec::new(),
@@ -619,7 +670,7 @@ impl<F: FnMut(usize, usize) -> bool> OrderedDiff<F> {
     fn equal(&mut self, a: usize, b: usize) -> bool {
         self.compared_cols != 0
             && self.left_hashes[a].hash == self.right_hashes[b].hash
-            && (self.same_values)(a, b)
+            && (self.compare_values)(a, b) == RecordMatch::Exact
     }
 
     fn align(mut self) -> Vec<DiffRow> {
@@ -712,20 +763,8 @@ impl<F: FnMut(usize, usize) -> bool> OrderedDiff<F> {
         let work = m
             .saturating_mul(n)
             .saturating_mul(self.compared_cols.max(1));
-        if m == 1 && n == 1 && self.compared_cols != 0 {
-            if self.equal(a.start, b.start) {
-                self.matched(a.start, b.start);
-            } else {
-                self.rows.push(DiffRow {
-                    left: Some(a.start),
-                    right: Some(b.start),
-                    kind: DiffKind::Changed,
-                });
-            }
-            return;
-        }
-        if m == 0 || n == 0 || work > self.budget || self.compared_cols == 0 {
-            self.unmatched(a, b);
+        if m == 0 || n == 0 || (m == 1 && n == 1) || work > self.budget || self.compared_cols == 0 {
+            self.append_gap(a, b);
             return;
         }
         let bytes = |rows: &[Fingerprint]| {
@@ -736,55 +775,70 @@ impl<F: FnMut(usize, usize) -> bool> OrderedDiff<F> {
             .saturating_mul(n)
             .saturating_add(bytes(&self.right_hashes[b.clone()]).saturating_mul(m));
         if decode_work > self.byte_budget {
-            self.unmatched(a, b);
+            self.append_gap(a, b);
             return;
         }
         self.budget -= work;
         self.byte_budget -= decode_work;
-        let stride = n + 1;
-        let mut lcs = vec![0u32; (m + 1) * stride];
+        // Maximize exact matches first, then similarity, preserving source
+        // order. Only one row of scores and one decision per pair are needed.
+        let mut best = vec![(0u32, 0u32); n + 1];
+        let mut steps = vec![DiffKind::Removed; m * n];
         for x in (0..m).rev() {
+            let mut diagonal = (0, 0);
             for y in (0..n).rev() {
-                let i = x * stride + y;
-                lcs[i] = if self.equal(a.start + x, b.start + y) {
-                    1 + lcs[i + stride + 1]
+                let below = best[y];
+                let (mut score, mut step) = if below >= best[y + 1] {
+                    (below, DiffKind::Removed)
                 } else {
-                    lcs[i + stride].max(lcs[i + 1])
+                    (best[y + 1], DiffKind::Added)
                 };
+                let candidate = match (self.compare_values)(a.start + x, b.start + y) {
+                    RecordMatch::Exact => Some(((diagonal.0 + 1, diagonal.1), DiffKind::Equal)),
+                    RecordMatch::Similar(weight) => Some(((diagonal.0, diagonal.1 + weight), DiffKind::Changed)),
+                    RecordMatch::Different => None,
+                };
+                if let Some((paired, kind)) = candidate && paired >= score {
+                    score = paired;
+                    step = kind;
+                }
+                steps[x * n + y] = step;
+                best[y] = score;
+                diagonal = below;
             }
         }
         let (mut x, mut y) = (0, 0);
         let (mut start_a, mut start_b) = (a.start, b.start);
         while x < m && y < n {
-            if self.equal(a.start + x, b.start + y) {
-                self.append_gap(start_a..a.start + x, start_b..b.start + y);
-                self.matched(a.start + x, b.start + y);
-                x += 1;
-                y += 1;
-                start_a = a.start + x;
-                start_b = b.start + y;
-            } else if lcs[(x + 1) * stride + y] >= lcs[x * stride + y + 1] {
-                x += 1;
-            } else {
-                y += 1;
+            match steps[x * n + y] {
+                DiffKind::Removed => x += 1,
+                DiffKind::Added => y += 1,
+                kind => {
+                    self.append_gap(start_a..a.start + x, start_b..b.start + y);
+                    self.rows.push(DiffRow { left: Some(a.start + x), right: Some(b.start + y), kind });
+                    x += 1;
+                    y += 1;
+                    start_a = a.start + x;
+                    start_b = b.start + y;
+                }
             }
         }
         self.append_gap(start_a..a.end, start_b..b.end);
     }
 
-    fn append_gap(&mut self, a: std::ops::Range<usize>, b: std::ops::Range<usize>) {
-        if a.len() == 1 && b.len() == 1 && self.compared_cols != 0 {
-            self.rows.push(DiffRow {
-                left: Some(a.start),
-                right: Some(b.start),
-                kind: DiffKind::Changed,
-            });
-        } else {
-            self.unmatched(a, b);
+    // Like vimdiff, align replacements in order within a hunk. Check equality
+    // even on the linear fallback, where repeated matches may have escaped LCS.
+    fn append_gap(&mut self, mut a: std::ops::Range<usize>, mut b: std::ops::Range<usize>) {
+        if self.compared_cols != 0 {
+            while !a.is_empty() && !b.is_empty() {
+                let kind = if self.equal(a.start, b.start) {
+                    DiffKind::Equal
+                } else {
+                    DiffKind::Changed
+                };
+                self.rows.push(DiffRow { left: a.next(), right: b.next(), kind });
+            }
         }
-    }
-
-    fn unmatched(&mut self, a: std::ops::Range<usize>, b: std::ops::Range<usize>) {
         let left_kind = if b.is_empty() {
             DiffKind::Removed
         } else {
@@ -1280,6 +1334,77 @@ mod tests {
         assert_eq!(records[0]["comparison"], "## source=b");
         assert!(records[1]["base_line"].is_null());
         assert_eq!(records[1]["comparison_line"], 3);
+    }
+
+    #[test]
+    fn similar_rows_align_across_insertions_and_deletions_inside_a_changed_block() {
+        let left = table("id\tgroup\tregion\tdate\nP1\ta\teast\t2026/12/10\nP2\tb\twest\t2026/12/14\nP3\tc\tsouth\t2026/12/15\n");
+        let right = table("id\tgroup\tregion\tdate\nP1\ta\teast\t2026-12-10\nP9\tx\tnorth\t2026-12-19\nP2\tb\twest\t2026-12-14\nP3\tc\tsouth\t2026-12-15\n");
+        for (a, b, extra) in [(&left, &right, DiffKind::Added), (&right, &left, DiffKind::Removed)] {
+            let diff = compare(a, b, &DiffOptions::default()).unwrap();
+            assert_eq!(diff.rows.len(), 4);
+            assert_eq!(diff.rows[1].kind, extra);
+            let mut output = Vec::new();
+            write_report(&mut output, &diff, a, b).unwrap();
+            let changes: Vec<serde_json::Value> = std::str::from_utf8(&output).unwrap()
+                .lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+            for i in [0, 2, 3] {
+                let entry = &changes[i];
+                assert_eq!(entry["kind"], "changed");
+                assert_eq!(entry["cells"].as_array().unwrap().len(), 1);
+                assert_eq!(entry["cells"][0]["column"], "date");
+            }
+        }
+    }
+
+    #[test]
+    fn similar_rows_preserve_order_with_equal_length_shifts_and_repeated_empty_fields() {
+        let left = table("id\tvalue\tpad\tpad\nA\told\t\t\nB\told\t\t\nC\told\t\t\n");
+        let right = table("id\tvalue\tpad\tpad\nB\tnew\t\t\nC\tnew\t\t\nX\tnew\t\t\n");
+        let diff = compare(&left, &right, &DiffOptions::default()).unwrap();
+        let pairs: Vec<_> = diff.rows.iter().map(|r| (r.left, r.right)).collect();
+        assert_eq!(pairs, [(Some(0), None), (Some(1), Some(0)), (Some(2), Some(1)), (None, Some(2))]);
+    }
+
+    #[test]
+    fn ordered_replacements_pair_from_the_start_of_each_gap_and_keep_surplus_rows() {
+        let left = table("id\tvalue\nA\told\nB\told\nC\told\nK\tsame\nD\told\n");
+        let right = table("id\tvalue\nX\tnew\nY\tnew\nK\tsame\nZ\tnew\nW\tnew\n");
+        let diff = compare(&left, &right, &DiffOptions::default()).unwrap();
+        use DiffKind::*;
+        let pairs: Vec<_> = diff.rows.iter().map(|r| (r.left, r.right, r.kind)).collect();
+        assert_eq!(pairs, [
+            (Some(0), Some(0), Changed),
+            (Some(1), Some(1), Changed),
+            (Some(2), None, Removed),
+            (Some(3), Some(2), Equal),
+            (Some(4), Some(3), Changed),
+            (None, Some(4), Added),
+        ]);
+    }
+
+    #[test]
+    fn changed_dates_match_by_content_even_without_an_unchanged_field() {
+        let left = table("date\n2026/12/16\n2026/12/20\n");
+        let right = table("date\n2026-12-16\nother\n2026-12-20\n");
+        let diff = compare(&left, &right, &DiffOptions::default()).unwrap();
+        assert_eq!(diff.rows[1].kind, DiffKind::Added);
+        assert_eq!(diff.rows[2].kind, DiffKind::Changed);
+        assert_eq!((diff.rows[2].left, diff.rows[2].right), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn ordered_fallback_rechecks_repeated_rows_when_alignment_exceeds_budget() {
+        let left = table("id\nA\nK\nK\nB\n");
+        let right = table("id\nC\nK\nK\nD\n");
+        for (work, bytes) in [(0, usize::MAX), (usize::MAX, 0)] {
+            let mut diff = table_alignment(&left, &right, &[(0, 0)]);
+            diff.budget = work;
+            diff.byte_budget = bytes;
+            let rows = diff.align();
+            assert_eq!(rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
+                [DiffKind::Changed, DiffKind::Equal, DiffKind::Equal, DiffKind::Changed]);
+        }
     }
 
     #[test]

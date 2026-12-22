@@ -3607,6 +3607,7 @@ struct CutUndoSnapshot {
     cut_register: Vec<CutColumnItem>,
     chips: Vec<usize>,
     chip_cursor: usize,
+    candidate: Option<usize>,
     cursor: usize,
     checklist_dirty: bool,
 }
@@ -3665,6 +3666,8 @@ pub struct CutModalState {
     pub chips: Vec<usize>,
     pub chip_cursor: usize,
     pub chip_query: String,
+    /// Tab has selected the query text. Keep filtering until the next edit.
+    pub(super) query_selected: bool,
     pub chip_candidates: Vec<AutocompleteItem>,
     pub chip_selected: usize,
     pub items: Vec<CutColumnItem>,
@@ -3793,7 +3796,7 @@ impl CutModalState {
 
     /// Computes Fish-style dimmed inline ghost completion `(full_query, suffix)` for ChipPicker input.
     pub fn chip_ghost(&self) -> Option<(String, String)> {
-        if self.chip_query.is_empty() {
+        if self.chip_query.is_empty() || self.query_selected {
             return None;
         }
         let trimmed = self.chip_query.trim();
@@ -3829,6 +3832,9 @@ impl CutModalState {
     }
 
     fn refresh_chip_candidates(&mut self, app: &App) {
+        if self.chip_query.is_empty() {
+            self.query_selected = false;
+        }
         let trimmed = self.chip_query.trim();
         let query_for_cols = if looks_like_explicit_cut_spec_for_items(trimmed, &self.items) {
             let (_, _, body) = ex::split_cut_flags_prefix(trimmed);
@@ -3871,6 +3877,39 @@ impl CutModalState {
             .min(self.chip_candidates.len().saturating_sub(1));
     }
 
+    fn pick_candidate(&mut self, app: &App, toggle: bool) {
+        let Some(phys) = self.chip_candidates.get(self.chip_selected).map(|c| c.phys_col) else {
+            return;
+        };
+        if let Some(index) = self.chips.iter().position(|&col| col == phys) {
+            if toggle {
+                self.push_undo();
+                self.chips.remove(index);
+                if self.chip_cursor > index {
+                    self.chip_cursor -= 1;
+                }
+            }
+        } else {
+            self.push_undo();
+            let slot = self.chip_cursor.min(self.chips.len());
+            self.chips.insert(slot, phys);
+            self.chip_cursor = slot + 1;
+        }
+        if self.chip_query.is_empty() {
+            // With no filter the list follows the order of the chips.
+            self.refresh_chip_candidates(app);
+        } else if !toggle {
+            self.query_selected = true;
+            let picked: std::collections::HashSet<_> = self.chips.iter().copied().collect();
+            let len = self.chip_candidates.len();
+            if let Some(next) = (1..len).map(|n| (self.chip_selected + n) % len)
+                .find(|&i| !picked.contains(&self.chip_candidates[i].phys_col))
+            {
+                self.chip_selected = next;
+            }
+        }
+    }
+
     fn push_undo(&mut self) {
         const MAX_UNDO: usize = 50;
         if self.undo_stack.len() >= MAX_UNDO {
@@ -3882,6 +3921,7 @@ impl CutModalState {
             cut_register: self.cut_register.clone(),
             chips: self.chips.clone(),
             chip_cursor: self.chip_cursor,
+            candidate: self.chip_candidates.get(self.chip_selected).map(|c| c.phys_col),
             cursor: self.cursor,
             checklist_dirty: self.checklist_dirty,
         });
@@ -3939,6 +3979,11 @@ impl CutModalState {
             }
         }
         self.refresh_chip_candidates(app);
+        if self.query_selected && snap.from_mode == CutModalMode::ChipPicker
+            && let Some(phys) = snap.candidate
+        {
+            self.chip_selected = self.chip_candidates.iter().position(|c| c.phys_col == phys).unwrap_or(0);
+        }
         self.status_msg = Some("Undid column change".to_string());
         true
     }
@@ -4185,6 +4230,7 @@ pub(crate) fn handle_cut_modal_key(app: &mut App, key: KeyEvent) -> AppAction {
                         cut_register: mv.pre_move_cut_register,
                         chips: mv.pre_move_chips,
                         chip_cursor: mv.pre_move_chip_cursor,
+                        candidate: None,
                         cursor: mv.pre_move_cursor,
                         checklist_dirty: mv.pre_move_checklist_dirty,
                     });
@@ -4816,6 +4862,31 @@ fn handle_cut_chip_picker(app: &mut App, cut: &mut CutModalState, key: KeyEvent)
     let plain = no_ctrl_alt(key);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
+    if cut.query_selected {
+        match key.code {
+            KeyCode::Right if plain && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                cut.query_selected = false;
+                return false;
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                cut.chip_query.clear();
+                cut.refresh_chip_candidates(app);
+                return false;
+            }
+            KeyCode::Left | KeyCode::Right if plain => {
+                // Keep chip movement and reordering available immediately after Tab.
+                cut.chip_query.clear();
+                cut.refresh_chip_candidates(app);
+            }
+            _ if super::is_delete_prev_word_key(key) => {
+                cut.chip_query.clear();
+                cut.refresh_chip_candidates(app);
+                return false;
+            }
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Esc => true,
         KeyCode::Down => {
@@ -4886,27 +4957,8 @@ fn handle_cut_chip_picker(app: &mut App, cut: &mut CutModalState, key: KeyEvent)
                         format!("{lead_ws}{f_prefix}{list_prefix}{seg_ws}{seg_prefix}{name}");
                 }
                 cut.refresh_chip_candidates(app);
-            } else if let Some(cand) = cut.chip_candidates.get(cut.chip_selected) {
-                let phys_col = cand.phys_col;
-                match cut.chips.iter().position(|&c| c == phys_col) {
-                    Some(pos) if trimmed.is_empty() => {
-                        cut.push_undo();
-                        cut.chips.remove(pos);
-                        if cut.chip_cursor > pos {
-                            cut.chip_cursor = cut.chip_cursor.saturating_sub(1);
-                        }
-                        cut.chip_cursor = cut.chip_cursor.min(cut.chips.len());
-                    }
-                    Some(_) => {}
-                    None => {
-                        cut.push_undo();
-                        let insert_at = cut.chip_cursor.min(cut.chips.len());
-                        cut.chips.insert(insert_at, phys_col);
-                        cut.chip_cursor = insert_at + 1;
-                    }
-                }
-                cut.chip_query.clear();
-                cut.refresh_chip_candidates(app);
+            } else {
+                cut.pick_candidate(app, cut.chip_query.is_empty());
             }
             false
         }
@@ -5053,27 +5105,13 @@ fn handle_cut_chip_picker(app: &mut App, cut: &mut CutModalState, key: KeyEvent)
             cut.pop_undo(app);
             false
         }
-        KeyCode::Char(' ') if plain && cut.chip_query.is_empty() => {
-            if let Some(cand) = cut.chip_candidates.get(cut.chip_selected) {
-                let phys_col = cand.phys_col;
-                cut.push_undo();
-                if let Some(pos) = cut.chips.iter().position(|&c| c == phys_col) {
-                    cut.chips.remove(pos);
-                    if cut.chip_cursor > pos {
-                        cut.chip_cursor = cut.chip_cursor.saturating_sub(1);
-                    }
-                    cut.chip_cursor = cut.chip_cursor.min(cut.chips.len());
-                } else {
-                    let insert_at = cut.chip_cursor.min(cut.chips.len());
-                    cut.chips.insert(insert_at, phys_col);
-                    cut.chip_cursor = insert_at + 1;
-                }
-                cut.refresh_chip_candidates(app);
-            }
+        KeyCode::Char(' ') if plain && (cut.chip_query.is_empty() || cut.query_selected) => {
+            cut.pick_candidate(app, true);
             false
         }
         KeyCode::Enter if plain => {
-            let trimmed = cut.chip_query.trim();
+            // The next candidate is highlighted for another Tab, not implicitly picked.
+            let trimmed = if cut.query_selected { "" } else { cut.chip_query.trim() };
             let looks_like_explicit_spec =
                 looks_like_explicit_cut_spec_for_items(trimmed, &cut.items);
             if !trimmed.is_empty()
@@ -5117,6 +5155,11 @@ fn handle_cut_chip_picker(app: &mut App, cut: &mut CutModalState, key: KeyEvent)
             }
         }
         KeyCode::Char(c) if plain => {
+            if cut.query_selected {
+                cut.chip_query.clear();
+                cut.query_selected = false;
+            }
+            cut.chip_selected = 0;
             cut.chip_query.push(c);
             cut.refresh_chip_candidates(app);
             false
@@ -7409,6 +7452,51 @@ mod tests {
     }
 
     #[test]
+    fn cut_tab_keeps_matches_and_applies_only_explicit_picks() {
+        let source = b"id\tReceived_date\tBloodcoll_date\tReported_date\nA\t1\t2\t3\n";
+        for (keys, want) in [
+            (vec![tab()], vec![1]),
+            (vec![tab(), KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), tab()], vec![1, 2]),
+            (vec![tab(), tab(), tab(), tab()], vec![1, 3, 2]),
+            (vec![tab(), key(' ')], vec![1, 3]),
+            (vec![tab(), tab(), ctrl('z')], vec![1]),
+            (vec![tab(), key('i'), key('d'), tab()], vec![1, 0]),
+        ] {
+            let mut app = App::new(make_table(source), None, None);
+            app.handle_key(key('C'));
+            app.handle_key(ctrl('u'));
+            for ch in "date".chars() { app.handle_key(key(ch)); }
+            for event in keys { app.handle_key(event); }
+            app.handle_key(enter());
+            assert_eq!(app.view().col_order, want);
+            app.handle_key(key('u'));
+            assert_eq!(app.view().col_order, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn cut_retained_query_allows_editing_undo_and_paste() {
+        let mut app = App::new(make_table(b"sample id\tsample type\tgene\nA\tB\tC\n"), None, None);
+        app.handle_key(key('C'));
+        app.handle_key(ctrl('u'));
+        for ch in "sample".chars() { app.handle_key(key(ch)); }
+        app.handle_key(tab());
+        app.handle_key(tab());
+        app.handle_key(ctrl('z'));
+        assert!(matches!(&app.mode, Mode::CutModal(cut) if cut.chip_query == "sample"
+            && cut.chip_candidates[cut.chip_selected].phys_col == 1 && cut.chips == [0]));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        for ch in " type".chars() { app.handle_key(key(ch)); }
+        assert!(matches!(&app.mode, Mode::CutModal(cut) if cut.chip_query == "sample type"));
+        app.handle_key(tab());
+        app.paste_input("  gene");
+        assert!(matches!(&app.mode, Mode::CutModal(cut) if cut.chip_query == "gene" && cut.chips == [0, 1]));
+        app.handle_key(tab());
+        app.handle_key(esc());
+        assert!(matches!(&app.mode, Mode::CutModal(cut) if cut.chip_query.is_empty() && cut.chips == [0, 1, 2]));
+    }
+
+    #[test]
     fn cut_modal_repeated_typed_selection_keeps_the_existing_chip() {
         let table = make_table(b"chrom\tpos\tgene\n1\t100\tMTOR\n");
         let mut app = App::new(table, None, None);
@@ -7422,7 +7510,7 @@ mod tests {
             app.handle_key(tab());
         }
         assert!(matches!(app.mode, Mode::CutModal(ref cut)
-            if cut.chips == [2, 1] && cut.chip_cursor == 2 && cut.chip_query.is_empty()));
+            if cut.chips == [2, 1] && cut.chip_cursor == 2 && cut.chip_query == "gene"));
 
         app.handle_key(ctrl('z'));
         assert!(matches!(app.mode, Mode::CutModal(ref cut) if cut.chips == [2]));
@@ -7464,14 +7552,14 @@ mod tests {
             }
             _ => panic!("expected CutModal"),
         }
-        // Tab confirms maf (phys 3), clears query, refreshes all 5 candidates
+        // Tab adds maf and advances within the same filtered candidates.
         app.handle_key(tab());
         match app.mode {
             Mode::CutModal(ref cut) => {
                 assert_eq!(cut.chips, vec![3]);
                 assert_eq!(cut.chip_cursor, 1);
-                assert!(cut.chip_query.is_empty());
-                assert_eq!(cut.chip_candidates.len(), 5);
+                assert_eq!(cut.chip_query, "ma");
+                assert_eq!(cut.chip_candidates[cut.chip_selected].phys_col, 4);
             }
             _ => panic!("expected CutModal"),
         }

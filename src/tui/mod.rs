@@ -2551,7 +2551,7 @@ impl App {
             Mode::CutModal(state) => {
                 if state.mode == CutModalMode::ChipPicker && !state.editing_spec {
                     // A leading Space toggles the selected chip in keyboard mode.
-                    if state.chip_query.is_empty() {
+                    if state.chip_query.is_empty() || state.query_selected {
                         text.drain(..text.len() - text.trim_start().len());
                     }
                     true
@@ -6917,9 +6917,7 @@ impl App {
         let phys_row = self.view().row_indices[target_idx];
         detail.row_idx = target_idx;
         detail.phys_row = phys_row;
-        detail.row_role_control = self.offers_row_roles().then(|| {
-            row_roles::RowRoleControl::new(row_roles::RowRole::Data)
-        });
+        detail.row_role_control = self.data_row_role_control(phys_row);
         detail.fields = self.build_row_detail_fields(phys_row);
 
         let rows = detail.display_rows();
@@ -7789,9 +7787,7 @@ impl App {
             self.cursor.0
         };
         let mut detail = RowDetailState {
-            row_role_control: self.offers_row_roles().then(|| {
-                row_roles::RowRoleControl::new(row_roles::RowRole::Data)
-            }),
+            row_role_control: self.data_row_role_control(phys_row),
             row_idx,
             phys_row,
             fields,
@@ -10601,6 +10597,60 @@ mod tests {
     }
 
     #[test]
+    fn first_data_row_replaces_a_deleted_header_without_reviving_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for prefix in ["", "## report\n\n"] {
+            let body = "Study_ID\tLabel\nA\talpha\nB\tbeta\n";
+            let raw = format!("{prefix}No of Samples = 2\t\n{body}");
+            let mut app = App::new(make_table(raw.as_bytes()), None, None);
+            send_keys(&mut app, "kdd\n");
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+            term.draw(|frame| render::draw(frame, &app)).unwrap();
+            let screen = term.backend().to_string();
+            assert!(screen.contains("Use as header"), "{screen}");
+            send_keys(&mut app, "]"); // Moving off the first record must disarm the shortcut.
+            assert!(matches!(&app.mode, Mode::RowDetail(d) if d.row_role_control.is_none()));
+            send_keys(&mut app, "[\t\n");
+            assert_eq!(app.table_focus, TableFocus::Header);
+            assert_eq!(app.table.col_name(0), Some("Study_ID"));
+            assert_eq!(app.table.num_rows(), 2);
+            assert_eq!(app.table.cell(0, 0), "A");
+            assert!(ex::execute_ex_command(&mut app, "q").is_err());
+
+            send_keys(&mut app, "u");
+            assert!(app.table.headers().is_none());
+            assert_eq!(app.table.cell(0, 0), "Study_ID");
+            send_keys(&mut app, "u");
+            assert_eq!(app.table.col_name(0), Some("No of Samples = 2"));
+            app.handle_key(ctrl('r'));
+            app.handle_key(ctrl('r'));
+            let saved = dir.path().join(format!("copy-{}.tsv", prefix.len()));
+            ex::execute_ex_command(&mut app, &format!("saveas {}", saved.display())).unwrap();
+            assert_eq!(std::fs::read_to_string(saved).unwrap(), format!("{prefix}{body}"));
+            assert_eq!(ex::execute_ex_command(&mut app, "q").unwrap(), AppAction::Quit);
+        }
+    }
+
+    #[test]
+    fn replacing_a_deleted_header_keeps_metadata_edits_and_protects_modified_data() {
+        let mut app = App::new(make_table(b"## old\nnotes\tid\nid\tlabel\nA\talpha\n"), None, None);
+        app.apply_meta_lines_change(vec!["## updated".into()], "edit metadata".into()).unwrap();
+        send_keys(&mut app, "kddcwnew\x1b\n\t\n");
+        assert!(matches!(&app.mode, Mode::RowDetail(d) if d.status_msg.as_deref()
+            .is_some_and(|message| message.contains("edited cells"))));
+        assert!(app.table.headers().is_none());
+        assert_eq!(app.table.cell(0, 0), "new");
+        send_keys(&mut app, "\x1bu\n\t\n");
+        assert_eq!(app.table.col_name(0), Some("id"));
+        assert_eq!(app.table.meta_lines(), ["## updated"]);
+        app.insert_editor_row(1, 0, "B".into()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("copy.tsv");
+        ex::execute_ex_command(&mut app, &format!("saveas {}", saved.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "## updated\nid\tlabel\nA\talpha\nB\t\n");
+    }
+
+    #[test]
     fn misdetected_header_can_become_metadata_then_the_real_header_can_be_selected() {
         let mut app = App::new(
             make_table(b"No of Samples = 239\t\nStudy_ID\tLabel\nC2321014\tvalue\n"),
@@ -11077,6 +11127,32 @@ mod tests {
         assert!(app.count_buf().is_empty());
         send_keys(&mut app, "dd");
         assert_eq!(app.view().row_indices.as_ref(), &[1, 2]);
+    }
+
+    #[test]
+    fn saveas_of_three_selected_columns_allows_quit_only_when_edits_are_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, input, keys, saved) in [
+            ("all", "a\tb\tc\n1\t2\t3\n4\t5\t6\n", "cwX\x1b", true),
+            ("subset", "id\ta\tb\tc\nA\t1\t2\t3\nB\t4\t5\t6\n", "lcwX\x1b", true),
+            ("outside", "id\ta\tb\tc\nA\t1\t2\t3\nB\t4\t5\t6\n", "cwZ\x1blcwX\x1b", false),
+            ("comments", "## note\na\tb\tc\n1\t2\t3\n4\t5\t6\n", "cwX\x1b", false),
+        ] {
+            let path = dir.path().join(format!("{case}.tsv"));
+            let mut app = App::new(make_table(input.as_bytes()), None, None);
+            send_keys(&mut app, keys);
+            send_keys(&mut app, &format!("\x16ll:saveas {}\n", path.display()));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\tb\tc\nX\t2\t3\n4\t5\t6\n");
+            let quit = ex::execute_ex_command(&mut app, "q");
+            assert_eq!(quit == Ok(AppAction::Quit), saved, "{case}: {quit:?} {:?}", app.status_msg);
+            assert_eq!(app.review_saved_path.is_some(), case == "all");
+            if saved {
+                send_keys(&mut app, "cwY\x1b");
+                assert!(ex::execute_ex_command(&mut app, "q").is_err());
+                send_keys(&mut app, "u");
+                assert_eq!(ex::execute_ex_command(&mut app, "q").unwrap(), AppAction::Quit);
+            }
+        }
     }
 
     #[test]

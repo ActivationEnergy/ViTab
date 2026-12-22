@@ -872,6 +872,23 @@ mod tests {
     }
 
     #[test]
+    fn cut_multi_highlights_query_and_keeps_search_matches_visible() {
+        let mut app = App::new(make_table(b"id\tdate_a\tdate_b\nA\t1\t2\n"), None, None);
+        app.handle_key(key('C'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for c in "date".chars() { app.handle_key(key(c)); }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let screen = render_to_string(&app, 100, 22);
+        for text in ["[MULTI]", "[date_a]", "│ date", "> [ ]", "date_b", "Space:toggle"] {
+            assert!(screen.contains(text), "{text}: {screen}");
+        }
+        assert!(!screen.contains("date█"), "{screen}");
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let screen = render_to_string(&app, 100, 22);
+        assert!(screen.contains("[INPUT]") && screen.contains("date█"), "{screen}");
+    }
+
+    #[test]
     fn renders_cut_chip_picker_filter_preview_and_row_compare_modals() {
         let t = make_table(
             b"chrom\tgene\tmaf\n\

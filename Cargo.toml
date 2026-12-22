@@ -1,6 +1,6 @@
 [package]
 name = "vitab"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 build = "src/build.rs"
 description = "Vim-native interactive TUI & headless CLI tabular explorer for TSV/CSV/GFF/VCF/Excel"
@@ -28,6 +28,7 @@ include = [
     "/examples/demos/demos.css",
     "/examples/demos/demos.js",
     "/examples/demos/detail-compare.cast",
+    "/examples/demos/diffonly.cast",
     "/examples/demos/index.html",
     "/examples/demos/select-filter.cast",
     "/examples/demos/summary-drill.cast",

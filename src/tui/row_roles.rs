@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{App, Mode, TableFocus, resolve_col_ref_to_phys, theme::Theme};
 use crate::{
     expr::{ColRef, rebind_filter_columns, unique_col_name},
-    table::BioFormat,
+    table::FrontMatterOverride,
 };
 
 /// Keep the consequence visible when neither count fits in a narrow pane.
@@ -50,28 +50,24 @@ impl RowRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RowRoleControl {
-    current: RowRole,
+    options: &'static [RowRole],
     selected: Option<usize>,
 }
 
 impl RowRoleControl {
     pub(super) fn new(current: RowRole) -> Self {
         Self {
-            current,
+            options: match current {
+                RowRole::Metadata => &[RowRole::Header, RowRole::Data],
+                RowRole::Header => &[RowRole::Data, RowRole::Metadata],
+                RowRole::Data => &[RowRole::Header, RowRole::Metadata],
+            },
             selected: None,
         }
     }
 
     pub(super) fn clear_focus(&mut self) {
         self.selected = None;
-    }
-
-    fn options(self) -> [RowRole; 2] {
-        match self.current {
-            RowRole::Metadata => [RowRole::Header, RowRole::Data],
-            RowRole::Header => [RowRole::Data, RowRole::Metadata],
-            RowRole::Data => [RowRole::Header, RowRole::Metadata],
-        }
     }
 
     pub(super) fn handle_record(
@@ -86,7 +82,7 @@ impl RowRoleControl {
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
             && let Some(index) = self.selected
         {
-            *status = match app.role_metadata_count(record, self.options()[index]) {
+            *status = match app.role_metadata_count(record, self.options[index]) {
                 Ok(count) => app.metadata_preview(count),
                 Err(message) => Some(message),
             };
@@ -94,7 +90,7 @@ impl RowRoleControl {
         handled
     }
 
-    /// Tab moves from the content through the two actions and back to the content.
+    /// Tab moves from the content through the available actions and back.
     pub(super) fn handle(
         &mut self,
         key: KeyEvent,
@@ -103,20 +99,15 @@ impl RowRoleControl {
     ) -> Option<bool> {
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                let [first, second] = if key.code == KeyCode::BackTab
-                    || key.modifiers.contains(KeyModifiers::SHIFT)
-                {
-                    [1, 0]
+                let backwards = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+                self.selected = if backwards {
+                    self.selected.unwrap_or(self.options.len()).checked_sub(1)
                 } else {
-                    [0, 1]
-                };
-                self.selected = match self.selected {
-                    None => Some(first),
-                    Some(index) if index == first => Some(second),
-                    Some(_) => None,
+                    let next = self.selected.map_or(0, |i| i + 1);
+                    (next < self.options.len()).then_some(next)
                 };
             }
-            KeyCode::Enter => match apply(self.options()[self.selected?]) {
+            KeyCode::Enter => match apply(self.options[self.selected?]) {
                 Ok(()) => return Some(true),
                 Err(err) => *status = Some(err),
             },
@@ -129,17 +120,9 @@ impl RowRoleControl {
     }
 
     pub(super) fn lines(self, theme: Theme, width: u16, search_active: bool) -> [Line<'static>; 2] {
-        let options = self.options();
-        let names = options.map(RowRole::name);
         let width = usize::from(width);
-        let full = width >= names.iter().map(|name| name.len() + 9).sum::<usize>() + 2;
-        let spans = names.map(|name| {
-            if full {
-                format!("[Use as {name}]")
-            } else {
-                format!("[{name}]")
-            }
-        });
+        let full = width >= self.options.iter().map(|role| role.name().len() + 9).sum::<usize>()
+            + 2 * self.options.len().saturating_sub(1);
         let style = |index| {
             if search_active {
                 Style::default().fg(theme.fg_muted)
@@ -151,12 +134,15 @@ impl RowRoleControl {
                 Style::default().fg(theme.accent_cyan)
             }
         };
-        let [first, second] = spans;
-        let mut choices = vec![
-            Span::styled(first, style(0)),
-            Span::raw("  "),
-            Span::styled(second, style(1)),
-        ];
+        let mut choices = Vec::new();
+        for (index, role) in self.options.iter().enumerate() {
+            if index > 0 {
+                choices.push(Span::raw("  "));
+            }
+            let name = role.name();
+            let label = if full { format!("[Use as {name}]") } else { format!("[{name}]") };
+            choices.push(Span::styled(label, style(index)));
+        }
         let hint = "  Enter: apply · Tab: next";
         if !search_active
             && self.selected.is_some()
@@ -166,10 +152,12 @@ impl RowRoleControl {
         }
         let detail = if search_active {
             ""
+        } else if self.options.len() == 1 && self.selected.is_some() {
+            "Use this row as header. Keep the old header deleted."
         } else {
             self.selected
                 .map_or("Tab: choose a role · Enter: apply", |i| {
-                    options[i].detail()
+                    self.options[i].detail()
                 })
         };
         [Line::from(choices), Line::raw(detail)]
@@ -178,10 +166,26 @@ impl RowRoleControl {
 
 impl App {
     pub(super) fn offers_row_roles(&self) -> bool {
-        matches!(self.table.bio_format(), BioFormat::Standard)
-            && self.table.has_source_record_layout()
+        self.table.has_source_record_layout()
             && !self.table.has_edited_front_matter()
             && !self.view().transposed
+    }
+
+    fn can_replace_deleted_header(&self, record: usize) -> bool {
+        self.table.has_source_record_layout()
+            && !self.view().transposed
+            && record == self.table.row_layout().data_start
+            && self.table.front_matter().is_some_and(|fm| fm.headers == Some(None))
+    }
+
+    pub(super) fn data_row_role_control(&self, row: u32) -> Option<RowRoleControl> {
+        if self.offers_row_roles() {
+            Some(RowRoleControl::new(RowRole::Data))
+        } else if self.can_replace_deleted_header(self.table.row_layout().data_start + row as usize) {
+            Some(RowRoleControl { options: &[RowRole::Header], selected: None })
+        } else {
+            None
+        }
     }
 
     pub(super) fn refresh_file_metadata(&mut self) {
@@ -195,7 +199,7 @@ impl App {
         if self.view().marked_parent.is_some() {
             return Err("Return from marked rows with q before changing the header".into());
         }
-        if !self.offers_row_roles() {
+        if !(self.offers_row_roles() || role == RowRole::Header && self.can_replace_deleted_header(record)) {
             return Err(
                 "Header changes require an ordinary table in its original orientation".into(),
             );
@@ -253,7 +257,7 @@ impl App {
     fn metadata_preview(&self, metadata_count: usize) -> Option<String> {
         let before = self.table.row_layout();
         // The old header can become metadata even when no data rows move.
-        if metadata_count <= before.metadata_count() {
+        if metadata_count <= before.metadata_count() || self.can_replace_deleted_header(metadata_count) {
             return None;
         }
         let view = self.view();
@@ -314,6 +318,13 @@ impl App {
             .layout_for_roles(metadata_count, role == RowRole::Header);
         let mut table = self.table.preview_snapshot();
         table.restore_row_layout(after);
+        if self.can_replace_deleted_header(record) {
+            // The backing still contains the stripped header. Freeze only the effective
+            // preamble so the new boundary cannot expose that record as a comment.
+            table.set_front_matter(FrontMatterOverride::new(
+                None, Some(self.table.all_standard_metadata_records_vec()), Default::default(),
+            ));
+        }
         if table.num_rows() > u32::MAX as usize {
             return Err("The new data section exceeds the supported row count".into());
         }
@@ -361,7 +372,7 @@ impl App {
         self.history.set_current_cursor(self.cursor);
         self.table = table;
         self.history
-            .push_row_layout(next, (0, self.cursor.1), before, after, label.to_owned());
+            .push_row_layout(next, (0, self.cursor.1), before, &self.table, label.to_owned());
         self.last_table_edit = None;
         self.cursor.0 = 0;
         self.scroll_offset.0 = 0;

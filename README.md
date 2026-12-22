@@ -1,6 +1,6 @@
 # ViTab
 
-[简体中文](README.zh-CN.md) · [Watch the offline demos](examples/demos/README.md) · [Download a release](https://github.com/ActivationEnergy/ViTab/releases/latest)
+[简体中文](README.zh-CN.md) · [Watch the offline demos](examples/demos/README.md) · [Download v0.4.0](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.4.0)
 
 **View, filter, and edit tabular data in the terminal.**
 
@@ -25,6 +25,10 @@ On macOS or 64-bit Linux (x86_64 or ARM64), Homebrew selects the matching execut
 ```bash
 brew install activationenergy/tap/vitab
 ```
+
+To upgrade, run `brew update` and `brew upgrade vitab`. Check that both `vitab --version` and `vitdiff --version` report `0.4.0`.
+
+For a manual installation, get the [v0.4.0 downloads](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.4.0) and `SHA256SUMS.txt`. On macOS, choose `arm64` for Apple silicon, `x86_64` for Intel or `universal` for both. Compare `shasum -a 256 FILENAME` with the matching entry before unpacking. Run `./vitab` inside the extracted directory.
 
 ### Run a single file on Linux
 
@@ -82,7 +86,7 @@ Try these steps in ViTab. The arrow keys work throughout the grid.
 2. Press **g**, then **c**, type `type` and press **Enter**. The cursor lands on the column that contains `gene` in the first row.
 3. Press **=** to keep rows with that value. You should see **42 of 5,328 rows**. Press **q** to remove that filter.
 
-The four offline demos show how to pick columns and filter, read and compare rows, drill into a frequency count, and extract fields for a list match. Each recording has step markers and captions. [Open the demo guide](examples/demos/README.md)
+The five offline demos cover consecutive column picks and filters, comparing rows, comparing two files in split panes, drilling into counts, and matching extracted fields to a list. Each recording has step markers and captions. [Open the demo guide](examples/demos/README.md)
 
 The `[Original protected]` indicator means ViTab keeps the original workbook intact. In the active sheet, use `o` / `O` to add rows, `yyp` to duplicate a row, or paste several rows. Press `u` to undo. Save edits with `:saveas edited.tsv` or export the current view with `:w! edited.xlsx`. The XLSX export contains one sheet of values and omits formulas, formatting and other sheets. [Export options](#export)
 
@@ -165,7 +169,9 @@ Use `:header` or `:meta` to inspect the opening lines of a file, such as VCF def
 
 Press ↑ from the first record to focus the header. Enter shows column statistics, `s` / `S` sorts, `y` copies the name, and `-` hides the column. Another ↑ reaches file metadata when available. Press ↓ to return to data.
 
-For an ordinary table, press Enter on a data row, the column header, or the metadata banner. Tab cycles through the two role actions and back to the content, and Enter applies the selected action. In row detail, Left/Right or `[`/`]` move between records. In column statistics opened from a header, `t` switches between the histogram and frequencies. Esc closes the panel at the previous table position.
+For an ordinary table, press Enter on a data row, the column header, or the metadata banner. Tab cycles through the available roles and back to the content, and Enter applies the selected action. In row detail, Left/Right or `[`/`]` move between records. In column statistics opened from a header, `t` switches between the histogram and frequencies. Esc closes the panel at the previous table position.
+
+If ViTab mistakes a file comment for a header, press Enter → Tab → Enter on the real column names to **Use as header** and keep the comment. If you already deleted the mistaken header with `dd`, the grid shows temporary column numbers such as `$1` and `$2`. Use the same keys on the first data record in source order to make it the header. The deleted text stays out of the file metadata. Press `u` once to undo the promotion and again to undo the deletion.
 
 - **Use as header** makes this row the sole column header. Every earlier source record, including any previous header, becomes file metadata. Later records become data.
 - **Use as metadata** moves this record and all earlier records into metadata. Later records are data.
@@ -203,7 +209,9 @@ In a regular grid or its header, press `Shift+Space` to pin through the current 
 
 `:pin 5` pins the first five visible columns. Then `:unpin 2` releases the two rightmost pins, keeping the first three. With no count, `:pin` pins through the cursor and `:unpin` releases all manual pins. In a transposed table with headers, field names stay visible and Space marks the original record. Use `u` to undo and `Ctrl+r` to redo.
 
-Press `C` to open the column picker. The current visible columns are selected. To build a view from scratch, press `Ctrl+u` with an empty query, type a column name, and press Tab to add it. Try `type`, `seqid`, `start`, `end`, and `strand` from the workbook. Press Enter to apply the chosen order. Use `Ctrl+l` for the checklist view.
+Press `C` to open the column picker with the visible columns selected. To start from scratch, press `Ctrl+u` with an empty search. Type part of a column name, move with ↑ / ↓ and press Tab to add the current column. The query stays highlighted in `[MULTI]` mode and the cursor advances to the next unchecked match. If `date` matches three columns, press Tab three times for all three, or Tab, ↓, Tab for the first and third.
+
+In `[MULTI]`, Space toggles the current match, `Ctrl+z` undoes a pick and Enter applies only checked columns. Type or paste to replace the highlighted query. Press → to edit at the end of the query, where spaces are literal. Esc clears the query and keeps your picks. Use `Ctrl+l` for the checklist.
 
 Use `-` to hide one column. Press `Ctrl+v`, `ll`, `x` to select and hide three. `:cut -3` excludes the third visible column. Use `_` to restore hidden columns. Press `s` / `S` to sort or repeat the key to clear sorting. `:clean` hides columns with only missing values in the visible rows. It keeps constant data columns. Use `u` to undo or `Ctrl+r` to redo.
 
@@ -502,10 +510,12 @@ In the active pane, the current row and column are teal over unchanged cells and
 
 | Task | Keys or command |
 | --- | --- |
-| Find a change | `]c` / `[c` jump to the next or previous difference. `:diffonly` lists differences. |
+| Find a change | `]c` / `[c` jump to the next or previous difference. `:diffonly` shows only differences in the current split. Use ↑ / ↓ to select a record and ← / → or `h` / `l` to select a changed field. Enter returns to the full comparison at that cell. Esc or another `:diffonly` restores the full comparison. |
 | Inspect a changed record | Press Enter on a changed row to open **Row differences** at the first changed field. Use `Ctrl+f` / `Ctrl+b` to page, `Ctrl+d` / `Ctrl+u` for half pages, and Enter on a field to read its full values. Use `:diffdetail` to inspect the current paired row. |
 | Inspect columns or file metadata | `:diffcolumns` compares column mappings and headers. `:diffmeta` compares file metadata. Press `g` then Enter to open regular row details, including header and metadata controls. |
 | Switch panes or orientation | Press `Ctrl+w`, then `w` to switch, `H` for side by side, or `K` for stacked. |
+
+`:diffonly` keeps each pane’s original row numbers and hides identical rows and columns. If a column changes in only some rows, matching cells are blank so the fields stay aligned. `""` marks an actual empty string and `∅` a missing column. A placeholder fills the opposite pane for a one-sided record. Use `Ctrl+f` / `Ctrl+b` to page. This display leaves filters, column order and export scope intact.
 
 Changed cells carry the strongest highlight. Changed rows and column headings provide context, and a divider separates the panes. You can hide a column with `-`, remove a record with `dd`, and undo with `u` in the active pane. Moving to a column also brings its peer into view. When the orders can align, blank placeholders keep unmatched rows or columns lined up with the other pane. Row wrapping, pinned columns, or transposing can limit this alignment.
 
@@ -517,7 +527,24 @@ In aligned panes, `j` and `k` scroll from the edge of the visible grid, counting
 
 With redirected output or `--no-tui`, `vitdiff` writes JSON Lines and exits with 0 for equal tables, 1 for differences, or 2 for an error.
 
+TSV and CSV fields are compared as text, so `2026/12/16` and `2026-12-16` differ. By default, ViTab aligns identical rows first, then pairs similar records in source order within each changed block. Fields have equal weight and pairs of empty fields contribute nothing. Similarity only affects alignment. Press Enter to see the original text of each changed field.
+
+Where similarity is too low or the block is too large, ViTab pairs the remaining rows in order and marks surplus rows as additions or removals. With `--columns name`, `?` marks unpaired records if no fields correspond. If records have moved, use `--key` with a unique identifier.
+
 By default, comparison aligns records by their decoded contents and compares fields in physical column order. The header participates as a record. Blank or repeated names are supported, and moving columns changes their values at those positions. To correct a header, press `g` then Enter on the intended record, and use Tab to select the header role. Use `--columns name` to prefer unique column names. Run `:diffmeta` to inspect file metadata differences. Metadata-only differences emit `metadata` records in JSON Lines and return exit code 1.
+
+### Try the changes-only view
+
+Run these commands to create two sample order tables. They replace any existing examples with the same names.
+
+```bash
+mkdir -p vitab-output
+printf 'id\tdate\tstatus\titem\nA01\t2026/12/16\topen\tPen\nA02\t2026/12/17\tready\tBag\nA03\t2026/12/18\topen\tBook\n' > vitab-output/before.tsv
+printf 'id\tdate\tstatus\titem\nA01\t2026-12-16\tdone\tPen\nA02\t2026/12/17\tready\tBag\nA03\t2026/12/18\tready\tBook\n' > vitab-output/after.tsv
+vitab --diff --key id vitab-output/before.tsv vitab-output/after.tsv
+```
+
+Type `:diffonly`. Both panes should show just rows 1 and 3 and the `date` and `status` columns. Row 1 shows changes to the date separator and status. Row 3 shows only the status change. Press `j` and Enter to return to the status cell in row 3 of the full comparison. Use `Ctrl+w` then `K` to stack the panes. Type `:qa` to quit. [Watch the recording](examples/demos/README.md)
 
 ## Remove rows or columns and repeat an edit
 
@@ -547,6 +574,8 @@ For a new destination, `.csv` and `.tsv` select the output separator, including 
 Press `V` to select rows or `Ctrl+v` to select columns. Use `:'<,'>w` with a destination to write the selection. The range identifies the selection when you use `:` from Visual mode. Use `y` or `Y` to copy a selection, with `Y` including column headers when available. When the clipboard is unavailable, save the view to a file. `p` and `P` use the last grid copy. Copying text from a detail, comparison or summary, or with `:cli` or `:tomd`, clears that grid copy in both panes.
 
 Plain `:w` protects existing files, though it can update a destination established with `:saveas`. Use `:w!` for an intentional replacement. An Excel export creates one worksheet of values, omitting formulas, styles, and other sheets. ViTab protects the original workbook even with `!`, so choose a different filename. It also protects native bioinformatics inputs from in-place export. Use TSV for a table view. Use `:bed write` and `:sam write` for native BED and SAM output.
+
+In a regular table, press `Ctrl+v`, then `ll` to select three columns. Type `:saveas dates.tsv` to save just those columns. You can quit with `:q` if the selection covers all visible rows, all edits and any file metadata. Extend the selection up to the metadata banner to include file comments. A later `:w` without a range writes the entire visible view.
 
 Use `ZZ` to close the current table.
 

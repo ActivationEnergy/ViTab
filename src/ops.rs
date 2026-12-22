@@ -1620,7 +1620,7 @@ impl HistoryStack {
         view: TableView,
         cursor: (usize, usize),
         before: crate::table::RowLayout,
-        after: crate::table::RowLayout,
+        after: &DataTable,
         label: String,
     ) {
         // Before the first reclassification all frames use the original import layout.
@@ -1638,7 +1638,10 @@ impl HistoryStack {
             }
         }
         let edits = self.frames[self.pos].cell_edits.clone();
-        self.push_snapshot(view, cursor, Vec::new(), label, Some(after), None, edits, None);
+        self.push_snapshot(
+            view, cursor, Vec::new(), label, Some(after.row_layout()),
+            after.snapshot_front_matter(), edits, None,
+        );
     }
 
     /// Records a replacement table while sharing its data with subsequent view frames.

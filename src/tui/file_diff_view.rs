@@ -22,6 +22,8 @@ use crate::{
     table::DataTable,
 };
 
+mod only;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffPanel {
     Rows,
@@ -44,7 +46,8 @@ struct Inspection {
 
 impl Inspection {
     fn list_rows(&self, inner_height: u16) -> usize {
-        (inner_height as usize).saturating_sub(1 + usize::from(self.panel == DiffPanel::Fields))
+        let heading = self.panel == DiffPanel::Fields;
+        (inner_height as usize).saturating_sub(1 + usize::from(heading))
     }
 }
 
@@ -73,7 +76,7 @@ struct Projection {
     marks: [Vec<DiffKind>; 2],
     targets: [Vec<usize>; 2],
     changed: Vec<(usize, DiffKind)>,
-    uncertain: usize,
+    unpaired: [usize; 2],
     alignment: Option<AlignedRows>,
     folds: Vec<Range<usize>>,
 }
@@ -248,10 +251,7 @@ impl Projection {
             });
             let kind = match (visible, aligned.kind) {
                 ([None, None], _) => continue,
-                (_, DiffKind::Unpaired) => {
-                    projected.uncertain += 1;
-                    DiffKind::Unpaired
-                }
+                (_, DiffKind::Unpaired) => DiffKind::Unpaired,
                 ([Some(_), None], _) => DiffKind::Removed,
                 ([None, Some(_)], _) => DiffKind::Added,
                 (_, kind) => kind,
@@ -260,6 +260,9 @@ impl Projection {
                 if let Some(record) = visible[side] {
                     projected.by_record[side][record] = Some(i);
                     projected.marks[side][record] = kind;
+                    if kind == DiffKind::Unpaired {
+                        projected.unpaired[side] += 1;
+                    }
                 }
             }
             if kind != DiffKind::Equal {
@@ -408,6 +411,7 @@ pub(super) struct DiffView {
     window_pending: bool,
     terminal_area: Cell<Rect>,
     inspection: Option<Inspection>,
+    only: Option<only::ChangesOnly>,
     fold_enabled: bool,
     open_folds: HashSet<usize>,
     fold_display: Option<FoldDisplay>,
@@ -473,6 +477,7 @@ impl App {
             window_pending: false,
             terminal_area: Cell::new(Rect::new(0, 0, self.last_term_w.get(), self.last_term_h.get())),
             inspection: None,
+            only: None,
             fold_enabled: standalone,
             open_folds: HashSet::new(),
             fold_display: None,
@@ -552,7 +557,7 @@ impl App {
         let Some(mut diff) = self.file_diff.take() else {
             return;
         };
-        if diff.inspection.is_none() {
+        if diff.inspection.is_none() && (diff.only.is_none() || !matches!(diff.active(self).mode, Mode::Normal)) {
             let active = diff.active(self);
             if matches!(active.mode, Mode::Normal) && active.table_focus == TableFocus::Data {
                 diff.window_pending = false;
@@ -653,6 +658,9 @@ impl DiffView {
                 self.projection = Projection::new(left, &self.right, &self.result);
                 self.open_folds.clear();
                 self.update_fold_display();
+            }
+            if let Some(only) = self.only.take() && self.error.is_none() {
+                self.only = Some(only::ChangesOnly::new(left, self, only.cursor));
             }
         }
     }
@@ -887,9 +895,12 @@ impl DiffView {
         }
     }
 
-    fn jump_to_pair(&mut self, left: &mut App, i: usize) {
+    fn jump_to_pair(&mut self, left: &mut App, i: usize, field: Option<usize>) {
         let before = [left.jump_position(), self.right.jump_position()];
         self.goto_pair(left, i);
+        if let Some(field) = field {
+            self.focus_list_field(left, i, field);
+        }
         let [a, b] = before;
         let origin = if self.active_right { b } else { a };
         self.active(left).record_jump(origin);
@@ -968,7 +979,7 @@ impl DiffView {
         if let Some(&target) = next.and_then(|i| cols.get(i)) {
             let record = active.view().row_indices[target];
             if let Some(pair) = self.pair_for(side, Some(record)) {
-                self.jump_to_pair(left, pair);
+                self.jump_to_pair(left, pair, None);
                 return;
             }
         }
@@ -983,7 +994,7 @@ impl DiffView {
             if let Some(&target) = peer_index.and_then(|i| other_targets.get(i)) {
                 let record = self.other(left).view().row_indices[target];
                 if let Some(pair) = self.pair_for(1 - side, Some(record)) {
-                    self.jump_to_pair(left, pair);
+                    self.jump_to_pair(left, pair, None);
                     return;
                 }
             }
@@ -1005,7 +1016,11 @@ impl DiffView {
         }
         let side = usize::from(self.active_right);
         let active = if self.active_right { &*self.right } else { &*left };
-        let (pair, columns) = if let Some(panel) = &self.inspection {
+        let (pair, columns) = if let Some(only) = &self.only {
+            let (pair, field) = only.selection(self).ok_or("No changed field here")?;
+            let col = &self.result.columns[field];
+            (pair, [col.left, col.right])
+        } else if let Some(panel) = &self.inspection {
             let col = self.result.columns.get(panel.cursor).ok_or("No field here")?;
             (panel.row.ok_or("No paired records")?, [col.left, col.right])
         } else {
@@ -1056,6 +1071,21 @@ impl DiffView {
             self.refresh(left);
             return WindowAction::Keep;
         }
+        if matches!(active.mode, Mode::Normal) && let Some(only) = &mut self.only {
+            if self.window_pending {
+                self.window_pending = false;
+                return self.window_key(left, key, plain_key);
+            }
+            let table_command = (plain_key && matches!(key.code, KeyCode::Char(':' | 'u')))
+                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r'));
+            if table_command {
+                only.clear_prefix();
+            } else {
+                self.only_key(left, key);
+                return WindowAction::Keep;
+            }
+        }
+        let active = self.active(left);
         if in_grid && plain_key && matches!(active.mode, Mode::Normal)
             && active.table_focus == TableFocus::Data
             && matches!((active.pending_key, key.code),
@@ -1258,13 +1288,22 @@ impl DiffView {
                 self.active(left).status_msg =
                     Some("Unsaved changes in a pane. Save them or use :qa! to discard.".into());
             }
+            AppAction::InspectDiff(DiffPanel::Rows) => {
+                if self.error.is_some() {
+                    self.active(left).status_msg = Some("Differences unavailable".into());
+                } else if self.only.take().is_none() {
+                    self.only = Some(only::ChangesOnly::new(left, self, 0));
+                }
+            }
             AppAction::InspectDiff(panel) => {
-                let row = self.pair_for(side, after);
+                let selected = self.only.take().and_then(|only| only.selection(self));
+                let row = selected.map(|(pair, _)| pair).or_else(|| self.pair_for(side, after));
                 if self.error.is_some() || (panel == DiffPanel::Fields && row.is_none()) {
                     self.active(left).status_msg =
                         Some("No comparison fields for this record".into());
                 } else {
-                    self.open_inspection(panel, row, 0);
+                    let field = selected.filter(|_| panel == DiffPanel::Fields).map_or(0, |(_, col)| col);
+                    self.open_inspection(panel, row, field);
                 }
             }
             AppAction::Continue => {
@@ -1410,7 +1449,7 @@ impl DiffView {
             return;
         }
         let page = panel.list_rows(inner_height).max(1);
-        let len = inspection_len(&self.result, &self.projection, panel.panel);
+        let len = inspection_len(&self.result, panel.panel);
         if first {
             panel.cursor = 0;
             panel.top.set(0);
@@ -1428,18 +1467,9 @@ impl DiffView {
             }
             return;
         }
-        match key.code {
-            KeyCode::Enter if panel.panel == DiffPanel::Rows => {
-                if let Some(&(row, _)) = self.projection.changed.get(panel.cursor) {
-                    self.inspection = None;
-                    self.jump_to_pair(left, row);
-                }
-            }
-            KeyCode::Enter if len > 0 => {
-                panel.value_scroll = Some(0);
-                panel.value_scroll_limit.set(None);
-            }
-            _ => {}
+        if key.code == KeyCode::Enter && len > 0 {
+            panel.value_scroll = Some(0);
+            panel.value_scroll_limit.set(None);
         }
     }
 }
@@ -1694,9 +1724,7 @@ fn aligned_columns(
     })
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, left: &App, diff: &DiffView) {
-    diff.terminal_area.set(area);
-    let (a, b, divider) = diff.panes(area);
+fn draw_comparison_panes(frame: &mut Frame, [a, b]: [Rect; 2], left: &App, diff: &DiffView) {
     let windows = aligned_windows(diff, left, a, b);
     let columns = aligned_columns(diff, left, [a, b], windows);
     let left_decoration = DiffDecoration {
@@ -1721,34 +1749,56 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, left: &App, diff: &DiffView) {
         Some(&right_decoration),
         diff.active_right,
     );
-    let tag = if diff.active_right { "Right" } else { "Left" };
-    let active = if diff.active_right {
-        &*diff.right
+}
+
+pub(super) fn draw(frame: &mut Frame, area: Rect, left: &App, diff: &DiffView) {
+    diff.terminal_area.set(area);
+    let active = if diff.active_right { &*diff.right } else { left };
+    let theme = theme_for_mode(if active.mono_theme {
+        ThemeMode::Mono
+    } else if active.light_theme {
+        ThemeMode::Light
     } else {
-        left
-    };
+        ThemeMode::Dark
+    });
+    let (a, b, divider) = diff.panes(area);
+    let only = diff.only.as_ref().filter(|_| matches!(active.mode, Mode::Normal) && active.review.is_none());
+    if let Some(only) = only {
+        only.draw(frame, [a, b], left, diff, theme);
+    } else {
+        draw_comparison_panes(frame, [a, b], left, diff);
+    }
+    let tag = if diff.active_right { "Right" } else { "Left" };
     let summary = if diff.window_pending {
         "Ctrl+w w Switch · h/j/k/l Focus · H/K Layout · c/q Close pane".into()
+    } else if let Some(only) = only {
+        only.summary(diff, tag)
     } else if let Some(error) = &diff.error {
         format!("Differences unavailable: {}", sanitize_single_line(error))
     } else {
-        let confirmed = diff.projection.changed.len() - diff.projection.uncertain;
-        let uncertain = diff.projection.uncertain;
-        let schema = if diff.result.schema_changed() {
-            " · Column changes"
-        } else {
-            ""
-        };
+        // Keep the result ahead of alignment details, which can fill a narrow terminal.
+        let [left_count, right_count] = diff.projection.unpaired;
+        let unpaired = left_count + right_count;
+        let confirmed = diff.projection.changed.len() - unpaired;
+        let mut changes = Vec::new();
+        if unpaired > 0 {
+            changes.push(format!("? {unpaired} unpaired ({left_count} left, {right_count} right)"));
+        }
+        if confirmed > 0 {
+            let unit = if confirmed == 1 { "row" } else { "rows" };
+            changes.push(format!("{confirmed} differing {unit}"));
+        }
+        if diff.result.schema_changed() {
+            changes.push("Column changes".into());
+        }
         let metadata = diff.result.metadata_changes.len();
-        let counts = if confirmed == 0 && uncertain == 0 && schema.is_empty() && metadata == 0 {
-            "No differences".into()
+        if metadata > 0 {
+            changes.push(format!("{metadata} metadata changes (:diffmeta)"));
+        }
+        let counts = if changes.is_empty() {
+            "No differences in view".into()
         } else {
-            format!("{confirmed} differing rows, {uncertain} unpaired{schema}")
-        };
-        let metadata = if metadata == 0 {
-            String::new()
-        } else {
-            format!(" · {metadata} metadata changes (:diffmeta)")
+            format!("Differences in view · {}", changes.join(" · "))
         };
         let folds = if diff.displayed_folds(left).is_some() {
             " · zi show all"
@@ -1758,17 +1808,10 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, left: &App, diff: &DiffView) {
             " · zi collapse"
         };
         format!(
-            "{tag} active{metadata}{folds} · Visible rows · {} · {counts} · :diffonly",
+            "{tag} active · {counts}{folds} · :diffonly · {}",
             sanitize_single_line(&diff.result.alignment)
         )
     };
-    let theme = theme_for_mode(if active.mono_theme {
-        ThemeMode::Mono
-    } else if active.light_theme {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    });
     if let Some(divider) = divider {
         let border = if diff.stacked { Borders::TOP } else { Borders::LEFT };
         frame.render_widget(
@@ -1829,9 +1872,9 @@ fn values<'a>(
     ]
 }
 
-fn inspection_len(result: &FileDiff, projection: &Projection, panel: DiffPanel) -> usize {
+fn inspection_len(result: &FileDiff, panel: DiffPanel) -> usize {
     match panel {
-        DiffPanel::Rows => projection.changed.len(),
+        DiffPanel::Rows => unreachable!("diffonly uses the comparison panes"),
         DiffPanel::Metadata => result.metadata_changes.len(),
         DiffPanel::Columns => result.header_changes.len() + result.columns.len(),
         DiffPanel::Fields => result.columns.len(),
@@ -1907,7 +1950,7 @@ fn draw_inspection(
     let modal = inspection_rect(panel.panel, area);
     frame.render_widget(Clear, modal);
     let title = match panel.panel {
-        DiffPanel::Rows => " Differences (Enter to jump) ",
+        DiffPanel::Rows => " Differences ",
         DiffPanel::Columns => " Column and header differences ",
         DiffPanel::Fields => " Row differences ",
         DiffPanel::Metadata => " File metadata differences (Enter for full line) ",
@@ -1915,7 +1958,7 @@ fn draw_inspection(
     let block = theme.modal_block(title, theme.accent_cyan);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
-    let len = inspection_len(&diff.result, &diff.projection, panel.panel);
+    let len = inspection_len(&diff.result, panel.panel);
     let expanded = panel.value_scroll.and_then(|offset| {
         let values = match panel.panel {
             DiffPanel::Fields if panel.cursor < diff.result.columns.len() =>
@@ -1998,16 +2041,7 @@ fn draw_inspection(
             Style::default()
         };
         let text = match panel.panel {
-            DiffPanel::Rows => {
-                let (row, kind) = diff.projection.changed[i];
-                let [a, b] = diff.paired_records(row);
-                format!(
-                    "{}  Left row {}   Right row {}",
-                    kind.symbol(),
-                    position(a.and_then(|i| diff.projection.positions[0][i])),
-                    position(b.and_then(|i| diff.projection.positions[1][i]))
-                )
-            }
+            DiffPanel::Rows => unreachable!("diffonly uses the comparison panes"),
             DiffPanel::Columns => {
                 let cells = column_values(left, diff, i);
                 let [a, b] = if let Some(change) = diff.result.header_changes.get(i) {
@@ -2081,19 +2115,11 @@ fn draw_inspection(
     if len == 0 {
         let hint = match panel.panel {
             DiffPanel::Metadata => "No file metadata differences",
-            DiffPanel::Rows if !diff.result.metadata_changes.is_empty() => {
-                "No data row differences. Use :diffmeta to inspect file metadata."
-            }
-            DiffPanel::Rows if diff.result.schema_changed() => "Column changes only. Use :diffcolumns.",
             _ => "No differences",
         };
         lines.push(Line::raw(hint));
     }
-    lines.push(Line::raw(if panel.panel == DiffPanel::Rows {
-        "↑/↓ Move · Enter Jump · Esc Back · F1 Help"
-    } else {
-        "↑/↓ Move · Enter Full · Esc Back · F1 Help"
-    }));
+    lines.push(Line::raw("↑/↓ Move · Enter Full · Esc Back · F1 Help"));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

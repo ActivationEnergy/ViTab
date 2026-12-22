@@ -279,6 +279,230 @@ fn folded_context_keeps_one_sided_insertions_and_their_shared_placeholders() {
 }
 
 #[test]
+fn repeated_dates_with_different_separators_show_differences_in_a_narrow_terminal() {
+    let dates = |separator: &str| {
+        let row = "2026/12/16\t2026/12/20\t2026/12/14\n".replace('/', separator);
+        table(&format!("Received_date\tReported_date\tBloodcoll_date\n{}", row.repeat(9)))
+    };
+    let mut app = App::new(dates("/"), None, None);
+    assert!(app.open_file_diff(dates("-"), "peer.tsv".into(), &DiffOptions::default(), false, true)
+        .unwrap());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
+    terminal.draw(|frame| crate::tui::render::draw(frame, &app)).unwrap();
+    let summary: String = terminal.backend().buffer().content[..80]
+        .iter().map(|cell| cell.symbol()).collect();
+    assert!(summary.contains("9 differing rows") && !summary.contains("unpaired"), "{summary}");
+    enter(&mut app);
+    let fields = split_screen(&app).join("\n");
+    for date in ["2026/12/16", "2026/12/20", "2026/12/14"] {
+        assert!(fields.lines().any(|line| line.contains(date) && line.contains(&date.replace('/', "-"))),
+            "{fields}");
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    command(&mut app, "diffonly");
+    terminal.draw(|frame| crate::tui::render::draw(frame, &app)).unwrap();
+    let screen = terminal.backend().to_string();
+    assert_eq!(screen.matches("Received_date").count(), 2, "{screen}");
+    assert_eq!(screen.matches("2026/12/16").count(), 9, "{screen}");
+    assert_eq!(screen.matches("2026-12-16").count(), 9, "{screen}");
+    assert!(!screen.contains("i/n") && !screen.contains("→"), "{screen}");
+    key(&mut app, 'j');
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    let screen = split_screen(&app).join("\n");
+    assert_eq!(screen.matches("Reported_date").count(), 2, "{screen}");
+    assert_eq!(screen.lines().filter(|line| ["2026/12/16", "2026/12/20", "2026/12/14",
+        "2026-12-16", "2026-12-20", "2026-12-14"].iter().all(|s| line.contains(s))).count(), 9, "{screen}");
+    enter(&mut app);
+    assert_eq!(app.cursor, (1, 1));
+    assert_eq!(app.file_diff.as_ref().unwrap().right.cursor, (1, 1));
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert_eq!(app.cursor, (0, 0));
+}
+
+#[test]
+fn diffonly_shows_each_rows_changes_together_without_equal_cells_or_background() {
+    let mut app = App::new(table("id\tdate\tstate\tnote\nEQUAL_ROW\t1\tx\tkeep\nA\told\topen\tSAME_NOTE\nB\tSAME_DATE\tpending\tok\n"), None, None);
+    app.open_file_diff(
+        table("id\tdate\tstate\tnote\nEQUAL_ROW\t1\tx\tkeep\nA\tnew\tdone\tSAME_NOTE\nB\tSAME_DATE\tready\tok\n"),
+        "peer".into(), &DiffOptions::default(), false, true,
+    ).unwrap();
+    command(&mut app, "diffonly");
+    let screen = split_screen(&app).join("\n");
+    for hidden in ["EQUAL_ROW", "SAME_NOTE", "SAME_DATE", "note"] {
+        assert!(!screen.contains(hidden), "{screen}");
+    }
+    assert_eq!(screen.matches("date").count(), 2, "{screen}");
+    assert_eq!(screen.matches("state").count(), 2, "{screen}");
+    let line = screen.lines().find(|line| line.contains("open")).unwrap();
+    let (left, right) = line.split_at(line.char_indices().nth(60).unwrap().0);
+    assert!(left.contains("old") && left.contains("open"), "{line}");
+    assert!(right.contains("new") && right.contains("done"), "{line}");
+    let other = screen.lines().find(|line| line.contains("pending")).unwrap();
+    assert!(other.contains("ready"));
+    assert_eq!(line.find("open"), other.find("pending"));
+    assert_eq!(line.find("done"), other.find("ready"));
+    key(&mut app, 'q');
+    assert!(split_screen(&app).join("\n").contains("EQUAL_ROW"));
+    assert_eq!(app.view().col_order, [0, 1, 2, 3]);
+    assert!(!app.history.has_unsaved_export());
+}
+
+#[test]
+fn diffonly_pages_by_record_and_scrolls_changed_columns_in_sync() {
+    let make = |side: &str| {
+        let labels = (1..=21).map(|n| format!("field{n:02}")).collect::<Vec<_>>();
+        let mut text = labels.join("\t") + "\n";
+        for row in 0..40 {
+            let values = (1..=21).map(|n| format!("{side}{row:02}x{n:02}")).collect::<Vec<_>>();
+            text.push_str(&values.join("\t"));
+            text.push('\n');
+        }
+        table(&text)
+    };
+    let mut app = App::new(make("a"), None, None);
+    app.open_file_diff(make("b"), "peer".into(), &DiffOptions::default(), false, true).unwrap();
+    command(&mut app, "diffonly");
+    let first = split_screen_at_height(&app, 14);
+    let page = first.iter().filter(|s| s.contains("x01")).count();
+    assert!(page > 1);
+    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    for _ in 0..20 { key(&mut app, 'l'); }
+    let second = split_screen_at_height(&app, 14).join("\n");
+    assert_eq!(second.matches("field21").count(), 2, "{second}");
+    assert!(second.contains(&format!("a{page:02}x21")) && second.contains(&format!("b{page:02}x21")), "{second}");
+    enter(&mut app);
+    assert_eq!(app.cursor, (page, 20));
+    assert_eq!(app.file_diff.as_ref().unwrap().right.cursor, (page, 20));
+}
+
+#[test]
+fn diffonly_keeps_stacked_panes_and_window_commands() {
+    let mut app = App::new(table("id\tvalue\nA\told\n"), None, None);
+    app.open_file_diff(table("id\tvalue\nA\tnew\n"), "peer".into(), &DiffOptions::default(), true, true).unwrap();
+    command(&mut app, "diffonly");
+    let stacked = split_screen_at_height(&app, 24);
+    assert!(stacked[..12].iter().any(|s| s.contains("old")));
+    assert!(stacked[12..].iter().any(|s| s.contains("new")));
+    switch(&mut app);
+    assert!(app.active_right());
+    app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    key(&mut app, 'H');
+    assert!(split_screen(&app).iter().any(|s| s.contains("new") && s.contains("old")));
+    command(&mut app, "diffonly");
+    assert!(split_screen(&app).join("\n").contains("id"));
+}
+
+#[test]
+fn diffonly_transfers_the_highlighted_pair_and_refreshes_after_undo() {
+    let mut app = App::new(table("id\tstate\tnote\nA\topen\tone\nB\tkeep\ttwo\n"), None, None);
+    app.open_file_diff(
+        table("note\tstate\tid\nnew\tkeep\tB\none\tdone\tA\n"), "peer".into(),
+        &DiffOptions { keys: vec!["id".into()], columns_by_position: false }, false, true,
+    ).unwrap();
+    command(&mut app, "diffonly");
+    for ch in "jdo".chars() { key(&mut app, ch); }
+    assert_eq!(app.table.cell(1, 2), "new");
+    assert_eq!(app.table.cell(0, 1), "open");
+    let screen = split_screen(&app).join("\n");
+    assert!(!screen.contains("note") && !screen.contains("new") && screen.contains("open"), "{screen}");
+    key(&mut app, 'u');
+    assert_eq!(app.table.cell(1, 2), "two");
+    for ch in "ggdp".chars() { key(&mut app, ch); }
+    assert_eq!(app.file_diff.as_ref().unwrap().right.table.cell(1, 1), "open");
+    switch(&mut app);
+    key(&mut app, 'u');
+    assert_eq!(app.file_diff.as_ref().unwrap().right.table.cell(1, 1), "done");
+    assert!(!app.history.has_unsaved_export());
+}
+
+#[test]
+fn diffonly_distinguishes_empty_from_masked_and_does_not_filter_exports() {
+    let original = "id\ttext\tcount\n1\tunchanged\t1\n2\t\t2\n3\tsame\t3\n";
+    let mut app = App::new(table(original), None, None);
+    app.open_file_diff(
+        table("id\ttext\tcount\n1\tunchanged\t1\n2\tfilled\t2\n3\tsame\t4\n"),
+        "peer".into(), &DiffOptions::default(), false, true,
+    ).unwrap();
+    command(&mut app, "diffonly");
+    let screen = split_screen(&app).join("\n");
+    assert!(screen.contains("\"\"") && screen.contains("filled") && !screen.contains("same"), "{screen}");
+    let dir = tempfile::tempdir().unwrap();
+    let export = dir.path().join("export.tsv");
+    command(&mut app, &format!("w {}", export.display()));
+    assert_eq!(std::fs::read_to_string(export).unwrap(), original);
+    assert!(!split_screen(&app).join("\n").contains("unchanged"));
+}
+
+#[test]
+fn diffonly_identifies_changed_added_and_removed_records_by_key() {
+    let mut app = App::new(table("state\tid\nold\tS1\ngone\tS2\n"), None, None);
+    app.open_file_diff(
+        table("id\tstate\nS3\tadded\nS1\tnew\n"), "peer".into(),
+        &DiffOptions { keys: vec!["id".into()], columns_by_position: false }, false, true,
+    ).unwrap();
+    command(&mut app, "diffonly");
+    let screen = split_screen(&app);
+    for expected in [
+        &["~", "old", "new"][..],
+        &["-", "S2", "gone"],
+        &["+", "S3", "added"],
+    ] {
+        assert!(screen.iter().any(|line| expected.iter().all(|s| line.contains(s))), "{screen:?}");
+    }
+    enter(&mut app);
+    assert_eq!(app.cursor, (0, 0));
+    assert_eq!(app.file_diff.as_ref().unwrap().right.cursor, (1, 1));
+}
+
+#[test]
+fn diffonly_keeps_the_change_in_view_after_a_long_shared_prefix() {
+    let data = |tail| table(&format!("id\tdetail\nA\t{}{}\n", "前缀".repeat(70), tail));
+    let mut app = App::new(data("旧值"), None, None);
+    app.open_file_diff(data("新值"), "peer".into(), &DiffOptions::default(), false, true).unwrap();
+    command(&mut app, "diffonly");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 18)).unwrap();
+    term.draw(|frame| crate::tui::render::draw(frame, &app)).unwrap();
+    let screen = term.backend().to_string();
+    assert_eq!(screen.matches("detail").count(), 2, "{screen}");
+    assert!(screen.lines().any(|line| line.contains("旧值") && line.contains("新值")), "{screen}");
+}
+
+#[test]
+fn diffonly_respects_narrow_keyed_dates_and_hidden_fields() {
+    let mut app = App::new(table("id\tdate\nS001\t2026/12/16\n"), None, None);
+    app.open_file_diff(
+        table("id\tdate\nS001\t2026-12-16\n"), "peer".into(),
+        &DiffOptions { keys: vec!["id".into()], ..Default::default() }, false, true,
+    ).unwrap();
+    key(&mut app, 'l');
+    key(&mut app, '-');
+    command(&mut app, "diffonly");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(55, 16)).unwrap();
+    term.draw(|frame| crate::tui::render::draw(frame, &app)).unwrap();
+    let screen = term.backend().to_string();
+    assert!(!screen.contains("S001"), "{screen}");
+    assert!(screen.lines().any(|line| ["2026/12/16", "2026-12-16"]
+        .iter().all(|s| line.contains(s))), "{screen}");
+    enter(&mut app);
+    assert!(app.active_right());
+    assert_eq!(app.active_table_mut().current_phys_col(), Some(1));
+    assert_eq!(app.view().col_order, [0]);
+    key(&mut app, '-');
+    command(&mut app, "diffonly");
+    enter(&mut app);
+    assert!(app.active_table_mut().status_msg.as_deref().unwrap().contains("hidden"));
+}
+
+#[test]
+fn name_comparison_without_shared_columns_still_reports_unpaired_rows() {
+    let mut app = App::new(table("a\n1\n2\n"), None, None);
+    let opts = DiffOptions { columns_by_position: false, ..Default::default() };
+    app.open_file_diff(table("b\n1\n"), "peer".into(), &opts, false, true).unwrap();
+    let screen = split_screen(&app);
+    assert!(screen[0].contains("3 unpaired (2 left, 1 right)"), "{}", screen[0]);
+}
+
+#[test]
 fn identical_panes_show_one_fold_without_changing_data() {
     let text = "id\tlabel\n1\tfirst\n2\tsecond\n3\tthird\n";
     let mut app = App::new(table(text), None, None);
@@ -685,7 +909,7 @@ fn hiding_a_column_reprojects_when_a_whole_row_filter_changes_membership() {
 }
 
 #[test]
-fn diff_list_can_jump_into_right_when_left_has_no_rows() {
+fn diffonly_can_jump_into_right_when_left_has_no_rows() {
     let mut app = App::new(table("id\tvalue\nA\t1\n"), None, None);
     app.apply_filter_expr("$id == missing".into()).unwrap();
     app.open_file_diff(
@@ -701,7 +925,7 @@ fn diff_list_can_jump_into_right_when_left_has_no_rows() {
         DiffKind::Added
     );
     command(&mut app, "diffonly");
-    assert!(app.file_diff.as_ref().unwrap().inspection.is_some());
+    assert!(app.file_diff.as_ref().unwrap().only.is_some());
     enter(&mut app);
     assert!(app.active_right());
     assert_eq!(app.active_table_mut().current_phys_row(), Some(0));
@@ -1845,7 +2069,7 @@ fn completely_empty_pane_can_render_fillers() {
 }
 
 #[test]
-fn uncertain_region_does_not_hide_a_confirmed_gap_elsewhere() {
+fn consecutive_replacements_after_a_deletion_keep_their_relative_alignment() {
     let mut app = App::new(
         table("id\tv\nSTART\t1\nREMOVED\t2\nANCHOR\t3\nLEFT_ONE\t4\nLEFT_TWO\t5\nEND\t8\n"),
         None,
@@ -1859,8 +2083,10 @@ fn uncertain_region_does_not_hide_a_confirmed_gap_elsewhere() {
         false,
     )
     .unwrap();
-    assert_eq!(app.file_diff.as_ref().unwrap().projection.uncertain, 4);
     let screen = split_screen(&app);
+    assert!(screen[0].contains("3 differing rows"));
+    assert!(screen.iter().any(|line| line.contains("LEFT_ONE") && line.contains("RIGHT_ONE")));
+    assert!(screen.iter().any(|line| line.contains("LEFT_TWO") && line.contains("RIGHT_TWO")));
     let deleted = screen.iter().find(|line| line.contains("REMOVED")).unwrap();
     let paired = screen.iter().find(|line| line.matches("ANCHOR").count() == 2).unwrap();
     assert_blank_filler(deleted, paired, 1);
