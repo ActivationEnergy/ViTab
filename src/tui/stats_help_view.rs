@@ -651,7 +651,7 @@ const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::Item(":tomd [range] [file]", "Copy visible/selected table as Markdown (or write to file)"),
     HelpEntry::Item(":w[!] / :saveas / :mw", "Export visible table / range ('<,'>w) / bookmarked rows"),
     HelpEntry::Item(":sheet [s]  and  gs", "Switch Excel worksheet by picker, name or 1-based index. :sheet! <sheet> discards view changes"),
-    HelpEntry::Item(":cli / :wq / :q[!]", "Copy equivalent vitab CLI command / write & quit / quit"),
+    HelpEntry::Item(":cli / :wq / :q[!]", "Copy pipeline as a vitab command / write & quit / quit"),
 ];
 
 fn filtered_help_entries(query: &str) -> Vec<&'static HelpEntry> {

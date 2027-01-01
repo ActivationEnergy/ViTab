@@ -1,6 +1,6 @@
 # ViTab
 
-[简体中文](README.zh-CN.md) · [Full manual in Chinese](https://activationenergy.github.io/apps/vitab/docs/) · [English v0.4.0 reference](https://github.com/ActivationEnergy/ViTab/blob/v0.4.0/README.md) · [Five offline demos](examples/demos/README.md) · [Download](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.0)
+[简体中文](README.zh-CN.md) · [Full manual in Chinese](https://activationenergy.github.io/apps/vitab/docs/) · [English v0.4.0 reference](https://github.com/ActivationEnergy/ViTab/blob/v0.4.0/README.md) · [Five offline demos](examples/demos/README.md) · [Download](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.1)
 
 **Inspect, filter, edit, and compare tables in the terminal.** Navigate with the arrow keys or Vim motions, bring distant columns together, and compare exports by ID.
 
@@ -29,7 +29,7 @@ For an existing installation, run `brew update` followed by `brew upgrade activa
 
 ### Download a prebuilt binary
 
-Download the file for your platform from the [v0.5.0 downloads](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.0) and verify it against `SHA256SUMS.txt`. On macOS, extract the archive and open a terminal in the directory containing the executable. On Linux, name the downloaded file `vitab` and run `chmod +x ./vitab`.
+Download the file for your platform from the [v0.5.1 downloads](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.1) and verify it against `SHA256SUMS.txt`. On macOS, extract the archive and open a terminal in the directory containing the executable. On Linux, name the downloaded file `vitab` and run `chmod +x ./vitab`.
 
 Run `./vitab --version` to check the installation. If the executable is outside your `PATH`, replace `vitab` in later examples with the path to the executable.
 
@@ -129,6 +129,8 @@ Run these commands one at a time in the full workbook. `:unpack` extracts the va
 
 Keep the view from the previous step and run `:filter $gene in @examples/genelist.txt:$1` inside ViTab. Here `$gene` is the extracted column and `$1` is the first column of the list file. Only **RET** matches. Run `:w matched.tsv` to save the result.
 
+Run `:cli` to copy the pipeline, including the list filter. The command keeps the path and column selector. Run it from the same directory to use the latest list, or change the path to use a different list. An open view keeps its matches until you reapply the filter.
+
 ## Compare two files
 
 When rows move, use `--key id` to pair records by ID. Each ID must be unique within each file. To match on a combination of columns, use `--key batch --key id`. ViTab compares columns by position by default. If columns have moved, add `--columns name` to prefer unique column names. Homebrew users can write `vitdiff` in place of `vitab --diff`.
@@ -163,7 +165,9 @@ A04,11
 A01,9
 ```
 
-Operations run from left to right. `--no-tui` prints text. Replace it with `-o new.csv` to write a file, which may replace an existing target. In the grid, `:cli` copies a shell command when it can reproduce the current view. For manual edits or a snapshot of an external list, use `:w` to save the result.
+Operations run from left to right. `--no-tui` prints text. Replace it with `-o new.csv` to write a file, which may replace an existing target.
+
+In the grid, `:cli` copies the processing steps as a shell command. Since 0.5.1 the command can include external lists such as `@list.tsv:$gene`. Each run reads the table and list again. Use `:w` to save the current result or manual edits.
 
 ## Key reference
 
@@ -184,7 +188,7 @@ Open a BED file and run `:bed stats`. The status line shows two lengths for the 
 - To keep the original, use `:w merged.bed` to write a new file. Use `:saveas merged.bed` instead to make it the target of future saves.
 - In v0.5.0, `:w` can save ordinary edits to the original uncompressed BED file. After merging, overwriting the original requires `:w!` and then `y`. Review the path, row count and fields first. Press `n` or Esc to cancel.
 
-The archived v0.4.0 guide predates native BED saving. Use the instructions above for v0.5.0.
+The archived v0.4.0 guide predates native BED saving. Use the instructions above for current versions.
 
 ## Export
 

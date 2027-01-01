@@ -272,7 +272,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "cli",
         aliases: &[],
-        desc: "Copy the equivalent vitab command to the clipboard",
+        desc: "Copy the current pipeline as a vitab command",
     },
     CommandSpec {
         name: "sheet",
@@ -2294,17 +2294,6 @@ fn execute_cli(app: &mut App) -> Result<(), String> {
         );
     }
     let view = app.view();
-    let prefix_filters = view.cli_prefix_ops.iter().filter_map(|op| match op {
-        crate::ops::PipelineOp::Filter(expr) => Some(expr.as_str()),
-        _ => None,
-    });
-    let active_filters = view.filter_rules.iter().filter(|rule| rule.enabled)
-        .map(|rule| rule.expr.as_str());
-    for filter in prefix_filters.chain(active_filters) {
-        if crate::expr::filter_uses_external_file(filter).map_err(|err| err.to_string())? {
-            return Err("Cannot replay a filter with a frozen @file list. Use :w <file> to export the current view.".into());
-        }
-    }
     let expected = crate::cli::compute_expected_col_order(&app.table, view);
     if let Some(reason) = view.cli_replay_gap {
         return Err(reason.into());
@@ -2349,6 +2338,8 @@ fn execute_cli(app: &mut App) -> Result<(), String> {
         }
         _ => app.load_opts,
     };
+    // Replay the steps, leaving @file inputs to be read by the next invocation.
+    // The interactive view keeps its snapshots until the filter is reapplied.
     let cli_cmd = crate::cli::format_cli_command_full_with_format(
         file_str.as_deref(),
         Some(replay_load_opts),
@@ -6245,7 +6236,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
         "cli" => ExArgPalette {
             title: " Export CLI Pipeline (:cli) ".to_string(),
             syntax_hint:
-                "Press Enter to copy the reproducible headless `vitab` CLI command to clipboard"
+                "Enter copies the pipeline. Each run rereads inputs, including @file lists."
                     .to_string(),
             candidates: Vec::new(),
             is_fs_path: false,
@@ -6617,7 +6608,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_replay_rejects_external_lists_in_active_rules_and_frozen_cli_prefixes() {
+    fn cli_replay_keeps_list_references_in_active_rules_and_fixed_steps() {
         let temp = tempfile::tempdir().unwrap();
         let list = temp.path().join("panel.tsv");
         std::fs::write(&list, "id\na\n").unwrap();
@@ -6627,8 +6618,10 @@ mod tests {
         app.apply_filter_expr(filter.clone()).unwrap();
         std::fs::write(&list, "id\nb\n").unwrap();
         assert_eq!(app.view().row_indices.as_ref(), &[0]);
-        assert!(execute_cli(&mut app).unwrap_err().contains("frozen @file"));
-        assert!(app.last_yanked.is_none());
+        execute_ex_command(&mut app, "cli").unwrap();
+        let option = format!("--filter {}", crate::shell_quote_arg(&filter));
+        assert!(app.last_yanked.as_deref().unwrap().ends_with(&option));
+        assert_eq!(app.view().row_indices.as_ref(), &[0]);
 
         let (table, view, _) = crate::ops::run_pipeline(
             input(),
@@ -6637,8 +6630,10 @@ mod tests {
         assert!(view.filter_rules.is_empty());
         let mut app = App::new(table, None, None);
         app.push_startup_view(view);
-        assert!(execute_cli(&mut app).unwrap_err().contains("frozen @file"));
-        assert!(!crate::expr::filter_uses_external_file(r#"$id contains "@" "#).unwrap());
+        std::fs::remove_file(&list).unwrap();
+        execute_ex_command(&mut app, "cli").unwrap();
+        assert!(app.last_yanked.as_deref().unwrap().ends_with(&format!("{option} --clean")));
+        assert_eq!(app.view().row_indices.as_ref(), &[1]);
     }
 
     #[test]

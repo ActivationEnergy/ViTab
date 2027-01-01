@@ -1004,6 +1004,37 @@ fn cli_filter_error_points_at_the_failing_expression_in_display_columns() {
 }
 
 #[test]
+fn cli_replay_reads_the_current_external_list_without_changing_the_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("records.tsv");
+    let list = temp.path().join("Sam's list.tsv");
+    std::fs::write(&source, "id\tvalue\na\t1\nb\t2\n").unwrap();
+    std::fs::write(&list, "group\tname\nx\ta\n").unwrap();
+    let table = vitab::table::DataTable::from_path(&source, Default::default()).unwrap();
+    let mut app = vitab::tui::App::new(table, Some(source.clone()), None);
+    app.apply_filter_expr(format!(r#"$id in @"{}":$name"#, list.display())).unwrap();
+
+    let cmd = vitab::cli::format_cli_command(source.to_str(), &app.table, app.view());
+    let args = split_shell_words(&cmd);
+    let replay = || vitab().args(&args[1..]).arg("--no-tui").output().unwrap();
+    let original = replay();
+    assert!(original.status.success(), "{original:?}");
+    assert_eq!(original.stdout, b"id\tvalue\na\t1\n");
+
+    std::fs::write(&list, "group\tname\nx\tb\n").unwrap();
+    let updated = replay();
+    assert!(updated.status.success(), "{updated:?}");
+    assert_eq!(updated.stdout, b"id\tvalue\nb\t2\n");
+    assert_eq!(app.view().row_indices.as_ref(), &[0]);
+
+    std::fs::remove_file(&list).unwrap();
+    let missing = replay();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Sam's list.tsv"));
+}
+
+#[test]
 fn cli_reproducible_command_roundtrip_matches_tui_view() {
     let dir = unique_test_dir("cli_roundtrip");
     let tsv = dir.join("variants.tsv");

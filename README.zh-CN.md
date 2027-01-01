@@ -1,6 +1,6 @@
 # ViTab
 
-[English](README.md) · [完整用户手册](https://activationenergy.github.io/apps/vitab/docs/) · [五段离线演示](examples/demos/README.md#简体中文) · [下载 v0.5.0](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.0)
+[English](README.md) · [完整用户手册](https://activationenergy.github.io/apps/vitab/docs/) · [五段离线演示](examples/demos/README.md#简体中文) · [下载 v0.5.1](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.1)
 
 **在终端里查看、筛选、编辑和比较表格。** 用方向键或 Vim 按键浏览数据，把需要的列排在一起，按 ID 对比两次导出的结果。
 
@@ -29,7 +29,7 @@ vitab --version
 
 ### 直接下载
 
-也可以从[下载目录](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.0)下载对应平台的文件，用 `SHA256SUMS.txt` 核对校验值。macOS 用户解压后进入程序所在目录。Linux 用户将下载的可执行文件命名为 `vitab`，再运行 `chmod +x ./vitab`。
+也可以从[下载目录](https://github.com/ActivationEnergy/homebrew-tap/tree/vitab-binaries/vitab/v0.5.1)下载对应平台的文件，用 `SHA256SUMS.txt` 核对校验值。macOS 用户解压后进入程序所在目录。Linux 用户将下载的可执行文件命名为 `vitab`，再运行 `chmod +x ./vitab`。
 
 运行 `./vitab --version` 检查版本。如果程序所在目录不在 `PATH` 中，后面的示例请把 `vitab` 换成程序路径。[安装、升级和补全](https://activationenergy.github.io/apps/vitab/docs/install/)
 
@@ -129,6 +129,8 @@ vitab examples/GRCh38.p14_genomic.gff.example.xlsx
 
 保留上一步的视图，在 ViTab 中执行 `:filter $gene in @examples/genelist.txt:$1`。`$gene` 是刚提取的列，`$1` 指名单文件的第一列。只有 **RET** 匹配。用 `:w matched.tsv` 另存。[字段提取与名单匹配](https://activationenergy.github.io/apps/vitab/docs/unpack/)
 
+输入 `:cli` 复制整条命令，最后的名单筛选也会保留。命令里写的是文件路径和列号。回到同一目录重新运行，就会读取最新的名单，换个路径也可以用另一份名单。已经打开的表格会保留原来的匹配结果，重新应用条件后才会更新。
+
 ## 比较两个文件
 
 行序变化时，用 `--key id` 按编号配对。每张表内的 `id` 都要唯一。若要用多列共同标识一行，可写成 `--key batch --key id`。默认按列的位置比较，列序也变了就加 `--columns name`，优先按唯一列名配对。Homebrew 用户也可以把 `vitab --diff` 写成 `vitdiff`。
@@ -163,7 +165,9 @@ A04,11
 A01,9
 ```
 
-这些操作从左到右执行。`--no-tui` 直接输出文本，换成 `-o new.csv` 则写入文件，已有目标可能被替换。在交互界面里，`:cli` 可以复制能重现当前视图的 Shell 命令。手工改过的值或外部名单快照无法用命令重现时，请用 `:w` 保存结果。
+这些操作从左到右执行。`--no-tui` 直接输出文本，换成 `-o new.csv` 则写入文件，已有目标可能被替换。
+
+在交互界面输入 `:cli`，可以把处理步骤复制成一条 Shell 命令。从 0.5.1 开始，命令也会保留 `@名单文件:$列名` 这样的引用。重跑时会重新读取主表和名单。要保留当前结果或手工修改，请用 `:w` 另存。
 
 ## 快捷键速查
 
