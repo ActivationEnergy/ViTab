@@ -1210,6 +1210,14 @@ impl DataTable {
         }
     }
 
+    /// Original BED record spans leave comments and explicit headers in the gaps.
+    pub(crate) fn bed_layout(&self) -> Option<(&str, &[(u64, u64)])> {
+        let RowBacking::Arena { arena, bounds, .. } = self.backing.as_ref() else {
+            return None;
+        };
+        (self.bio_format == BioFormat::Bed).then(|| (arena.as_str(), &bounds[self.data_start..]))
+    }
+
     pub(crate) fn is_synthetic_records(&self) -> bool {
         self.synthetic_records
     }

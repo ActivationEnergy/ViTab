@@ -16,12 +16,14 @@ struct Interval<'a> {
     chrom: &'a str,
     start: u64,
     end: u64,
+    row: u32,
 }
 
 fn parse_interval<'a>(
     chrom: &'a str,
     start: &str,
     end: &str,
+    row: u32,
 ) -> Result<Interval<'a>, &'static str> {
     if chrom.is_empty() || chrom.starts_with('#') || chrom.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err("invalid chromosome name");
@@ -31,7 +33,7 @@ fn parse_interval<'a>(
     if end < start {
         return Err("chromEnd precedes chromStart");
     }
-    Ok(Interval { chrom, start, end })
+    Ok(Interval { chrom, start, end, row })
 }
 
 fn decimal(value: &str) -> Option<u64> {
@@ -47,10 +49,10 @@ fn interval_for_fields<'a>(fields: &'a [Cow<'_, str>], row: u32) -> Result<Inter
     let [chrom, start, end, ..] = fields else {
         return Err(bad_row("expected at least three fields"));
     };
-    parse_interval(chrom, start, end).map_err(bad_row)
+    parse_interval(chrom, start, end, row).map_err(bad_row)
 }
 
-fn row_scope(app: &App, range: Option<ExportScope>) -> Result<&[u32], String> {
+pub(super) fn row_scope(app: &App, range: Option<ExportScope>) -> Result<&[u32], String> {
     if app.view().transposed {
         return Err("Return to the normal table orientation first".into());
     }
@@ -108,7 +110,8 @@ fn parse_genome(args: &str) -> Result<Option<GenomeSizes>, String> {
     read_chrom_sizes(&path).map(Some)
 }
 
-fn check_bounds(interval: Interval<'_>, row: u32, sizes: &GenomeSizes) -> Result<u64, String> {
+fn check_bounds(interval: Interval<'_>, sizes: &GenomeSizes) -> Result<u64, String> {
+    let row = interval.row;
     let Some(&size) = sizes.get(interval.chrom) else {
         return Err(format!(
             "BED record {}: unknown sequence {:?}",
@@ -127,24 +130,57 @@ fn check_bounds(interval: Interval<'_>, row: u32, sizes: &GenomeSizes) -> Result
     Ok(size)
 }
 
-/// Produces a coordinate union; only positive-length intervals participate.
-fn merge_intervals(intervals: &mut Vec<Interval<'_>>) {
+/// Visit each union span with its original records, in coordinate order.
+/// Source row breaks ties so names remain deterministic even after a view sort.
+fn merge_intervals(
+    intervals: &mut Vec<Interval<'_>>,
+    mut visit: impl FnMut(&[Interval<'_>], u64),
+) {
     intervals.retain(|interval| interval.start < interval.end);
-    intervals.sort_unstable_by(|a, b| (a.chrom, a.start, a.end).cmp(&(b.chrom, b.start, b.end)));
-    let mut kept = 0;
-    for index in 0..intervals.len() {
-        let interval = intervals[index];
-        if kept > 0
-            && intervals[kept - 1].chrom == interval.chrom
-            && interval.start <= intervals[kept - 1].end
+    intervals.sort_unstable_by_key(|r| (r.chrom, r.start, r.end, r.row));
+    let mut rest = intervals.as_slice();
+    while let Some(first) = rest.first() {
+        let mut end = first.end;
+        let mut count = 1;
+        while let Some(next) = rest.get(count)
+            && next.chrom == first.chrom
+            && next.start <= end
         {
-            intervals[kept - 1].end = intervals[kept - 1].end.max(interval.end);
-        } else {
-            intervals[kept] = interval;
-            kept += 1;
+            end = end.max(next.end);
+            count += 1;
+        }
+        visit(&rest[..count], end);
+        rest = &rest[count..];
+    }
+}
+
+fn merged_bed_name(table: &DataTable, records: &[Interval<'_>]) -> String {
+    if let [only] = records {
+        let name = table.cell(only.row as usize, 3);
+        if !name.contains(';') {
+            return if name.is_empty() { ".".into() } else { name.into_owned() };
         }
     }
-    intervals.truncate(kept);
+    let mut seen = HashSet::new();
+    let mut names = String::new();
+    for record in records {
+        // An earlier merge may already have combined names in this field.
+        for name in table.cell(record.row as usize, 3).split(';') {
+            if matches!(name, "" | ".") || seen.contains(name) {
+                continue;
+            }
+            if !names.is_empty() {
+                names.push(';');
+            }
+            names.push_str(name);
+            seen.insert(name.to_owned());
+        }
+    }
+    // Keep BED4 rectangular even when a whole span has no name.
+    if names.is_empty() {
+        names.push('.');
+    }
+    names
 }
 
 fn read_intervals<'a>(table: &'a DataTable, rows: &[u32]) -> Result<Vec<Interval<'a>>, String> {
@@ -157,7 +193,7 @@ fn read_intervals<'a>(table: &'a DataTable, rows: &[u32]) -> Result<Vec<Interval
             let Cow::Borrowed(chrom) = chrom else {
                 return Err("BED chromosome names must be unquoted".into());
             };
-            parse_interval(chrom, &start, &end)
+            parse_interval(chrom, &start, &end, row)
                 .map_err(|err| format!("BED record {}: {err}", u64::from(row) + 1))
         })
         .collect()
@@ -170,7 +206,7 @@ fn bed_length(app: &mut App) -> Result<String, String> {
             let chrom = app.table.cell(row, 0);
             let start = app.table.cell(row, 1);
             let end = app.table.cell(row, 2);
-            parse_interval(&chrom, &start, &end)
+            parse_interval(&chrom, &start, &end, row as u32)
                 .map(|interval| (interval.end - interval.start).to_string())
                 .unwrap_or_default()
         })
@@ -208,8 +244,10 @@ fn bed_stats(table: &DataTable, rows: &[u32]) -> Result<String, String> {
     let mut intervals = read_intervals(table, rows)?;
     let row_sum: u128 = intervals.iter().map(|r| u128::from(r.end - r.start)).sum();
     let zero = intervals.iter().filter(|r| r.start == r.end).count();
-    merge_intervals(&mut intervals);
-    let union: u128 = intervals.iter().map(|r| u128::from(r.end - r.start)).sum();
+    let mut union = 0u128;
+    merge_intervals(&mut intervals, |records, end| {
+        union += u128::from(end - records[0].start);
+    });
     Ok(format!(
         "BED: {} records | row sum {row_sum} bp | union {union} bp | {zero} zero-length (outer spans)",
         rows.len()
@@ -228,12 +266,13 @@ fn bed_transform(
     if !(3..=6).contains(&width) {
         return Err("BED merge and extend support BED3 through BED6".into());
     }
+    let merge_width = width.min(4);
     // A generated table becomes a separate result. It cannot carry edits
     // outside the requested range, or the trailing fields dropped by merge.
     if app.history.has_unsaved_export()
         && (missing_native_edits(app, rows)
             || (extend.is_none() && app.history.cells_required_for_save(&app.table)
-                .any(|(_, col)| col >= 3)))
+                .any(|(_, col)| col >= merge_width)))
     {
         return Err("This result would omit edited fields. Save the full table before transforming it.".into());
     }
@@ -246,7 +285,7 @@ fn bed_transform(
             let interval = interval_for_fields(&fields, row)?;
             let limit = genome
                 .as_ref()
-                .map(|sizes| check_bounds(interval, row, sizes))
+                .map(|sizes| check_bounds(interval, sizes))
                 .transpose()?;
             let end = if let Some(limit) = limit {
                 interval.end + padding.min(limit - interval.end)
@@ -278,23 +317,28 @@ fn bed_transform(
     }
 
     let mut intervals = read_intervals(&app.table, rows)?;
-    if let Some(index) = intervals.iter().position(|r| r.start == r.end) {
+    if let Some(point) = intervals.iter().find(|r| r.start == r.end) {
         return Err(format!(
             "BED record {} has zero length; filter out zero-length records before merging",
-            u64::from(rows[index]) + 1,
+            u64::from(point.row) + 1,
         ));
     }
-    merge_intervals(&mut intervals);
-    let result: Vec<_> = intervals
-        .iter()
-        .map(|r| vec![r.chrom.to_string(), r.start.to_string(), r.end.to_string()])
-        .collect();
+    let mut result = Vec::new();
+    merge_intervals(&mut intervals, |records, end| {
+        let first = records[0];
+        let mut fields = Vec::with_capacity(merge_width);
+        fields.extend([first.chrom.to_owned(), first.start.to_string(), end.to_string()]);
+        if merge_width == 4 {
+            fields.push(merged_bed_name(&app.table, records));
+        }
+        result.push(fields);
+    });
     let count = result.len();
-    let table = DataTable::bed_result(bed_headers_for_format(BioFormat::Bed, 3), result);
+    let table = DataTable::bed_result(bed_headers_for_format(BioFormat::Bed, merge_width), result);
     Ok((
         table,
         format!(
-            "Merged {} BED records into {count} BED3 records",
+            "Merged {} BED records into {count} BED{merge_width} records",
             rows.len()
         ),
     ))
@@ -357,7 +401,7 @@ fn write_native(
 }
 
 /// Native output includes every original field but no independent snapshots.
-fn missing_native_edits(app: &App, rows: &[u32]) -> bool {
+pub(super) fn missing_native_edits(app: &App, rows: &[u32]) -> bool {
     let start = app.table.row_layout().data_start;
     let mut missing = HashSet::new();
     for (record, col) in app.history.cells_required_for_save(&app.table) {
@@ -398,46 +442,8 @@ impl NativeExport {
     }
 }
 
-fn bed_write(app: &App, rows: &[u32], args: &str, bang: bool) -> Result<NativeExport, String> {
-    write_native(app, rows, args, "bed", bang, |out| {
-        for line in app.table.meta_lines() {
-            writeln!(out, "{line}")?;
-        }
-        let width = app.table.base_num_cols();
-        let mut fields = Vec::new();
-        let mut output_width = None;
-        for &row in rows {
-            app.table
-                .base_row_prefix_into(row as usize, width, &mut fields);
-            interval_for_fields(&fields, row).map_err(invalid_data)?;
-            while fields.len() > 3 && fields.last().is_some_and(|field| field.is_empty()) {
-                fields.pop();
-            }
-            if *output_width.get_or_insert(fields.len()) != fields.len() {
-                return Err(invalid_data(format!(
-                    "BED record {}: inconsistent field count",
-                    u64::from(row) + 1
-                )));
-            }
-            for (index, field) in fields.iter().enumerate() {
-                if field
-                    .bytes()
-                    .any(|byte| matches!(byte, b'\t' | b'\r' | b'\n' | 0))
-                {
-                    return Err(invalid_data(format!(
-                        "BED record {}: field contains a delimiter or control character",
-                        u64::from(row) + 1
-                    )));
-                }
-                if index > 0 {
-                    out.write_all(b"\t")?;
-                }
-                out.write_all(field.as_bytes())?;
-            }
-            out.write_all(b"\n")?;
-        }
-        Ok(rows.len())
-    })
+pub(super) fn bed_coordinates(fields: &[Cow<'_, str>], row: u32) -> Result<(u64, u64), String> {
+    interval_for_fields(fields, row).map(|span| (span.start, span.end))
 }
 
 fn invalid_data(message: String) -> io::Error {
@@ -472,8 +478,8 @@ pub(super) fn bed(
             let sizes = parse_genome(spec)?;
             let intervals = read_intervals(&app.table, rows)?;
             if let Some(sizes) = sizes.as_ref() {
-                for (&row, interval) in rows.iter().zip(intervals) {
-                    check_bounds(interval, row, sizes)?;
+                for interval in intervals {
+                    check_bounds(interval, sizes)?;
                 }
             }
             format!("Checked {} BED records", rows.len())
@@ -492,7 +498,12 @@ pub(super) fn bed(
             app.replace_genomic_table(table, "BED extend".into());
             message
         }
-        ("write", path) => bed_write(app, rows, path, bang)?.finish(app, range),
+        ("write", path) => {
+            let target = ex::parse_path_arg(path)?.ok_or("Specify an output .bed path")?;
+            super::bed_save::save(
+                app, &target, range.unwrap_or(ExportScope::AllVisible), bang, super::bed_save::Kind::Export,
+            )?
+        }
         _ => return Err(BED_HELP.into()),
     };
     app.status_msg = Some(result);
@@ -1043,7 +1054,7 @@ mod tests {
         execute_ex_command(&mut app, &format!("saveas {}", path.display())).unwrap();
         app.cursor = (1, 3);
         app.paste_input("edited");
-        for command in ["1bed extend 1", "bed merge"] {
+        for command in ["1bed extend 1", "1bed merge"] {
             assert!(execute_ex_command(&mut app, command).unwrap_err().contains("omit edited"));
             assert_eq!(app.table.cell(1, 3), "edited");
         }
@@ -1123,6 +1134,8 @@ mod tests {
         );
         switch(&mut left);
         execute_ex_command(&mut left, &format!("2{write}")).unwrap();
+        assert!(matches!(left.mode, crate::tui::Mode::ConfirmBed(_)));
+        left.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert_eq!(
             std::fs::read_to_string(&saved).unwrap(),
             "chr1\t3\t4\tsecond\n"
@@ -1156,6 +1169,90 @@ mod tests {
     }
 
     #[test]
+    fn bed_merge_preserves_distinct_names_per_span_and_writes_bed4() {
+        let mut app = app(
+            "chr2\t1\t3\tB\t10\t+\n\
+             chr1\t15\t18\tA\t20\t-\n\
+             chr1\t10\t20\tB\t30\t+\n\
+             chr1\t15\t18\tB\t40\t-\n\
+             chr1\t20\t22\tC\t50\t-\n\
+             chr1\t25\t30\tB\t60\t+\n",
+            BioFormat::Bed,
+        );
+        // A visible column's position must not change the source of the names.
+        execute_ex_command(&mut app, "cut strand,chrom").unwrap();
+        execute_ex_command(&mut app, "bed merge").unwrap();
+        assert_eq!(app.table.num_cols(), 4);
+        assert_eq!(app.table.col_name(3), Some("name"));
+        assert_eq!(app.table.row_cells(0), ["chr1", "10", "22", "B;A;C"]);
+        assert!(app.status_msg.as_deref().unwrap().contains("BED4"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merged.bed");
+        execute_ex_command(&mut app, &format!("bed write {}", path.display())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "chr1\t10\t22\tB;A;C\nchr1\t25\t30\tB\nchr2\t1\t3\tB\n"
+        );
+        app.traverse_history(false);
+        assert_eq!(app.table.num_rows(), 6);
+        assert_eq!(app.view().col_order, [5, 0]);
+        app.traverse_history(true);
+        assert_eq!(app.table.cell(0, 3), "B;A;C");
+    }
+
+    #[test]
+    fn bed_merge_scopes_names_and_preserves_unnamed_spans() {
+        let mut app = app(
+            "chr1\t1\t9\toutside\nchr1\t1\t5\tB\nchr1\t1\t5\tA\n\
+             chr1\t2\t4\t.\nchr1\t3\t6\tB\nchr1\t10\t11\t.\nchr1\t12\t13\n",
+            BioFormat::Bed,
+        );
+        execute_ex_command(&mut app, "2,7bed merge").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.bed");
+        execute_ex_command(&mut app, &format!("bed write {}", path.display())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "chr1\t1\t6\tB;A\nchr1\t10\t11\t.\nchr1\t12\t13\t.\n"
+        );
+    }
+
+    #[test]
+    fn bed_merge_after_extend_deduplicates_names_from_both_results() {
+        let mut app = app(
+            "chr1\t2\t4\tA\nchr1\t4\t6\tB\nchr1\t8\t10\tB\nchr1\t9\t12\tC\n",
+            BioFormat::Bed,
+        );
+        execute_ex_command(&mut app, "bed merge").unwrap();
+        assert_eq!(app.table.cell(0, 3), "A;B");
+        assert_eq!(app.table.cell(1, 3), "B;C");
+        execute_ex_command(&mut app, "bed extend 1").unwrap();
+        execute_ex_command(&mut app, "bed merge").unwrap();
+        assert_eq!(app.table.num_rows(), 1);
+        assert_eq!(app.table.row_cells(0), ["chr1", "1", "13", "A;B;C"]);
+    }
+
+    #[test]
+    fn bed_merge_includes_edited_names_but_protects_score_and_strand() {
+        let mut app = app("chr1\t1\t3\tA\t10\t+\nchr1\t2\t4\tB\t20\t-\n", BioFormat::Bed);
+        app.cursor = (1, 3);
+        app.paste_input("renamed");
+        execute_ex_command(&mut app, "bed merge").unwrap();
+        assert_eq!(app.table.cell(0, 3), "A;renamed");
+        app.traverse_history(false);
+        for (col, value) in [(4, "90"), (5, "+")] {
+            app.cursor = (1, col);
+            app.paste_input(value);
+            let before = app.history.step_position();
+            let err = execute_ex_command(&mut app, "bed merge").unwrap_err();
+            assert!(err.contains("omit edited"), "{err}");
+            assert_eq!(app.history.step_position(), before);
+            assert_eq!(app.table.cell(1, col), value);
+            app.traverse_history(false);
+        }
+    }
+
+    #[test]
     fn bed_stats_lengths_and_transforms_are_undoable() {
         let mut app = app(
             "track name=original\nchr1\t175\t200\nchr1\t100\t150\nchr2\t5\t10\nchr1\t130\t175\n",
@@ -1171,9 +1268,14 @@ mod tests {
 
         execute_ex_command(&mut app, "bed merge").unwrap();
         assert_eq!(app.table.num_rows(), 2);
+        assert_eq!(app.table.num_cols(), 3, "length_bp is not a BED name");
         assert_eq!(app.table.cell(0, 1), "100");
         assert_eq!(app.table.cell(0, 2), "200");
         assert!(!app.table.has_meta_lines());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("three.bed");
+        execute_ex_command(&mut app, &format!("bed write {}", path.display())).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "chr1\t100\t200\nchr2\t5\t10\n");
 
         execute_ex_command(&mut app, "2bed extend 30").unwrap();
         assert_eq!(app.table.num_rows(), 1);
@@ -1224,12 +1326,7 @@ mod tests {
         execute_ex_command(&mut app, "bed len").unwrap();
         execute_ex_command(&mut app, "cut name").unwrap();
         let output = dir.path().join("new.bed");
-        assert!(
-            execute_ex_command(&mut app, &format!("w {}", output.display()))
-                .unwrap_err()
-                .contains("bed write")
-        );
-        execute_ex_command(&mut app, &format!("bed write {}", output.display())).unwrap();
+        execute_ex_command(&mut app, &format!("w {}", output.display())).unwrap();
         assert_eq!(
             std::fs::read_to_string(&output).unwrap(),
             "chr1\t145\t220\ttarget\t0\t+\n"
@@ -1271,7 +1368,7 @@ mod tests {
         std::fs::write(&target, "chrX\t1\t2\n").unwrap();
 
         let result = execute_ex_command(&mut app, &format!("bed write! {}", source.display()));
-        assert!(result.unwrap_err().contains("in-place overwrite"));
+        assert!(result.unwrap_err().contains("BED record 2"));
         let result = execute_ex_command(&mut app, &format!("bed write! {}", target.display()));
         assert!(result.unwrap_err().contains("BED record 2"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "chrX\t1\t2\n");

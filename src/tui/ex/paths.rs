@@ -1,5 +1,6 @@
 //! Cursor-aware Ex paths. Reading, writing and comparisons have different grammars.
 use super::{App, ExArgCandidate as Item, ExArgPalette as Palette, Path, PathBuf};
+use crate::tui::bed_save;
 
 const DELIMS: &[&str] = &["tab", "comma", "semicolon", "pipe", "space"];
 
@@ -205,6 +206,8 @@ impl Target<'_> {
                     _ => {
                         if let Some(saved) = &app.save_target {
                             format!("Default: {}", saved.display())
+                        } else if let Some(source) = bed_save::source_target(app) {
+                            format!("Native BED · {} · use .tsv for visible columns", source.display())
                         } else if cmd.ends_with('!') {
                             "Bare ! targets the input if allowed · type a path to export".into()
                         } else {
@@ -255,9 +258,16 @@ impl Target<'_> {
                 (name.into(), cmd.ends_with('!'), name != "tomd")
             }
         };
-        if let Err(reason) =
+        let native_bed = bed_save::is_bed(&file)
+            && app.table.bio_format() == crate::table::BioFormat::Bed
+            && !matches!(cmd.as_str(), "mw" | "tomd");
+        let policy = if native_bed {
+            let kind = if regular { bed_save::Kind::Write } else { bed_save::Kind::Export };
+            bed_save::policy(app, &file, bang, kind)
+        } else {
             super::check_write_target_policy(app, &file, bang, &cmd, regular, regular)
-        {
+        };
+        if let Err(reason) = policy {
             return reason;
         }
         let action = if file.exists() { "Overwrite" } else { "Create" };
@@ -267,7 +277,8 @@ impl Target<'_> {
             "saveas" | "sav" => " and set default target",
             _ => "",
         };
-        format!("{action}{note} · {path}")
+        let format = if native_bed { " · native BED fields" } else { "" };
+        format!("{action}{note}{format} · {path}")
     }
 }
 
@@ -363,7 +374,10 @@ fn files(app: &App, base: &str, left: &str, right: &str, tail: &str, target: Tar
             }
         }
         if split.is_some() || names.is_empty() {
-            for ext in suffixes {
+            let bed = matches!(target, Target::Export { cmd, delimiter: None }
+                if !matches!(cmd.trim_end_matches('!'), "tomd" | "mw"))
+                && app.table.bio_format() == crate::table::BioFormat::Bed;
+            for ext in bed.then_some("bed").into_iter().chain(suffixes.iter().copied()) {
                 let name = format!("{stem}.{ext}");
                 if name.starts_with(left) && name != left && !names[..existing].contains(&name) {
                     names.push(name);

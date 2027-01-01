@@ -140,6 +140,7 @@ pub(super) fn draw_pane(frame: &mut Frame, area: Rect, app: &App, decoration: Op
     match &app.mode {
         Mode::Normal | Mode::VisualBlock { .. } | Mode::VisualLine { .. } | Mode::VisualCol { .. } | Mode::Search(_) => {}
         Mode::Substitute(_) => {}
+        Mode::ConfirmBed(pending) => pending.draw(frame, area, theme),
         Mode::CellEdit(_) | Mode::HeaderEdit(_) => {}
         Mode::Command(cmd) => crate::tui::chrome::draw_command_palette(frame, table_area, app, cmd, theme, diagnostic.as_ref(), visible_ghost),
         Mode::RowDetail(detail) => crate::tui::inspect_view::draw_row_detail_modal(frame, area, app, detail, theme, &mut modal_rows),

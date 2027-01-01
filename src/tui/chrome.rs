@@ -346,6 +346,7 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
         Mode::Command(cmd) if cmd.history_search => ("HISTORY", theme.accent_yellow),
         Mode::Command(_) => ("COMMAND", theme.accent_blue),
         Mode::Substitute(_) => ("REPLACE", theme.accent_yellow),
+        Mode::ConfirmBed(_) => ("OVERWRITE", theme.accent_yellow),
         Mode::CellEdit(draft) if draft.inserting() => ("NEW ROW", theme.accent_yellow),
         Mode::CellEdit(_) => ("CELL EDIT", theme.accent_yellow),
         Mode::HeaderEdit(_) => ("HEADER EDIT", theme.accent_yellow),
@@ -489,7 +490,7 @@ pub(crate) fn draw_status_line(frame: &mut Frame, area: Rect, app: &App, theme: 
     let fmt_badge = format!(" [{fmt_tag}]");
     let is_protected = app.excel_meta.is_some()
         || app.member.is_some()
-        || (app.source_path.is_some()
+        || (app.source_path.is_some() && super::bed_save::source_target(app).is_none()
             && (crate::filetype::is_native_protected_format(app.effective_protected_bio_format())
                 || crate::filetype::is_native_protected_format(app.table.bio_format())));
     let has_unsaved = app.history.has_unsaved_changes_for_quit();
@@ -766,6 +767,7 @@ pub(crate) fn draw_prompt_line(
                 Line::from(spans)
             }
         }
+        Mode::ConfirmBed(_) => Line::raw("y: overwrite BED  n/Esc: cancel"),
         Mode::Substitute(session) => super::substitute::prompt(app, session, area.width as usize, theme),
         Mode::FilterModal(fm) => {
             if fm.pending_insert_ctrl_r {

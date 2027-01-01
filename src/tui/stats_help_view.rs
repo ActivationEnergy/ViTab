@@ -599,6 +599,7 @@ const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::Item(":diffcolumns / :diffmeta", "Inspect column or file metadata differences"),
     HelpEntry::Item("F2 / :vi / :vim", "Edit visible data. --view replaces the table, --all includes hidden data. --cell/--insert start Vim input."),
     HelpEntry::Item("Row roles / :diffself", "Inspect header, metadata and data changes. Save new rows before moving them into a header or metadata."),
+    HelpEntry::Item("BED · :w / :w!", "Save native BED fields. For a subset or merged result use :w! then y, or :saveas new.bed. Use .tsv for visible columns."),
     HelpEntry::Item("SAM FLAG / pipes", "Focus FLAG for live bit summary; Enter expands 12 bits ([ / ] cycles rows). Pipes: samtools view [-h] | vitab [--filetype sam] (ViTab -H is no-header)."),
     HelpEntry::Item("Structure / :wq", "Save all changed fields and records as TSV or CSV. A data-only export can leave changes unsaved."),
     HelpEntry::Item("Hidden edits / :wq", "Use :clear for filters and _ for hidden columns. :w exports the chosen view. :wq requires all edits to be saved."),

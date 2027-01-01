@@ -8,6 +8,7 @@ pub mod ex;
 mod clipboard;
 pub(crate) mod filter_cut_view;
 mod genomic;
+mod bed_save;
 pub(crate) mod grid;
 pub(crate) mod inspect_view;
 pub mod modals;
@@ -717,6 +718,7 @@ pub enum Mode {
     CellEdit(Box<CellDraft>),
     HeaderEdit(HeaderEditState),
     Substitute(Box<substitute::Confirmation>),
+    ConfirmBed(Box<bed_save::Confirmation>),
     RowDetail(RowDetailState),
     RowCompare(RowCompareState),
     MetaDetail(MetaDetailState),
@@ -868,6 +870,8 @@ pub struct App {
     pub(super) save_target_delimiter: Option<u8>,
     pub(super) save_target_is_full: bool,
     pub(super) save_target_bed: Option<crate::table::RowCoordinates>,
+    bed_source: Option<bed_save::Baseline>,
+    bed_copy: Option<bed_save::Baseline>,
     pub excel_meta: Option<crate::excel::ExcelWorkbookMeta>,
     pub history: HistoryStack,
     pub cursor: (usize, usize),
@@ -993,6 +997,8 @@ impl App {
             file_diff: None,
             comparison_member: false,
             comparison_peer_path: None,
+            bed_source: bed_save::Baseline::opened(&table, source_path.as_deref()),
+            bed_copy: None,
             table,
             load_opts,
             explicit_delimiter: false,
@@ -2658,6 +2664,11 @@ impl App {
             if key.kind != KeyEventKind::Press {
                 return AppAction::Continue;
             }
+            if matches!(self.mode, Mode::ConfirmBed(_)) {
+                self.mode = Mode::Normal;
+                self.status_msg = Some("BED overwrite cancelled".into());
+                return AppAction::Continue;
+            }
             if matches!(self.mode, Mode::Substitute(_)) {
                 if let Mode::Substitute(session) = std::mem::replace(&mut self.mode, Mode::Normal) {
                     session.restore_position(self);
@@ -2762,6 +2773,7 @@ impl App {
             Mode::CellEdit(_) => self.handle_cell_editor_key(key),
             Mode::HeaderEdit(_) => self.handle_header_edit_key(key),
             Mode::Substitute(_) => substitute::handle(self, key),
+            Mode::ConfirmBed(_) => bed_save::handle(self, key),
             Mode::RowDetail(_) => self.handle_row_detail_key(key),
             Mode::RowCompare(_) => self.handle_row_compare_key(key),
             Mode::MetaDetail(_) => self.handle_meta_detail_key(key),
@@ -3725,7 +3737,10 @@ impl App {
     // unedited reinterpretation roots) requests a write.
     fn save_if_changed_and_quit(&mut self) -> AppAction {
         let changed = self.history.has_unsaved_changes_for_quit();
-        let Some(target) = self.save_target.as_deref() else {
+        let target = self.save_target.as_deref().or_else(|| {
+            if changed { bed_save::source_target(self) } else { None }
+        });
+        let Some(target) = target else {
             if !changed {
                 return AppAction::Quit;
             }

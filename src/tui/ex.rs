@@ -52,17 +52,17 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "w",
         aliases: &["write"],
-        desc: "Write visible table (or range) to file",
+        desc: "Write the view, or save native fields for BED",
     },
     CommandSpec {
         name: "w!",
         aliases: &["write!"],
-        desc: "Force write / overwrite target file",
+        desc: "Overwrite target (confirm destructive BED changes)",
     },
     CommandSpec {
         name: "saveas",
         aliases: &["sav"],
-        desc: "Save visible table to new path and set default target",
+        desc: "Save to a new path and set the default target",
     },
     CommandSpec {
         name: "mw",
@@ -903,6 +903,9 @@ fn dispatch_command(
                 return Err("Unsaved view changes. Use :wq <file> to export the full view, or :w <file> to export just the range.".into());
             }
             execute_write(app, range, is_visual_range, args, bang, true)?;
+            if matches!(app.mode, super::Mode::ConfirmBed(_)) {
+                return Ok(AppAction::Continue);
+            }
             Ok(AppAction::Quit)
         }
         "q" | "quit" | "qa" | "qall" | "quitall" => {
@@ -1226,14 +1229,7 @@ fn reject_range(range: Option<ExportScope>, cmd: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn check_write_target_policy(
-    app: &App,
-    target: &Path,
-    bang: bool,
-    cmd_name: &str,
-    allow_save_target: bool,
-    allow_xlsx: bool,
-) -> Result<crate::writer::OverwritePolicy, String> {
+pub(super) fn check_target_access(app: &App, target: &Path) -> Result<(), String> {
     if app.member.is_some() && app.source_path.as_deref()
         .is_some_and(|source| crate::writer::is_same_path(target, source))
     {
@@ -1252,6 +1248,18 @@ pub(super) fn check_write_target_policy(
     {
         return Err("Keep the original workbook. Use :w! copy.xlsx for a data-only sheet or :w view.tsv".into());
     }
+    Ok(())
+}
+
+pub(super) fn check_write_target_policy(
+    app: &App,
+    target: &Path,
+    bang: bool,
+    cmd_name: &str,
+    allow_save_target: bool,
+    allow_xlsx: bool,
+) -> Result<crate::writer::OverwritePolicy, String> {
+    check_target_access(app, target)?;
     if crate::excel::is_legacy_excel_path(target) {
         return Err(
             "Writing legacy Excel formats (.xlsm/.xls/.xlsb/.ods) is not supported — use :w! <file.xlsx> or :w <file.tsv>"
@@ -1278,6 +1286,13 @@ pub(super) fn check_write_target_policy(
         app.effective_protected_bio_format(),
         target,
     )?;
+    // A text alias must not replace a native BED file with a projected table.
+    if (cmd_name == "tomd" && super::bed_save::is_bed(target))
+        || (!super::bed_save::is_bed(target)
+            && target.canonicalize().is_ok_and(|path| super::bed_save::is_bed(&path)))
+    {
+        return Err("Use the .bed path for native BED or choose a separate text file.".into());
+    }
     // Atomic writes follow symlinks, while the encoder uses the supplied
     // filename. Never let a different suffix corrupt a known gzip copy.
     let gzip = |path: &Path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
@@ -1365,6 +1380,16 @@ fn write_target_with_visual(
     if delimiter.is_some() && out_delim.is_none() {
         return Err("Delimiter options apply to delimited text output".into());
     }
+    if super::bed_save::is_bed(target) && app.table.bio_format() == crate::table::BioFormat::Bed {
+        use super::bed_save::Kind;
+        let kind = match cmd_name {
+            "w" => Kind::Write,
+            "saveas" => Kind::SaveAs,
+            "wq" => Kind::Quit,
+            _ => return Err("Use :bed write for native BED rows or :mw marks.tsv".into()),
+        };
+        return super::bed_save::save(app, target, scope, bang, kind);
+    }
     let policy = check_write_target_policy(app, target, bang, cmd_name, true, true)?;
     let include_meta = is_visual_range && app.visual_export_force_meta(scope);
     let columns = if scope == ExportScope::AllVisible {
@@ -1426,6 +1451,7 @@ fn write_target_with_visual(
     app.ex_live_caches.borrow_mut().clear_io_caches();
     if cmd_name == "saveas" {
         app.save_target = Some(target.to_path_buf());
+        app.bed_copy = None;
         app.save_target_delimiter = out_delim;
     } else if destination.default && delimiter.is_some() {
         app.save_target_delimiter = out_delim;
@@ -1680,6 +1706,8 @@ fn execute_write(
         None => {
             if let Some(saved) = app.save_target.clone() {
                 saved
+            } else if let Some(source) = super::bed_save::source_target(app) {
+                source.to_owned()
             } else if bang {
                 app.source_path.clone().ok_or_else(|| {
                     "No file name; use :saveas <file> or :w <file>".to_string()
@@ -5411,7 +5439,7 @@ pub(crate) fn build_ex_arg_palette(app: &App, input: &str, cursor: usize) -> Opt
                     ("len", "Alias for length"),
                     ("stats", "Summarize interval lengths and coverage"),
                     ("check", "Validate coordinates"),
-                    ("merge", "Merge overlapping and adjacent intervals"),
+                    ("merge", "Merge overlapping or adjacent intervals, joining distinct names with ';'"),
                     ("extend", "Extend intervals on both sides"),
                     ("write", "Export native BED"),
                     ("write!", "Replace an existing BED export where allowed"),
